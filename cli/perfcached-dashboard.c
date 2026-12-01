@@ -1316,12 +1316,33 @@ static MHD_RESULT route_fleet(struct MHD_Connection *c)
 		struct member *m = &FL.m[i];
 		const char *st = member_tree(m, 0);
 		char ver[32] = "", rev[32] = "", tag[64] = "", mode[16] = "", stg[200] = "";
+		char role[16] = "", mst[24] = "", pup[24] = "";
+		int nref = 0, refm = 0;
 		char *us;
 
 		if (st) {
 			jget(st, "version", ver, sizeof ver);
 			jget(st, "rev", rev, sizeof rev);
 			jget(st, "build_tag", tag, sizeof tag);
+			/* the node's own view of the fleet: two masters, or members following
+			 * different ones, is a split the page shows in red */
+			{
+				const char *cl = strstr(st, "\"cluster\":"), *rf, *re, *x;
+
+				if (cl) {
+					jget(cl, "role", role, sizeof role);
+					jget(cl, "master", mst, sizeof mst);
+					jget(cl, "peers_up", pup, sizeof pup);
+					if ((rf = strstr(cl, "\"refused\":")) && (re = strchr(rf, ']')))
+						for (x = rf; (x = strstr(x + 1, "\"addr\"")) && x < re; ) {
+							const char *mm = strstr(x, "\"master\":");
+
+							nref++;
+							if (mm && mm < re && !strncmp(mm + 9 + strspn(mm + 9, " "), "true", 4))
+								refm++;
+						}
+				}
+			}
 		}
 		if (m->p && (us = perfd_upgrade_status(m->p))) {
 			const char *p = strstr(us, "\"staged\":["), *end = p ? strstr(p, "\"upload\":") : NULL;   /* a signer's text holds a ']' */
@@ -1350,6 +1371,9 @@ static MHD_RESULT route_fleet(struct MHD_Connection *c)
 		sb_str(&b, ",\"version\":"); sb_jstr(&b, ver);
 		sb_str(&b, ",\"rev\":"); sb_jstr(&b, rev);
 		sb_str(&b, ",\"build_tag\":"); sb_jstr(&b, tag);
+		sb_str(&b, ",\"role\":"); sb_jstr(&b, role);
+		sb_fmt(&b, ",\"master\":%s,\"peers_up\":%s,\"refused\":%d,\"refused_master\":%d",
+			mst[0] ? mst : "null", pup[0] ? pup : "null", nref, refm);
 		sb_str(&b, ",\"install_mode\":"); sb_jstr(&b, mode);
 		sb_str(&b, ",\"staged\":"); sb_jstr(&b, stg);
 		sb_str(&b, ",\"collections\":");

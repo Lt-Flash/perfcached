@@ -465,6 +465,17 @@ struct pc_ack_hold {
 };
 int pc_cluster_acks_holds(struct pc_ack_hold *out, int max);
 unsigned long long pc_cluster_tomb_catchup_sent(void);
+/* the peers refused at the door (interchange config differs) within @fresh_ms, the latest first,
+ * since_ms and last_ms as ages (ms ago): a refused master of this cluster means the fleet is split */
+#define PC_REFUSED_MAX 8
+struct pc_refused_peer {
+	char addr[48];
+	int master;
+	long long since_ms, last_ms;
+	uint64_t theirs, ours;
+	unsigned long long frames;
+};
+int pc_cluster_refused(struct pc_refused_peer *out, int max, long long fresh_ms);
 /* settings the fleet's members must agree on, built from the config at start and carried in
  * the keepalive as two 32-bit hashes the alerts compare */
 #define PC_CFGSIG_MAX 24

@@ -453,6 +453,12 @@ void pc_cluster_set_data_multicast(int on)
 	(void)on;
 }
 
+int pc_cluster_refused(struct pc_refused_peer *out, int max, long long fresh_ms)
+{
+	(void)out; (void)max; (void)fresh_ms;
+	return 0;
+}
+
 int pc_cluster_acks_holds(struct pc_ack_hold *out, int max)
 {
 	(void)out;

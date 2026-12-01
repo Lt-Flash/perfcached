@@ -82,6 +82,7 @@
 #include "clane.h"                   /* the frame lane */
 #include "clprobe.h"                 /* the lane probes' table */
 #include "clmemb.h"                  /* the keepalive frame layouts */
+#include "clrefuse.h"                /* the peers refused at the door */
 #include "proto.h"                      /* the door gauges */
 #include "clpull.h"                  /* the PULL plane frame layouts */
 #include "crc32c.h"                   /* a pull answer's value checksum */
@@ -1374,6 +1375,10 @@ static uint64_t digest_of(int cfg_only)
 
 		if (cfg_only && !nm)
 			continue;
+		/* a dropped collection's slot keeps its name until a restart: folded, it refused
+		 * every restarted peer for good (prod, 12-01) */
+		if (!cfg_only && !pc_store_live(i))
+			continue;
 		names[k] = nm;
 		if (nm && pc_upstream_refuses_writes(nm, strlen(nm))) {
 			snprintf(ro[k], sizeof ro[k], "%s!ro", nm);
@@ -1404,10 +1409,29 @@ static uint64_t config_digest2(void)
 	return digest_of(1);
 }
 
+int pc_cluster_refused(struct pc_refused_peer *out, int max, long long fresh_ms)
+{
+	long long now = now_ms();
+	int i, n = clrefuse_list(out, max, now, fresh_ms);
+
+	for (i = 0; i < n; i++) {
+		out[i].since_ms = now - out[i].since_ms;
+		out[i].last_ms = now - out[i].last_ms;
+	}
+	return n;
+}
+
 /* a peer's interchange config differs from ours: by the config's set when it sends one, else
  * (an older build) by the digest that folds every name; @ours gets the one compared */
 static int digest_differs(int have2, uint64_t theirs2, uint64_t theirs, uint64_t *ours)
 {
+	static int full = -1;
+
+	/* PERFCACHED_TEST_FULL_DIGEST: compare as a 0.7.5 node does, by the digest of every name */
+	if (full < 0)
+		full = getenv("PERFCACHED_TEST_FULL_DIGEST") != NULL;
+	if (full)
+		have2 = 0;
 	*ours = have2 ? config_digest2() : config_digest();
 	return (have2 ? theirs2 : theirs) != *ours;
 }
@@ -1736,8 +1760,9 @@ static void shout_mismatch(const pc_addr *from, int their_mode,
 
 		cols[0] = 0;
 		for (i = 0; i < n && off < (int)sizeof cols - 2; i++)
-			off += snprintf(cols + off, sizeof cols - (size_t)off,
-				"%s%s", i ? "," : "", pc_store_name(i));
+			if (pc_store_live(i))
+				off += snprintf(cols + off, sizeof cols - (size_t)off,
+					"%s%s", off ? "," : "", pc_store_name(i));
 		LM_ERR("cluster: REFUSING peer %s - our full interchange "
 			"config: mode=%s eager=%d wal=%s replicas=%d "
 			"placement=%s collections=%s.%s\n",
@@ -6111,6 +6136,8 @@ static void handle_clmap(const unsigned char *pt, size_t n,
 		return;
 	/* before the decode and the term observe: a refused node's term must not even raise ours */
 	if (!sender_admitted(from)) {
+		/* a refused peer's map: it is a master of this cluster (cid_admit let it in) */
+		clrefuse_map_seen(from, now_ms());
 		if (++C.map_unadmitted_n % 100 == 1)
 			LM_WARN("cluster: ignoring a cluster map from %s - it is "
 				"not a member this node admits (refused at the "
@@ -6369,6 +6396,25 @@ static void become_master(int founded)
 		if (founded)
 			C.join_deadline_ms = now_ms() + 1000;  /* re-announcing meanwhile */
 		return;
+	}
+	/* a master of this cluster it refuses is alive: taking mastership too splits the fleet in
+	 * two serving halves (seen on prod), whatever the transport - wait for it, loudly */
+	{
+		char who[48];
+		static long long split_said_ms;
+
+		if (clrefuse_master_fresh(now_ms(), CLREFUSE_FRESH_MS, who, sizeof who)) {
+			if (!split_said_ms || now_ms() - split_said_ms >= 10000) {
+				split_said_ms = now_ms();
+				LM_CRIT("cluster: not taking mastership - %s is a master "
+					"of this cluster that this node refuses (interchange "
+					"config differs): a second master would split the "
+					"fleet; make the configs agree\n", who);
+			}
+			if (founded)
+				C.join_deadline_ms = now_ms() + 1000;
+			return;
+		}
 	}
 	/* the term it claims is written by pc-maint before it is used: the caller comes back */
 	if (!pc_term_claim_ready())
@@ -6713,6 +6759,7 @@ void handle_join_req(const unsigned char *pt, size_t n,
 			 * the node never becomes a member at all */
 			shout_mismatch(from, jq.mode, jq.eager, theirs, ours,
 				(jq.have & CLMEMB_J_WAL) ? jq.wal : 0);
+			clrefuse_note(from, 0, theirs, ours, now_ms());
 			C.cfg_refused++;
 			peer_forget(from);
 			return;
@@ -6998,6 +7045,8 @@ static void handle_alive(const unsigned char *pt, size_t n,
 			 * only a node that declared [cluster] collections can enforce it */
 			shout_mismatch(from, a.mode, a.eager, have2 ? a.cfg_digest2
 				: a.cfg_digest, ours, 0);
+			clrefuse_note(from, 0, have2 ? a.cfg_digest2 : a.cfg_digest,
+				ours, now_ms());
 			C.cfg_refused++;
 			peer_forget(from);
 			return;
@@ -7230,6 +7279,8 @@ static void handle_master_alive(const unsigned char *pt, size_t n,
 			/* a master we disagree with is not our master */
 			shout_mismatch(from, m.mode, m.eager, have2 ? m.cfg_digest2
 				: m.cfg_digest, ours, 0);
+			clrefuse_note(from, 1, have2 ? m.cfg_digest2 : m.cfg_digest,
+				ours, now_ms());
 			C.cfg_refused++;
 			peer_forget(from);
 			return;

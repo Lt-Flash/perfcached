@@ -444,6 +444,16 @@ static const struct acat {
 	  "is one it could claim again after a restart.  It retries every beat.",
 	  "Fix the state directory the text names - full, read-only, or a failing disk; the "
 	  "alert clears once the term is written.", NULL },
+	{ "cluster.peer_refused", "a peer refused - the fleet may be split", NULL,
+	  "A node whose interchange config (mode, eager, WAL posture, replicas, placement or "
+	  "the collection set) differs is not joined.  When the refused peer is a master of "
+	  "this cluster the fleet is split: two halves serve and neither sees the other's "
+	  "writes; this node then takes no mastership.  Raised on both sides, over multicast "
+	  "or unicast seeds alike.",
+	  "Compare the REFUSING lines in both nodes' logs - each prints its full interchange "
+	  "config - and make the configs agree: a collection created or dropped on one side "
+	  "only, or a mode, eager or WAL setting that differs.  A restart of the side holding "
+	  "a stale collection clears it.", NULL },
 	{ "fleet.majority", "fleet below majority", NULL,
 	  "Without a majority the fleet elects no master and changes no map "
 	  "until members return.",
@@ -1476,6 +1486,23 @@ static void check_node(void)
 				(unsigned long long)cs.admission_stuck, w);
 			cond("cluster.admission_stuck", cs.admission_stuck > 0,
 				PC_AL_WARNING, 0, S(30), t);
+		}
+		{
+			struct pc_refused_peer rv[PC_REFUSED_MAX];
+			int rn = pc_cluster_refused(rv, PC_REFUSED_MAX, 15000), j, mst = 0;
+			size_t o;
+
+			t[0] = 0;
+			for (j = 0; j < rn; j++)
+				mst += rv[j].master;
+			o = (size_t)snprintf(t, sizeof t, "%s%d peer(s) refused, interchange "
+				"config differs:", mst ? "FLEET SPLIT - " : "", rn);
+			for (j = 0; j < rn && o < sizeof t; j++)
+				o += (size_t)snprintf(t + o, sizeof t - o, " %s%s (theirs %016llx, "
+					"ours %016llx, %lld s)", rv[j].addr, rv[j].master ?
+					" master" : "", (unsigned long long)rv[j].theirs,
+					(unsigned long long)rv[j].ours, rv[j].since_ms / 1000);
+			cond("cluster.peer_refused", rn > 0, PC_AL_CRITICAL, 0, S(30), t);
 		}
 		snprintf(t, sizeof t, "mastership term %u is not persisted (%s): this node takes "
 			"no mastership until it is - check %s", cs.term_unpersisted,

@@ -48,11 +48,32 @@
           reported a fresh burst of deletes was stuck at once when its
           previous move was older than 30 s.  The time now runs from
           when the member was first seen behind the newest delete.
+        * [cluster] A split fleet went unreported.  A node refused for
+          its interchange config (a collection created or dropped on one
+          side only, or a mode, eager or WAL setting that differs) that
+          could not join founded a fleet of its own beside the live one,
+          and both halves served while only ERROR lines in the logs said
+          so.  Every refusal, heard over the multicast group or from
+          unicast seeds, now raises cluster.peer_refused (critical) on
+          both sides, naming each refused peer and saying FLEET SPLIT
+          when one is a master of this cluster; /stats cluster.refused
+          lists them.  A node takes no mastership while it hears a
+          master of this cluster that it refuses.
+        * [cluster] A collection dropped at runtime kept its name in the
+          digest a 0.7.5 node compares until that node restarted, so a
+          0.7.5 member refused every peer restarted meanwhile - in a
+          rolling upgrade, the first node restarted.  A dropped
+          collection is no longer folded in.
+        * [dashboard] The fleet table compares the members' own views and
+          shows in red two masters, members following different ones or
+          a member refusing a master, and in amber a member that sees
+          fewer peers than the others or refuses one.
         * [page] The version a node shows on its page and in the
           dashboard's fleet table is the tag its build was cut from,
           suffix and all (0.7.5.2-rc19, a fix build's -fix2), read from
-          the install's share/BUILD; /stats build_tag carries it (null
-          for an untagged build or one not installed from a tarball).
+          the install's share/BUILD, on its card and in the dashboard's
+          fleet table; /stats build_tag carries it (null for an untagged
+          build or one not installed from a tarball).
         * [verbs] forget {node} (perfcli -E <enable> forget <id>): a
           member that leaves keeps its id reserved for a week and its
           card and fleet.node<id> warning stay up meanwhile.  When it is
