@@ -13,6 +13,10 @@ on:
     # whose run already judged that tree, so it starts none)
     tags: ['v*-rc*']
   pull_request:
+  # the FULL LADDER (since 2026-11-25): a push or an rc tag runs the rc gate - the check groups on
+  # io_uring, check-fault, check-standalone, check-root, php, clang-tidy; a manual run on the soaked
+  # rc's tag (gh workflow run ci.yml --ref vX.Y.Z-rcN) adds ASan, the fleet, alpine and the epoll fallback
+  workflow_dispatch:
 
 jobs:
   # The ratchet: "pushed = check-green" without human discipline.
@@ -20,21 +24,21 @@ jobs:
   # check outgrew its 90 minutes).  fail-fast off: every group reports.
   # A Debian 13 host (kernel 6.12) runs every suite on the io_uring
   # backend - check and check-asan both.
-  # Here the startup check is told to refuse it, so the same suites run
+  # In the full ladder the startup check is told to refuse it, so the same suites run
   # on the epoll fallback: each release is green on BOTH backends.
   check:
     runs-on: ubuntu-latest
     timeout-minutes: 60
     env:
-      PERFCACHED_URING_DENY: "1"
+      PERFCACHED_URING_DENY: ${{ github.event_name == 'workflow_dispatch' && '1' || '' }}
     strategy:
       fail-fast: false
       matrix:
-        group: [core1, core2, durability, cluster1, cluster2, repl1, repl2, repl3]
+        group: [core1, core2, durability, cluster1, cluster2, cluster3, repl1, repl2, repl3]
     steps:
       - uses: actions/checkout@v4
       - name: deps
-        run: sudo rm -f /etc/apt/sources.list.d/microsoft*; sudo apt-get update && sudo apt-get install -y libsodium-dev libcurl4-openssl-dev libmicrohttpd-dev libssl-dev
+        run: sudo apt-get update && sudo apt-get install -y libsodium-dev libcurl4-openssl-dev libmicrohttpd-dev libssl-dev
       - name: build
         run: make -j"$(nproc)"
       - name: make check-g-${{ matrix.group }}
@@ -53,12 +57,12 @@ jobs:
       fail-fast: false
       matrix:
         group: [fault3, fault4]
-        build: [check, check-asan]
+        build: ${{ github.event_name == 'workflow_dispatch' && fromJSON('["check", "check-asan"]') || fromJSON('["check"]') }}
     steps:
       - uses: actions/checkout@v4
       - name: deps
         run: |
-          sudo rm -f /etc/apt/sources.list.d/microsoft*; sudo apt-get update && sudo apt-get install -y libsodium-dev libcurl4-openssl-dev libmicrohttpd-dev libssl-dev
+          sudo apt-get update && sudo apt-get install -y libsodium-dev libcurl4-openssl-dev libmicrohttpd-dev libssl-dev
           sudo modprobe dm-delay || true
       - name: make ${{ matrix.build }}-g-${{ matrix.group }}
         run: sudo env PC_SKIP_FAILS=1 PATH="$PATH" make ${{ matrix.build }}-g-${{ matrix.group }}
@@ -68,6 +72,7 @@ jobs:
   # the partitions (iptables inside each container's namespace).  A VM per
   # job, so the fleet's fixed names cannot collide.
   check-fleet:
+    if: github.event_name == 'workflow_dispatch'
     runs-on: ubuntu-latest
     timeout-minutes: 45
     strategy:
@@ -77,7 +82,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - name: deps
-        run: sudo rm -f /etc/apt/sources.list.d/microsoft*; sudo apt-get update && sudo apt-get install -y libsodium-dev libcurl4-openssl-dev libmicrohttpd-dev libssl-dev
+        run: sudo apt-get update && sudo apt-get install -y libsodium-dev libcurl4-openssl-dev libmicrohttpd-dev libssl-dev
       - name: build
         run: make -j"$(nproc)" perfcached perfcli
       - name: the container fleet
@@ -97,7 +102,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - name: deps
-        run: sudo rm -f /etc/apt/sources.list.d/microsoft*; sudo apt-get update && sudo apt-get install -y libsodium-dev libcurl4-openssl-dev libmicrohttpd-dev libssl-dev
+        run: sudo apt-get update && sudo apt-get install -y libsodium-dev libcurl4-openssl-dev libmicrohttpd-dev libssl-dev
       - name: build
         run: make -j"$(nproc)"
       - name: root-only suites (netns, multicast router)
@@ -122,7 +127,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - name: deps
-        run: sudo rm -f /etc/apt/sources.list.d/microsoft*; sudo apt-get update && sudo apt-get install -y libsodium-dev libcurl4-openssl-dev libmicrohttpd-dev libssl-dev
+        run: sudo apt-get update && sudo apt-get install -y libsodium-dev libcurl4-openssl-dev libmicrohttpd-dev libssl-dev
       - name: build (standalone)
         run: make PC_EDITION=standalone -j"$(nproc)" && ./perfcached -V | grep -q standalone
       - name: make check-standalone
@@ -139,7 +144,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - name: deps
-        run: sudo rm -f /etc/apt/sources.list.d/microsoft*; sudo apt-get update && sudo apt-get install -y libsodium-dev php8.3-cli php8.3-dev php8.3-fpm libfcgi-bin
+        run: sudo apt-get update && sudo apt-get install -y libsodium-dev php8.3-cli php8.3-dev php8.3-fpm libfcgi-bin
       - name: build
         run: make -j"$(nproc)" perfcached libperfd.so
       - name: make check-php
@@ -155,6 +160,7 @@ jobs:
         run: tools/php-deb-check.sh
 
   alpine:
+    if: github.event_name == 'workflow_dispatch'
     runs-on: ubuntu-latest
     timeout-minutes: 60
     steps:
@@ -165,16 +171,17 @@ jobs:
   # Highest-value job: the whole suite under ASan+UBSan,
   # per group as check above (`make check-asan` still runs them all).
   check-asan:
+    if: github.event_name == 'workflow_dispatch'
     runs-on: ubuntu-latest
     timeout-minutes: 60
     strategy:
       fail-fast: false
       matrix:
-        group: [core1, core2, durability, cluster1, cluster2, repl1, repl2, repl3]
+        group: [core1, core2, durability, cluster1, cluster2, cluster3, repl1, repl2, repl3]
     steps:
       - uses: actions/checkout@v4
       - name: deps
-        run: sudo rm -f /etc/apt/sources.list.d/microsoft*; sudo apt-get update && sudo apt-get install -y libsodium-dev libcurl4-openssl-dev libmicrohttpd-dev libssl-dev
+        run: sudo apt-get update && sudo apt-get install -y libsodium-dev libcurl4-openssl-dev libmicrohttpd-dev libssl-dev
       - name: make check-asan-g-${{ matrix.group }}
         run: make check-asan-g-${{ matrix.group }}
 
@@ -186,7 +193,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - name: deps
-        run: sudo rm -f /etc/apt/sources.list.d/microsoft*; sudo apt-get update && sudo apt-get install -y libsodium-dev libcurl4-openssl-dev libmicrohttpd-dev libssl-dev clang-tidy bear
+        run: sudo apt-get update && sudo apt-get install -y libsodium-dev libcurl4-openssl-dev libmicrohttpd-dev libssl-dev clang-tidy bear
       - name: compile_commands
         run: make clean && bear -- make -j"$(nproc)"
       - name: tidy

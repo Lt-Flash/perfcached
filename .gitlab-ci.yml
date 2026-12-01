@@ -19,14 +19,16 @@
 #                  it is what release promises are made from.
 # The heavy jobs therefore key on $CI_COMMIT_TAG, not on a branch.
 #
-# Releases are soaked candidates, so only an rc tag is judged in full:
-#   - an rc tag (vX.Y.Z-rcN) runs the whole ladder, every job at once
-#     (needs: []) - no stage waits on lint and the fast gate first, and the
-#     arch matrix no longer waits for the x86_64 suites; a red lint or fast
-#     job still fails the pipeline.  Measured before: 70 min, 100 with the
-#     matrix, 18 of them before any full job started
+# Since 2026-11-25 a release is judged in two tiers (the full ladder had grown to ~2 h a pipeline):
+#   - an rc tag (vX.Y.Z-rcN) runs the RC GATE: clang-tidy, check-fast, check-standalone, php,
+#     phpdeb (~22 min; GitHub runs the check groups beside it).  Green on both = it goes to
+#     245-247 and the soak starts
+#   - the FULL LADDER - check, check-asan, check-epoll, check-fault, check-fleet, roll, form64,
+#     alpine, admin-image, matrix - runs on the same rc tag when a pipeline is created with
+#     FULL_LADDER=1 (API or the web form), started right after the deploy so it runs beside the
+#     soak; promotion needs it green, and any red in it is a new rc and a new soak
 #   - a FINAL tag (vX.Y.Z) runs nothing: it is put on the commit of the rc
-#     that soaked, whose pipeline already judged that exact tree
+#     that soaked, whose pipelines already judged that exact tree
 #   - a branch push runs lint and the fast gate side by side
 #   - core is split in two (core1, core2): it was the longest job
 
@@ -43,7 +45,7 @@ stages: [lint, fast, full, arch, nightly]
   # runner a missing engine FAILS it.  The shell runners (224, 225) carry
   # Debian's nodejs on the host since 2026-10-20.
   - apt-get update -qq && apt-get install -y -qq gcc make libsodium-dev
-    libevent-dev libcurl4-openssl-dev libmicrohttpd-dev libssl-dev openssl nodejs >/dev/null
+    libevent-dev libcurl4-openssl-dev libmicrohttpd-dev libssl-dev openssl nodejs libeatmydata1 >/dev/null
     || echo "deps install failed - relying on preinstalled toolchain"
 
 # the PHP extension, against the runners' php8.3 from Sury, pinned so the
@@ -59,7 +61,7 @@ php:
   script:
     - make -j"$(nproc)" perfcached libperfd.so
     - make phpext phpvendor
-    - tools/netns-run.sh make check-php
+    - PC_NOSYNC=1 tools/netns-run.sh make check-php
 
 # php8.3-perfcached built and proven in throwaway Debian 13 containers
 phpdeb:
@@ -106,7 +108,7 @@ check-fast:
   before_script: *deps
   script:
     - make -j"$(nproc)"
-    - tools/netns-run.sh make check-fast
+    - PC_NOSYNC=1 tools/netns-run.sh make check-fast
 
 # The full ladder: tags only - as suite GROUPS (Makefile CHECK_GROUPS,
 # `make check-g-<group>`), each its own job, plain and under ASan+UBSan.
@@ -124,7 +126,7 @@ check-fast:
 .groups: &groups
   parallel:
     matrix:
-      - GROUP: [core1, core2, durability, cluster1, cluster2, repl1, repl2, repl3]
+      - GROUP: [core1, core2, durability, cluster1, cluster2, cluster3, repl1, repl2, repl3]
 
 .group-filter: &group-filter
   - case ",$CHECK_GROUPS," in ",,"|*",$GROUP,"*) ;; *) echo "group $GROUP not in CHECK_GROUPS=$CHECK_GROUPS - skipped"; exit 0;; esac
@@ -135,14 +137,14 @@ check:
   image: debian:13
   timeout: 60m
   rules:
-    - if: $CI_COMMIT_TAG
+    - if: $CI_COMMIT_TAG && $FULL_LADDER
     - if: $CHECK_GROUPS
   <<: *groups
   before_script: *deps
   script:
     - *group-filter
     - make -j"$(nproc)"
-    - tools/netns-run.sh make check-g-$GROUP
+    - PC_NOSYNC=1 tools/netns-run.sh make check-g-$GROUP
 
 # The fault suites (Makefile check-fault), each group its own job, as on
 # GitHub.  A suite that cannot run says SKIPPED; PC_SKIP_FAILS=1 makes that
@@ -156,7 +158,7 @@ check-fault:
   image: debian:13
   timeout: 60m
   rules:
-    - if: $CI_COMMIT_TAG
+    - if: $CI_COMMIT_TAG && $FULL_LADDER
     - if: $CHECK_GROUPS
   parallel:
     matrix:
@@ -179,7 +181,7 @@ check-fleet:
   needs: []
   timeout: 45m
   rules:
-    - if: $CI_COMMIT_TAG
+    - if: $CI_COMMIT_TAG && $FULL_LADDER
     - if: $CHECK_GROUPS
   resource_group: perfcached-container-fleet
   parallel:
@@ -213,7 +215,7 @@ form64:
   timeout: 30m
   tags: [large]
   rules:
-    - if: $CI_COMMIT_TAG
+    - if: $CI_COMMIT_TAG && $FULL_LADDER
     - if: $CHECK_GROUPS =~ /(^|,)form64(,|$)/
   before_script: *deps
   script:
@@ -230,7 +232,7 @@ roll:
   image: debian:13
   timeout: 30m
   rules:
-    - if: $CI_COMMIT_TAG
+    - if: $CI_COMMIT_TAG && $FULL_LADDER
   before_script: *deps
   script:
     - make -j"$(nproc)"
@@ -248,10 +250,10 @@ check-epoll:
   image: debian:13
   timeout: 60m
   rules:
-    - if: $CI_COMMIT_TAG
+    - if: $CI_COMMIT_TAG && $FULL_LADDER
   parallel:
     matrix:
-      - GROUP: [cluster2, repl1, repl2, repl3, roll]
+      - GROUP: [cluster2, cluster3, repl1, repl2, repl3, roll]
   before_script: *deps
   script:
     - make -j"$(nproc)"
@@ -282,7 +284,7 @@ alpine:
   needs: []
   timeout: 60m
   rules:
-    - if: $CI_COMMIT_TAG
+    - if: $CI_COMMIT_TAG && $FULL_LADDER
   script:
     - tools/alpine-check.sh
     # PD-11: the packages - abuild, apk add, the services through OpenRC
@@ -299,7 +301,7 @@ admin-image:
   needs: []
   timeout: 40m
   rules:
-    - if: $CI_COMMIT_TAG
+    - if: $CI_COMMIT_TAG && $FULL_LADDER
   script:
     - tools/image-admin.sh /var/tmp/pcrel-image
     - mkdir -p image && cp /var/tmp/pcrel-image/perfcached-admin-*.tar image/ 2>/dev/null || true
@@ -321,7 +323,7 @@ matrix:
   needs: []
   timeout: 60m
   rules:
-    - if: $CI_COMMIT_TAG
+    - if: $CI_COMMIT_TAG && $FULL_LADDER
   script:
     - tools/matrix.sh
 
@@ -333,13 +335,13 @@ check-asan:
   image: debian:13
   timeout: 60m
   rules:
-    - if: $CI_COMMIT_TAG
+    - if: $CI_COMMIT_TAG && $FULL_LADDER
     - if: $CHECK_GROUPS
   <<: *groups
   before_script: *deps
   script:
     - *group-filter
-    - tools/netns-run.sh make check-asan-g-$GROUP
+    - PC_NOSYNC=1 tools/netns-run.sh make check-asan-g-$GROUP
 
 # memcheck, NIGHTLY and LOCAL - "slow, not CI material".
 # It runs here because this runner IS the build host, and only on a

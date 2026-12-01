@@ -322,6 +322,8 @@ void pc_cluster_discovery_info(const char **mode, int *seeds,
  * WITNESS_GRACE_MS with no peer newly live, and never short of memory for a replica.  1 = final */
 int pc_cluster_eager_miss_final(void);
 int pc_cluster_eager_doubt_one(void);   /* the one doubted peer, or 0 */
+/* an eager collection's records went (an upstream tracking gap): ask the peers for it whole */
+void pc_cluster_ask_fill(const char *col, size_t collen);
 int pc_cluster_apply_threads(void);
 void pc_cluster_apply_thread(volatile int *stop, int idx);
 
@@ -670,6 +672,8 @@ int pc_cluster_epoch_commit(int epoch, char *why, size_t n);
 /* the digest of runtime autoscale modes (pc_store_autoscale_sig), in a SPARE slot outside
  * PC_CL_NFACTS: a member whose settings fill the keepalive does not report it */
 #define PC_FACT_AUTOSCALE 0x80000005u
+/* the build's git rev (its first 7 hex digits), in a SPARE slot after the autoscale digest */
+#define PC_FACT_REV       0x80000006u
 
 /* fills @out with up to @max members (self first); returns the count */
 int pc_cluster_members(struct pc_member *out, int max);
@@ -884,5 +888,7 @@ int pc_cluster_fleet_stop(long long timeout_ms, int *gone, int *ngone,
 /* hand mastership to live member @node (0 cancels); NULL or why not */
 const char *pc_cluster_master_prefer(int node);
 int  pc_cluster_peers(struct pc_cl_peer_info *out, int max);
+/* peers holding a node id, up or not, plus silent ones purged with their id still reserved */
+int  pc_cluster_peers_known(void);
 
 #endif /* PC_CLUSTER_H */
