@@ -55,6 +55,8 @@ shape changes listed here are normalised away:
     native.binary records, the sealed records opened (0.7.4), and a
     member gains link_pct, its network link's use (0.7.4): those
     keys, there
+  - stats gains build_tag, the tag the install's share/BUILD names
+    (0.7.5.2): that key, at the top
   - replies whose VALUES are the node's own state (stats, members,
     collections, probe, pubsub_udp) compare by SHAPE: same keys, same
     types, recursively
@@ -222,6 +224,7 @@ def _canon_new(v):
         out = {k: _canon_new(x) for k, x in v.items()}
         if isinstance(out.get("process"), dict):
             out["process"].pop("allocator", None)   # stats, S282
+            out.pop("build_tag", None)              # stats (0.7.5.2)
         if isinstance(out.get("collections"), list):
             for c in out["collections"]:
                 if isinstance(c, dict):
