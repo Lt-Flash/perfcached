@@ -117,6 +117,7 @@ stop() { kill -TERM "$(cat "$D/n$1.pid")" 2>/dev/null; i=0; while [ $i -lt 100 ]
 # node 1 compares by the digest of every collection name, as a 0.7.5 member does (the last section)
 run_case() {
 TR=$1
+PT=$MP; [ $TR = unicast ] && PT=$UP
 rm -rf "$D"/s1 "$D"/s2 "$D"/s3
 SENV=PERFCACHED_TEST_FULL_DIGEST=1
 conf 1 1; conf 2 1; conf 3 0
@@ -162,7 +163,7 @@ UA=$(w "$(st 1)" 5); UB=$(w "$(st 2)" 5)
 A1=$(al 1 cluster.peer_refused); A2=$(al 2 cluster.peer_refused); A3=$(al 3 cluster.peer_refused)
 case "$A1|$A2" in *127.0.15.3*) ok "$TR: the fleet raises cluster.peer_refused naming the refused node: $(echo "$A1$A2" | cut -c1-120)";;
 	*) bad "$TR: no cluster.peer_refused naming 127.0.15.3 on node 1 or 2: '$A1' '$A2'";; esac
-case "$A3" in "FLEET SPLIT"*127.0.15.$M0" master"*) ok "$TR: the refused node raises it too, as FLEET SPLIT naming the master: $(echo "$A3" | cut -c1-120)";;
+case "$A3" in "FLEET SPLIT"*"127.0.15.$M0:$PT master"*) ok "$TR: the refused node raises it too, as FLEET SPLIT naming the master: $(echo "$A3" | cut -c1-120)";;
 	*) bad "$TR: node 3's cluster.peer_refused: '$A3' (want FLEET SPLIT naming 127.0.15.$M0 as master)";; esac
 R3=$(rf 3)
 case " $R3 " in *" 127.0.15.$M0+master "*) ok "$TR: /stats cluster.refused on node 3: $R3";;
