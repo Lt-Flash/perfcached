@@ -39,6 +39,12 @@
           back, and a SET, add, touch or versioned set that landed in
           the old table after the copying ended was lost with it.  Both
           now reach the live table.
+        * [cluster] cluster.acks_stuck went out on a quiet fleet for
+          members that were not behind: a member was counted stuck from
+          its confirmed mark's last move, so one that had not yet
+          reported a fresh burst of deletes was stuck at once when its
+          previous move was older than 30 s.  The time now runs from
+          when the member was first seen behind the newest delete.
         * [verbs] forget {node} (perfcli -E <enable> forget <id>): a
           member that leaves keeps its id reserved for a week and its
           card and fleet.node<id> warning stay up meanwhile.  When it is
