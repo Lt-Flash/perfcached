@@ -48,9 +48,10 @@ buckets_log2 = 12
 C
 	chmod 600 "$D/n$i.conf"
 done
-start() { # start <i>
+SENV=
+start() { # start <i> (SENV: VAR=value for it)
 	: > "$D/n$1.log"
-	"$BIN" -f "$D/n$1.conf" >> "$D/n$1.log" 2>&1 & eval "P$1=$!"
+	env $SENV "$BIN" -f "$D/n$1.conf" >> "$D/n$1.log" 2>&1 & eval "P$1=$!"
 	k=0; while [ $k -lt 200 ] && ! grep -q "perfcached ready" "$D/n$1.log"; do sleep 0.1; k=$((k+1)); done
 	grep -q "perfcached ready" "$D/n$1.log" || { bad "node $1 did not start: $(tail -2 "$D/n$1.log" | tr '\n' ' ')"; return 1; }
 }
@@ -114,14 +115,23 @@ s1=$(cs 1 'c["acks"]["spaces"]') s2=$(cs 2 'c["acks"]["spaces"]')
 	|| bad "spaces still held past retain_s: node 1 $s1, node 2 $s2 - want 2 at most each"
 grep -q "numbering space(s) of runs that are over forgotten" "$D/n1.log" && ok "node 1 logs it" || bad "no 'forgotten' line on node 1"
 
-# and they stay gone over one more restart: node 2's WAL replay brings back nothing for good
+# and they stay gone over one more restart: node 2's WAL replay brings back nothing for good.  Node 2
+# now keeps its own spaces (a member that has not dropped one yet) and so still announces its last
+# run's: node 1, which forgot that run held whole, must not take the announcement for deletes it
+# missed - no floor, no rebuild
+L1=$(wc -l < "$D/n1.log"); r0=$(cs 1 'c["acks"]["rebuild_sent"] + c["acks"]["rebuilds"]')
 kill -TERM $P2; wait $P2 2>/dev/null; P2=
-start 2 && waitfor 20 both && ready
+SENV=PERFCACHED_TEST_NO_SPACE_DROP=1 start 2 && waitfor 20 both && ready
 d=$(dels 2 b9); [ "$d" = 10 ] || bad "after one restart more: node 2's deletes: $d of 10"
-waitfor $((RETAIN + 30)) '[ "$(cs 1 "c[\"acks\"][\"spaces\"]")" -le 2 ] && [ "$(cs 2 "c[\"acks\"][\"spaces\"]")" -le 2 ]'
+waitfor $((RETAIN + 30)) '[ "$(cs 1 "c[\"acks\"][\"spaces\"]")" -le 2 ]'
 s1=$(cs 1 'c["acks"]["spaces"]') s2=$(cs 2 'c["acks"]["spaces"]')
-[ "${s1:-9}" -le 2 ] && [ "${s2:-9}" -le 2 ] && ok "one restart more: still bounded (node 1 $s1, node 2 $s2)" \
-	|| bad "after one restart more: node 1 $s1, node 2 $s2 spaces"
+[ "${s1:-9}" -le 2 ] && [ "${s2:-0}" -ge 3 ] && ok "one restart more: node 1 forgot node 2's last run ($s1 spaces) while node 2 still holds and announces it ($s2)" \
+	|| bad "after one restart more: node 1 $s1 spaces (want 2 at most), node 2 $s2 (want 3 or more: the flag keeps its last run's)"
+sleep 40                           # past GAP_DEAD_MS (30 s): a hole taken from the announcement is floored by then
+f=$(tail -n +$((L1 + 1)) "$D/n1.log" | grep -c "nobody resends its deletes")
+r1=$(cs 1 'c["acks"]["rebuild_sent"] + c["acks"]["rebuilds"]')
+[ "$f" = 0 ] && [ "${r1:-x}" = "${r0:-y}" ] && ok "node 1 floored nothing and rebuilt nothing for the run it forgot, though node 2 announces it" \
+	|| bad "node 1 took node 2's announcement of a forgotten run for a hole: $f floor line(s), rebuilds $r0 -> $r1; $(tail -n +$((L1 + 1)) "$D/n1.log" | grep -E 'nobody resends|rejoin|rebuild' | head -3 | cut -c1-160 | tr '\n' ' ')"
 # the deletes still hold: a key deleted in a forgotten run reads absent on both
 g=$(python3 - <<'PY' 2>/dev/null
 import socket, pcnative
