@@ -45,6 +45,11 @@
           reported a fresh burst of deletes was stuck at once when its
           previous move was older than 30 s.  The time now runs from
           when the member was first seen behind the newest delete.
+        * [page] The version a node shows on its page and in the
+          dashboard's fleet table is the tag its build was cut from,
+          suffix and all (0.7.5.2-rc19, a fix build's -fix2), read from
+          the install's share/BUILD; /stats build_tag carries it (null
+          for an untagged build or one not installed from a tarball).
         * [verbs] forget {node} (perfcli -E <enable> forget <id>): a
           member that leaves keeps its id reserved for a week and its
           card and fleet.node<id> warning stay up meanwhile.  When it is

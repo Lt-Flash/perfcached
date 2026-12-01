@@ -495,6 +495,9 @@ const char pc_status_page[] =
 	 * so a value is safe in either attribute quoting (xsstest stores hostile keys) */
 	"function esc(s){return String(s).replace(/[&<>\"']/g,function(c){\n"
 	"return {\"&\":\"&amp;\",\"<\":\"&lt;\",\">\":\"&gt;\",\"\\\"\":\"&quot;\",\"'\":\"&#39;\"}[c];});}\n"
+	/* the build as the operator names it: its tag whole (0.7.5.2-rc18, a fix build's suffix), else the version */
+	"function vtag(v,t){if(!t)return v||\"\";t=String(t);if(t.charAt(0)===\"v\"&&/^v[0-9]/.test(t))t=t.substring(1);\n"
+	"return v&&t.indexOf(v)!==0?v+\" (\"+t+\")\":t;}\n"
 	/* numbers grouped the SI way (a narrow no-break space, from five digits), never by locale:
 	 * "10,134" or "10.134" both read as ten point something */
 	/* RED when the mode blocks growth and the table has too many keys (past grow_at_pct, or
@@ -885,7 +888,7 @@ const char pc_status_page[] =
 	 * its UUID version 8 platform-derived, 7 randomly minted */
 	"(c.identity_uuid?\"<span title='\"+(c.identity_ver===8?\"derived from the platform - a clone of this machine gets a different one\":c.identity_ver===7?\"randomly minted - a CLONE OF THIS DISK WOULD CARRY IT\":\"unknown provenance\")+\"'>identity <b>\"+esc(c.identity_uuid.slice(0,8))+\"</b><span class=s> v\"+esc(c.identity_ver)+\"</span></span>\":\"\")+\n"
 	"\"<span>role <b>\"+esc(c.role||\"standalone\")+\"</b></span>\"+\n"
-	"\"<span>\"+esc(s.version||\"\")+\" <b>\"+esc(s.rev||\"\")+\"</b></span>\"+\n"
+	"\"<span>\"+esc(vtag(s.version,s.build_tag))+\" <b>\"+esc(s.rev||\"\")+\"</b></span>\"+\n"
 	/* the build flavor, only when it is not a release build */
 	"(pr.build&&pr.build!==\"release\"?\"<span class=\\\"bflav\\\" title=\\\"not a release build - slower, for finding faults; replace it with a release build when done\\\">build <b>\"+esc(pr.build)+\"</b></span>\":\"\")+\n"
 	/* where this node's alerts go by mail - its own [mail], "via
@@ -1367,7 +1370,7 @@ const char pc_status_page[] =
 	"FLM=ms;FLD=dist||null;\n"
 	"var h='<thead><tr><th>node</th><th>member</th><th>version</th><th>install</th><th>staged</th><th class=n title=\"the records this member holds, over all its collections\">records</th><th class=n title=\"the read-through copies of Redis values this member holds\">Redis copies</th></tr></thead><tbody>';\n"
 	"ms.slice().sort(function(a,b){return a.node-b.node;}).forEach(function(m){var e=0,cp=0,hc=false;(m.collections||[]).forEach(function(c){seen[c.name]=1;e+=c.entries>0?c.entries:0;if(c.copies!==undefined){hc=true;cp+=c.copies;cps[c.name]=(cps[c.name]||0)+c.copies;}});fc+=cp;fhc=fhc||hc;\n"
-	"h+='<tr><td>'+esc(m.node)+'</td><td><span class=nm>'+esc(m.addr)+':'+esc(m.port)+'</span>'+(m.state!=='connected'?' <span style=\"color:var(--bad)\">'+esc(m.state)+'</span>':'')+'</td><td>'+esc(m.version||'?')+(m.rev?' <span class=sm>'+esc(m.rev)+'</span>':'')+'</td><td>'+esc(m.install_mode||'?')+'</td><td>'+esc(m.staged||'-')+'</td><td class=n>'+nf(e)+'</td><td class=n>'+(hc?nf(cp):'\\u2014')+'</td></tr>';});\n"
+	"h+='<tr><td>'+esc(m.node)+'</td><td><span class=nm>'+esc(m.addr)+':'+esc(m.port)+'</span>'+(m.state!=='connected'?' <span style=\"color:var(--bad)\">'+esc(m.state)+'</span>':'')+'</td><td>'+esc(vtag(m.version,m.build_tag)||'?')+(m.rev?' <span class=sm>'+esc(m.rev)+'</span>':'')+'</td><td>'+esc(m.install_mode||'?')+'</td><td>'+esc(m.staged||'-')+'</td><td class=n>'+nf(e)+'</td><td class=n>'+(hc?nf(cp):'\\u2014')+'</td></tr>';});\n"
 	"Object.keys(seen).forEach(function(n){var d=dfull(n);\n"
 	"if(COLB[n]==='at_least'&&d){fe+=d.estimate;if(mark!=='\\u2265 ')mark='\\u2248 ';}else{fe+=COLF[n]||0;if(COLB[n]==='at_least')mark='\\u2265 ';}});\n"
 	"h+='<tr class=tot><td></td><td><span class=nm>fleet</span></td><td colspan=3 class=sm>'+ms.length+' members</td><td class=n title=\"each collection by its mode\\'s rule, as the collections table counts it\"><b>'+mark+nf(Math.round(fe))+'</b></td><td class=n><b>'+(fhc?nf(fc):'\\u2014')+'</b></td></tr>';\n"

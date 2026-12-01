@@ -1315,12 +1315,13 @@ static MHD_RESULT route_fleet(struct MHD_Connection *c)
 	for (i = 0; i < FL.n; i++) {
 		struct member *m = &FL.m[i];
 		const char *st = member_tree(m, 0);
-		char ver[32] = "", rev[32] = "", mode[16] = "", stg[200] = "";
+		char ver[32] = "", rev[32] = "", tag[64] = "", mode[16] = "", stg[200] = "";
 		char *us;
 
 		if (st) {
 			jget(st, "version", ver, sizeof ver);
 			jget(st, "rev", rev, sizeof rev);
+			jget(st, "build_tag", tag, sizeof tag);
 		}
 		if (m->p && (us = perfd_upgrade_status(m->p))) {
 			const char *p = strstr(us, "\"staged\":["), *end = p ? strstr(p, "\"upload\":") : NULL;   /* a signer's text holds a ']' */
@@ -1348,6 +1349,7 @@ static MHD_RESULT route_fleet(struct MHD_Connection *c)
 		sb_jstr(&b, m->left ? "left" : m->p ? "connected" : m->err[0] ? m->err : "dialling");
 		sb_str(&b, ",\"version\":"); sb_jstr(&b, ver);
 		sb_str(&b, ",\"rev\":"); sb_jstr(&b, rev);
+		sb_str(&b, ",\"build_tag\":"); sb_jstr(&b, tag);
 		sb_str(&b, ",\"install_mode\":"); sb_jstr(&b, mode);
 		sb_str(&b, ",\"staged\":"); sb_jstr(&b, stg);
 		sb_str(&b, ",\"collections\":");

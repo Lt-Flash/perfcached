@@ -1,7 +1,7 @@
 #!/bin/sh
 # cmdstatstest.sh - the native door counts into the RESP door's command rows and slow log under its
 # wire's name (cmd:get, bin:get), on /stats, /metrics and INFO latencystats, counted exactly; /metrics
-# grows past its first buffer instead of being cut.
+# grows past its first buffer instead of being cut; an installed build names its tag (share/BUILD) on /stats.
 set -u
 PYTHONPATH=$(cd "$(dirname "$0")" && pwd)${PYTHONPATH:+:$PYTHONPATH}; export PYTHONPATH
 BIN=${1:-./perfcached}
@@ -255,6 +255,24 @@ PY
 	kill $P3 2>/dev/null; wait $P3 2>/dev/null; P3=
 else
 	bad "daemon C did not start: $(tail -2 "$D/c.log")"
+fi
+# ---- daemon D: an installed build's tag on /stats -----------------------------------------
+# <prefix>/bin/perfcached beside <prefix>/share/BUILD, as a release tarball lays it out: /stats
+# build_tag carries the tag whole, suffix and all, so a page tells one candidate from the next
+mkdir -p "$D/inst/bin" "$D/inst/share"
+cp "$BIN" "$D/inst/bin/perfcached"
+printf 'perfcached 9.9.9 (1234567)\ngit: 1234567, tag v9.9.9-fix2\n' > "$D/inst/share/BUILD"
+mkconf "$D/d.conf" 17767 17768 18767 ""
+: > "$D/d.log"
+"$D/inst/bin/perfcached" -f "$D/d.conf" > "$D/d.log" 2>&1 & P3=$!
+i=0; while [ $i -lt 80 ] && ! grep -q "perfcached ready" "$D/d.log"; do sleep 0.1; i=$((i+1)); done
+if grep -q "perfcached ready" "$D/d.log"; then
+	T=$(python3 -c 'import json, urllib.request; print(json.load(urllib.request.urlopen("http://127.0.0.1:18767/stats", timeout=5)).get("build_tag"))')
+	[ "$T" = "v9.9.9-fix2" ] && ok "/stats build_tag of an installed build: $T (from share/BUILD)" ||
+		bad "/stats build_tag of an installed build: '$T' (want v9.9.9-fix2)"
+	kill $P3 2>/dev/null; wait $P3 2>/dev/null; P3=
+else
+	bad "daemon D did not start: $(tail -2 "$D/d.log")"
 fi
 echo "cmdstatstest: $pass passed, $fail failed"
 [ $fail -eq 0 ]
