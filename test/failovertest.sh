@@ -251,7 +251,7 @@ cue() { # cue <file> <word> <secs>: wait for a cue line
 "$FT" 127.0.10.4 17504 17505 17506 "$SECRET" restart > "$D/rs.out" 2>&1 &
 RSPID=$!
 if cue "$D/rs.out" RESTART-ALL 20; then
-	for pv in S1 S2 S3; do eval "kill -9 \$$pv 2>/dev/null"; done
+	for pv in S1 S2 S3; do eval "kill -9 \$$pv 2>/dev/null; wait \$$pv 2>/dev/null"; done
 	sleep 1
 	start 4 S1; start 5 S2; start 6 S3
 	ok
@@ -259,7 +259,7 @@ else
 	bad "the restart client never asked for the restart: $(tail -2 "$D/rs.out" | tr '\n' ' ')"
 fi
 if cue "$D/rs.out" KILL-ALL 40; then
-	for pv in S1 S2 S3; do eval "kill -9 \$$pv 2>/dev/null"; done
+	for pv in S1 S2 S3; do eval "kill -9 \$$pv 2>/dev/null; wait \$$pv 2>/dev/null"; done
 	S1= S2= S3=
 	ok
 else
@@ -297,7 +297,8 @@ MBPID=$!
 if cue "$D/mb.out" "BOUNCE-PORT [0-9]*" 20; then
 	BP=$(sed -n 's/^BOUNCE-PORT //p' "$D/mb.out" | head -1)
 	PV=$(pidvar "$BP"); NN=$(nodeof "$BP")
-	eval "kill -9 \$$PV 2>/dev/null"
+	# gone, its ports with it, before the same ports are bound again
+	eval "kill -9 \$$PV 2>/dev/null; wait \$$PV 2>/dev/null"
 	start "$NN" "$PV"
 	ok
 else
