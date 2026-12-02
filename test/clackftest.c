@@ -128,42 +128,77 @@ int main(void)
 		clackf_report(f, 0xA, 0x77, 1, 60, 50000);
 		clackf_report(f, 0xB, 0x77, 1, 55, 52000);
 		CHK(clackf_max(f, 0x77, 1, m3, 3) == 60, "I: the head among the three is 60");
-		CHK(clackf_stuck(f, 0x77, 1, m3, 3, 60, 0, 53000, 30000, sk, 2) == 0,
+		CHK(clackf_stuck(f, 0x77, 1, m3, 3, 60, 0, 53000, 30000, 0, sk, 2) == 0,
 			"I: C first seen below the head at 53000: not stuck yet");
-		CHK(clackf_stuck(f, 0x77, 1, m3, 3, 60, 0, 70000, 30000, sk, 2) == 0,
+		CHK(clackf_stuck(f, 0x77, 1, m3, 3, 60, 0, 70000, 30000, 0, sk, 2) == 0,
 			"I: C behind 17 s is not stuck, though its mark has not moved since 1000 (a quiet space)");
-		k = clackf_stuck(f, 0x77, 1, m3, 3, 60, 0, 84000, 30000, sk, 2);
+		k = clackf_stuck(f, 0x77, 1, m3, 3, 60, 0, 84000, 30000, 0, sk, 2);
 		CHK(k == 1 && sk[0].member == 0xC && sk[0].mark == 10 && sk[0].moved == 53000,
 			"I: C - behind since 53000 while A and B moved - is stuck at 84000, B (behind but moving) is not (%d)", k);
 		clackf_report(f, 0xB, 0x77, 1, 60, 85000);
 		clackf_report(f, 0xC, 0x77, 1, 60, 85000);
-		CHK(clackf_stuck(f, 0x77, 1, m3, 3, 60, 0, 86000, 30000, sk, 2) == 0,
+		CHK(clackf_stuck(f, 0x77, 1, m3, 3, 60, 0, 86000, 30000, 0, sk, 2) == 0,
 			"I: B and C caught up: none stuck");
 		clackf_report(f, 0xA, 0x77, 1, 70, 90000);
-		CHK(clackf_stuck(f, 0x77, 1, m3, 3, 70, 0, 91000, 30000, sk, 2) == 0 &&
-			clackf_stuck(f, 0x77, 1, m3, 3, 70, 0, 120000, 30000, sk, 2) == 0,
+		CHK(clackf_stuck(f, 0x77, 1, m3, 3, 70, 0, 91000, 30000, 0, sk, 2) == 0 &&
+			clackf_stuck(f, 0x77, 1, m3, 3, 70, 0, 120000, 30000, 0, sk, 2) == 0,
 			"I: the next burst restarts C's clock (behind since 91000): not stuck at 120000");
 		/* nobody moved after C: not stuck, only quiet */
 		clackf_report(f, 0xA, 0x99, 1, 5, 1000);
 		clackf_report(f, 0xC, 0x99, 1, 3, 1000);
-		CHK(clackf_stuck(f, 0x99, 1, m3, 3, 5, 0, 90000, 30000, sk, 2) == 0 &&
-			clackf_stuck(f, 0x99, 1, m3, 3, 5, 0, 130000, 30000, sk, 2) == 0,
+		CHK(clackf_stuck(f, 0x99, 1, m3, 3, 5, 0, 90000, 30000, 0, sk, 2) == 0 &&
+			clackf_stuck(f, 0x99, 1, m3, 3, 5, 0, 130000, 30000, 0, sk, 2) == 0,
 			"I: a member behind on a space nobody has moved on since is quiet, not stuck");
-		CHK(clackf_stuck(f, 0x99, 1, m3, 3, 5, 80000, 130000, 30000, sk, 2) == 1 && sk[0].member == 0xC,
+		CHK(clackf_stuck(f, 0x99, 1, m3, 3, 5, 80000, 130000, 30000, 0, sk, 2) == 1 && sk[0].member == 0xC,
 			"I: ... unless the caller's own mark moved since (also = 80000) - a two-node fleet");
 		/* the list keeps the longest-still first, and only max of them */
 		clackf_report(f, 0xA, 0xAA, 1, 9, 1000);
 		clackf_report(f, 0xB, 0xAA, 1, 2, 3000);
 		clackf_report(f, 0xC, 0xAA, 1, 1, 2000);
 		clackf_report(f, 0xA, 0xAA, 1, 20, 60000);
-		(void)clackf_stuck(f, 0xAA, 1, m3, 3, 20, 0, 61000, 30000, sk, 1);
+		(void)clackf_stuck(f, 0xAA, 1, m3, 3, 20, 0, 61000, 30000, 0, sk, 1);
 		clackf_report(f, 0xB, 0xAA, 1, 3, 62000);
 		clackf_report(f, 0xA, 0xAA, 1, 21, 62500);
-		(void)clackf_stuck(f, 0xAA, 1, m3, 3, 21, 0, 63000, 30000, sk, 1);
-		k = clackf_stuck(f, 0xAA, 1, m3, 3, 21, 0, 100000, 30000, sk, 1);
+		(void)clackf_stuck(f, 0xAA, 1, m3, 3, 21, 0, 63000, 30000, 0, sk, 1);
+		k = clackf_stuck(f, 0xAA, 1, m3, 3, 21, 0, 100000, 30000, 0, sk, 1);
 		CHK(k == 2 && sk[0].member == 0xC && sk[0].moved == 61000,
 			"I: two stuck, one kept: the longer behind (C, since 61000; B since 63000) (%d)", k);
 		clackf_free(f);
+	}
+
+	/* ---- J: a member just restarted (a new incarnation) catches up before it can be stuck; the same
+	 * history with no grace is the control */
+	{
+		uint64_t m3[3] = { 0xA, 0xB, 0xC };
+		struct clackf_stuck sk[2];
+		long long g;
+
+		for (g = 180000; g >= 0; g -= 180000) {
+			f = clackf_new();
+			for (i = 0; i < 3; i++) {
+				clackf_member(f, m3[i], 1);
+				clackf_heard(f, m3[i], 1000);
+			}
+			clackf_report(f, 0xA, 0x55, 1, 10, 1000);
+			clackf_report(f, 0xC, 0x55, 1, 10, 1000);
+			clackf_member(f, 0xC, 2);                      /* C restarts */
+			clackf_heard(f, 0xC, 200000);
+			clackf_report(f, 0xC, 0x55, 1, 4, 200000);     /* it comes back behind */
+			clackf_report(f, 0xA, 0x55, 1, 40, 205000);
+			(void)clackf_stuck(f, 0x55, 1, m3, 3, 40, 0, 206000, 30000, g, sk, 2);
+			if (g) {
+				CHK(clackf_stuck(f, 0x55, 1, m3, 3, 40, 0, 300000, 30000, g, sk, 2) == 0,
+					"J: C behind 94 s, 100 s after its restart: inside the 180 s grace, not stuck");
+				(void)clackf_stuck(f, 0x55, 1, m3, 3, 40, 0, 381000, 30000, g, sk, 2);
+				CHK(clackf_stuck(f, 0x55, 1, m3, 3, 40, 0, 412000, 30000, g, sk, 2) == 1 &&
+					sk[0].member == 0xC && sk[0].moved == 381000,
+					"J: past the grace its clock starts afresh (381000) and it is stuck 31 s later");
+			} else
+				CHK(clackf_stuck(f, 0x55, 1, m3, 3, 40, 0, 300000, 30000, 0, sk, 2) == 1 &&
+					sk[0].member == 0xC && sk[0].moved == 206000,
+					"J: control - the same history with no grace: stuck at 300000, behind since 206000");
+			clackf_free(f);
+		}
 	}
 
 	printf("clackftest: %s\n", fails ? "FAILED" : "passed");

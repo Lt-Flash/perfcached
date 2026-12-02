@@ -47,7 +47,9 @@
           its confirmed mark's last move, so one that had not yet
           reported a fresh burst of deletes was stuck at once when its
           previous move was older than 30 s.  The time now runs from
-          when the member was first seen behind the newest delete.
+          when the member was first seen behind the newest delete, and a
+          member restarted less than 3 minutes ago is catching up, not
+          stuck, so a rolling restart raises none.
         * [cluster] A split fleet went unreported.  A node refused for
           its interchange config (a collection created or dropped on one
           side only, or a mode, eager or WAL setting that differs) that

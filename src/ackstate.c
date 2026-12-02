@@ -376,7 +376,7 @@ uint64_t pc_ack_fleet_max(uint64_t oid, uint32_t sincarn,
 
 int pc_ack_fleet_stuck(uint64_t oid, uint32_t sincarn, const uint64_t *members,
 		int n, uint64_t head, long long also, long long now,
-		long long still_ms, struct clackf_stuck *out, int max)
+		long long still_ms, long long grace_ms, struct clackf_stuck *out, int max)
 {
 	int k;
 
@@ -384,7 +384,7 @@ int pc_ack_fleet_stuck(uint64_t oid, uint32_t sincarn, const uint64_t *members,
 		return 0;
 	pthread_mutex_lock(&A_mx);
 	k = clackf_stuck(F, oid, sincarn, members, n, head, also, now,
-		still_ms, out, max);
+		still_ms, grace_ms, out, max);
 	pthread_mutex_unlock(&A_mx);
 	return k;
 }

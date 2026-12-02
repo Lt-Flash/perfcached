@@ -98,6 +98,7 @@ long long cl_witness_grace_ms(void);           /* WITNESS_GRACE_MS */
 int cl_self_no_acks(void);                     /* the test hooks */
 int cl_self_gap_no_copies(void);
 long long cl_acks_stuck_ms(void);
+long long cl_acks_grace_ms(void);
 int cl_resync_floor(void);
 void cl_resync_floor_clear(void);
 void cl_st_acks_floors(void);                  /* plain ++ */

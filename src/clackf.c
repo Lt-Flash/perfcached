@@ -15,6 +15,7 @@ struct fmember {
 	unsigned int n, cap;
 	struct fmark *m;
 	long long heard;               /* its last keepalive */
+	long long born;                /* its current incarnation first heard, 0 not yet */
 };
 
 struct clackf {
@@ -79,6 +80,7 @@ int clackf_member(struct clackf *f, uint64_t member, uint32_t incarn)
 		return 0;
 	m->incarn = incarn;            /* another state: nothing it said holds */
 	m->n = 0;
+	m->born = 0;
 	f->resets++;
 	return 1;
 }
@@ -92,6 +94,8 @@ long long clackf_heard(struct clackf *f, uint64_t member, long long now)
 		return 0;
 	was = m->heard;
 	m->heard = now;
+	if (!m->born)
+		m->born = now;
 	return was;
 }
 
@@ -253,8 +257,8 @@ uint64_t clackf_max(const struct clackf *f, uint64_t oid, uint32_t sincarn,
 
 int clackf_stuck(struct clackf *f, uint64_t oid, uint32_t sincarn,
 		const uint64_t *members, int n, uint64_t head, long long also,
-		long long now, long long still_ms, struct clackf_stuck *out,
-		int max)
+		long long now, long long still_ms, long long grace_ms,
+		struct clackf_stuck *out, int max)
 {
 	struct fmark *s;
 	long long latest = also, since;
@@ -273,6 +277,10 @@ int clackf_stuck(struct clackf *f, uint64_t oid, uint32_t sincarn,
 
 		if (!m || !(s = sfind(m, oid, sincarn)))
 			continue;
+		if (grace_ms > 0 && (!m->born || now - m->born < grace_ms)) {
+			s->behind = 0;             /* its catching-up does not count */
+			continue;
+		}
 		if (s->mark >= head) {
 			s->behind = 0;
 			continue;

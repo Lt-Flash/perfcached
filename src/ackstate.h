@@ -65,7 +65,7 @@ uint64_t pc_ack_fleet_max(uint64_t oid, uint32_t sincarn,
 		const uint64_t *members, int n);
 int pc_ack_fleet_stuck(uint64_t oid, uint32_t sincarn, const uint64_t *members,
 		int n, uint64_t head, long long also, long long now,
-		long long still_ms, struct clackf_stuck *out, int max);
+		long long still_ms, long long grace_ms, struct clackf_stuck *out, int max);
 /* a member's marks for /members (@self: this node's confirmed ones), each with the space's head
  * and when the mark last moved (0 for this node's own: not kept).  Up to @max; how many */
 struct pc_ack_row { uint64_t oid, mark, head; uint32_t incarn; long long moved; };

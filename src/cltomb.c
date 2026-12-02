@@ -311,7 +311,7 @@ static void acks_hold_note(const struct fsp *sp, uint64_t lo, int nm, int nl,
 			}
 		}
 	k = nl ? pc_ack_fleet_stuck(sp->oid, sp->incarn, lmembers, nl, head,
-		also, now, cl_acks_stuck_ms(), sk, 1) : 0;
+		also, now, cl_acks_stuck_ms(), cl_acks_grace_ms(), sk, 1) : 0;
 	if (k > 0) {
 		h->stuck_node = member_node(sk[0].member);
 		h->stuck_mark = sk[0].mark;
