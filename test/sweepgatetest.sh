@@ -145,8 +145,9 @@ run() { # run <label> <copies> <cluster lines> <collection lines> [walk]
 	for n in 1 2 3; do start $n || { bad "$1: node $n did not start"; return; }; done
 	ready3 || { bad "$1: the fleet did not form"; return; }
 	F=$(fill 0 3000); [ "$F" = 3000 ] && ok "$1: 3,000 keys stored through node 1" || bad "$1: stored $F of 3,000"
-	# a round whose digests were taken before the burst reached a peer re-sends what was in flight,
-	# once: the count starts when every round asked so far is judged and walked
+	# a round a peer answers before the burst reached it re-sends what was in flight: the count
+	# starts once every copy has landed and every round asked so far is judged and walked
+	i=0; while [ $i -lt 30 ] && [ "$(short $2 3000)" != 0 ]; do sleep 1; i=$((i+1)); done
 	A1=$(asked)
 	judged_reach "${A1:-0}" 30
 	O2=$(older 2); O3=$(older 3)
