@@ -58,9 +58,11 @@
           so.  Every refusal, heard over the multicast group or from
           unicast seeds, now raises cluster.peer_refused (critical) on
           both sides, naming each refused peer and saying FLEET SPLIT
-          when one is a master of this cluster; /stats cluster.refused
-          lists them.  A node takes no mastership while it hears a
-          master of this cluster that it refuses.
+          when one is a master of this cluster (raised for a member
+          first, it is said again once the master is refused);
+          /stats cluster.refused lists them.  A node takes no
+          mastership while it hears a master of this cluster that it
+          refuses.
         * [cluster] A collection dropped at runtime kept its name in the
           digest a 0.7.5 node compares until that node restarted, so a
           0.7.5 member refused every peer restarted meanwhile - in a

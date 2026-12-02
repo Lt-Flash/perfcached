@@ -1380,7 +1380,12 @@ static void cond(const char *key, int on, int level, long long hold,
 		if (k->active) {
 			if (level != k->level)     /* worse, or better: said again */
 				raise_now(k, level, text, now);
-			else if (!strncmp(key, "config.", 7) && text && strcmp(k->text, text))
+			else if (!strcmp(key, "cluster.peer_refused") && text &&
+			         !strncmp(text, "FLEET SPLIT", 11) && strncmp(k->text, "FLEET SPLIT", 11))
+				/* a member refused first, then the master: the split is said again */
+				raise_now(k, level, text, now);
+			else if ((!strncmp(key, "config.", 7) || !strcmp(key, "cluster.peer_refused")) &&
+			         text && strcmp(k->text, text))
 				/* who differs moved (a member heard late): the words follow, unsaid */
 				snprintf(k->text, sizeof k->text, "%s", text);
 		} else if (now - k->true_since >= T(hold)) {
