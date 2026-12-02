@@ -408,7 +408,6 @@ static int self_freeze_marks;
  * rule (a 10 s tick) */
 static int self_gap_no_copies;
 static long long acks_stuck_ms = 30000;    /* a stuck mark: still 30 s */
-static long long acks_grace_ms = 180000;   /* a restarted member catches up first: 3 min */
 _Static_assert(CLACKF_MEMBERS == PC_CL_MAXMEMBERS,
 	"clackf holds every member a fleet can have");
 /* PERFCACHED_TEST_NO_HOLDQ: announce no HOLDQ bit and drop M_HOLD_Q, as an older build, so a suite
@@ -12153,7 +12152,6 @@ int cl_self_gap_no_copies(void)      { return self_gap_no_copies; }
 int cl_self_no_autoscale(void)       { return self_no_autoscale; }
 int cl_self_as_deaf(void)            { return self_as_deaf; }
 long long cl_acks_stuck_ms(void)     { return acks_stuck_ms; }
-long long cl_acks_grace_ms(void)     { return acks_grace_ms; }
 int cl_resync_floor(void)            { return C.resync_floor; }
 void cl_resync_floor_clear(void)     { C.resync_floor = 0; }
 void cl_st_acks_floors(void)         { C.st.acks_floors++; }
@@ -12286,9 +12284,6 @@ int pc_cluster_init(const char *mcast_addr, int mcast_port,
 	}
 	if (getenv("PERFCACHED_TEST_ACKS_STUCK_MS"))
 		acks_stuck_ms = atoll(getenv("PERFCACHED_TEST_ACKS_STUCK_MS"));
-	if (getenv("PERFCACHED_TEST_ACKS_STUCK_MS"))
-		acks_grace_ms = getenv("PERFCACHED_TEST_ACKS_GRACE_MS") ?
-			atoll(getenv("PERFCACHED_TEST_ACKS_GRACE_MS")) : 0;
 	self_gap_no_copies = getenv("PERFCACHED_TEST_GAP_NO_COPIES") != NULL;
 	if (getenv("PERFCACHED_TEST_NO_ACKS")) {
 		self_no_acks = 1;

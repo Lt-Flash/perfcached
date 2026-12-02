@@ -152,6 +152,19 @@ int pc_cluster_tomb_alert(struct pc_tomb_alert *out)
 static int catchup_by_marks;           /* set each tick */
 
 /* tests only: PERFCACHED_TEST_TOMB_BURST=<n> - the catch-up's per-tick bound (4,000) */
+/* a restarted member catches up for 3 min before it can be stuck; a suite that shortens the stuck
+ * time (PERFCACHED_TEST_ACKS_STUCK_MS) gets none unless PERFCACHED_TEST_ACKS_GRACE_MS */
+long long cl_acks_grace_ms(void)
+{
+	static long long g = -1;
+
+	if (g < 0)
+		g = !getenv("PERFCACHED_TEST_ACKS_STUCK_MS") ? 180000 :
+			getenv("PERFCACHED_TEST_ACKS_GRACE_MS") ?
+			atoll(getenv("PERFCACHED_TEST_ACKS_GRACE_MS")) : 0;
+	return g;
+}
+
 static unsigned int catchup_burst(void)
 {
 	static unsigned int b;
