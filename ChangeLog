@@ -1,3 +1,19 @@
+========================== Release 0.7.5.5 =============================
+
+2026-12-03  Yury Kirsanov
+        * [upgrade] 0.7.5.x to 0.7.5.5 is a rolling restart: members
+          first, the master last, one node at a time, each once its
+          stats.cluster.restart.safe says so.  Create, drop or rename no
+          collection while the fleet is mixed.  From 0.7.5, 0.7.5.1 or
+          0.7.5.2, 0.7.5.3's stricter config check applies: run
+          perfcached -C on each node's config before restarting it.
+          libperfd stays 0.7.6.3.
+        * [code] A release of code shape only: the largest source files
+          (the cluster, upstream, verb and protocol code) are cut into
+          modules, each with its own unit test.  No behaviour, cluster
+          wire, config, log line or /stats key changes; a fleet mixing
+          0.7.5.3 and 0.7.5.5 nodes cannot tell them apart.
+
 ========================== Release 0.7.5.3 =============================
 
 2026-11-27  Yury Kirsanov

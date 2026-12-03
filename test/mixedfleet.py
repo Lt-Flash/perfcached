@@ -4,6 +4,7 @@
   fill <port> <prefix> <n>   set <prefix>0..n-1 = v-<prefix><i>; prints the count set
   check <port> <prefix> <n>  how many of them read back with their value
   keys <port>                the /stats key paths, one per line (per-node names folded to *)
+  keydiff <ref> <new>        the shared key count, then the paths only one side has
   alert <port> <key>         the active alert <key>'s text, "" when none
 """
 import json
@@ -78,6 +79,28 @@ def main(a):
         out = set()
         paths(stats(a[1]), "", out)
         print("\n".join(sorted(out)))
+    elif a[0] == "keydiff":
+        # keydiff <ref port> <new port>: the shared key count, then "- path"/"+ path" for the
+        # differences; a list empty on either side (hot keys, sampled traffic) excuses its entries
+        ka, kb = set(), set()
+        paths(stats(a[1]), "", ka)
+        paths(stats(a[2]), "", kb)
+
+        def excused(x, other):
+            i = x.find("[]")
+            while i >= 0:
+                q = x[:i + 2]
+                if not any(y.startswith(q) for y in other):
+                    return True
+                i = x.find("[]", i + 2)
+            return False
+        print(len(ka & kb))
+        for x in sorted(ka - kb):
+            if not excused(x, kb):
+                print("- " + x)
+        for x in sorted(kb - ka):
+            if not excused(x, ka):
+                print("+ " + x)
     elif a[0] == "alert":
         try:
             r = stats(a[1])

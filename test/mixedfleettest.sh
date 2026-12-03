@@ -121,12 +121,13 @@ seen 17122 o 300 && ok "B: ... all 300 read back on this build" ||
 # ---- C: the same /stats keys from both builds, compared member to member
 M=$(master 1 2 3)
 R=1; [ "$M" = 1 ] && R=3
-mf keys 17122 > "$D/keys.new"; mf keys "1712$R" > "$D/keys.old"
-if [ -s "$D/keys.new" ] && [ "$(w "$(st 2)" 1)" = "$(w "$(st $R)" 1)" ] && cmp -s "$D/keys.new" "$D/keys.old"; then
-	ok "C: node 2 (this build) and node $R (reference), both $(w "$(st 2)" 1)s: the same $(wc -l < "$D/keys.new") /stats keys"
+mf keydiff "1712$R" 17122 > "$D/keys.diff"
+nk=$(head -1 "$D/keys.diff")
+if [ "${nk:-0}" -gt 0 ] 2>/dev/null && [ "$(w "$(st 2)" 1)" = "$(w "$(st $R)" 1)" ] && [ "$(wc -l < "$D/keys.diff")" = 1 ]; then
+	ok "C: node 2 (this build) and node $R (reference), both $(w "$(st 2)" 1)s: the same $nk /stats keys"
 else
 	bad "C: /stats keys differ between this build and the reference (- reference, + this build):"
-	diff "$D/keys.old" "$D/keys.new" | grep '^[<>]' | sed 's/^</  -/; s/^>/  +/' | head -20
+	tail -n +2 "$D/keys.diff" | sed 's/^/  /' | head -20
 fi
 
 # ---- D: the master killed: the other two elect; it returns as this build (so both builds stay)
@@ -148,13 +149,15 @@ seen "1712$M" d 200 && seen "1712$M" n 300 && ok "D: ... and it holds what was w
 	bad "D: node $M ($NB) holds $(mf check "1712$M" n 300)/300 and $(mf check "1712$M" d 200)/200"
 norefuse D 1 2 3
 
-# ---- E: mastership on this build: a reference master is restarted as itself until this build holds it
-for t in 1 2; do
-	M=$(master 1 2 3)
-	[ -n "$M" ] && [ "$(bin_of $M)" = old ] || break
-	kill9 $M; sleep 1; start $M old || exit 1
-	formed 1 2 3 || break
-done
+# ---- E: mastership on this build: every reference node is killed, so only this build can elect
+# (the standby, else the highest address, wins); the reference nodes return as members of its fleet
+OLDS= NEWS=
+for n in 1 2 3; do [ "$(bin_of $n)" = old ] && OLDS="$OLDS $n" || NEWS="$NEWS $n"; done
+for n in $OLDS; do kill9 $n; done
+# shellcheck disable=SC2086
+formed $NEWS || bad "E: this build's nodes$NEWS did not elect after the reference nodes died"
+for n in $OLDS; do start $n old || exit 1; done
+formed 1 2 3 || bad "E: the reference nodes$OLDS did not rejoin: $(st 1) | $(st 2) | $(st 3)"
 M=$(master 1 2 3)
 if [ -n "$M" ] && [ "$(bin_of $M)" = new ]; then
 	ok "E: node $M (this build) is master"
