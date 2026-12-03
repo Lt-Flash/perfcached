@@ -108,6 +108,7 @@ struct pc_thread {
 	pthread_mutex_t mx;                 /* guards rq */
 	struct pc_rpcq rq;
 	int live;
+	int drains;                         /* runs rpc_drain: a broadcast queues to it */
 	int up;                             /* created: joined if start-up gives up */
 	struct pc_conn **conns;             /* this worker's client list, read on this worker only */
 };
@@ -208,19 +209,21 @@ const struct pc_psk_ctx *pc_psk_current(void)
 }
 
 /* apply a reload: reload.c refused it unless every changed key is a PC_RL_* one, so the new
- * snapshot is simply @nc's.  0, or -1 with @msg set. */
+ * snapshot is simply @nc's.  Both halves are built before either is published: 0, or -1 with
+ * @msg set and nothing changed. */
 int pc_live_reload(const struct pc_config *nc, unsigned int what,
 		char *msg, size_t ml)
 {
-	struct pc_live *nl;
+	struct pc_psk_ctx *t = NULL;
+	struct pc_live *nl = NULL;
 
 	if (what & PC_RL_CLIENT) {
 		if (!have_psk) {
 			snprintf(msg, ml, "client secrets: no encrypted door here, nothing to derive");
 		} else {
-			struct pc_psk_ctx *t = malloc(sizeof *t);
 			int i;
 
+			t = malloc(sizeof *t);
 			if (!t) {
 				snprintf(msg, ml, "out of memory for the new client keys");
 				return -1;
@@ -237,18 +240,26 @@ int pc_live_reload(const struct pc_config *nc, unsigned int what,
 					return -1;
 				}
 			t->n_client = nc->n_client_secrets;
-			__atomic_store_n(&PSK_CUR, t, __ATOMIC_RELEASE);
 		}
 	}
 	if (what & (PC_RL_RESP_ALLOW | PC_RL_HTTP_ALLOW | PC_RL_HTTP_TOKEN |
 	            PC_RL_RESP_PASSWORD | PC_RL_ENABLE | PC_RL_AUTH_TLS)) {
 		nl = live_from(nc);
 		if (!nl) {
+			if (t) {
+				sodium_memzero(t, sizeof *t);
+				free(t);
+			}
 			snprintf(msg, ml, "out of memory for the new settings");
 			return -1;
 		}
-		live_install(nl);
 	}
+	if (t)
+		__atomic_store_n(&PSK_CUR, t, __ATOMIC_RELEASE);
+	if (nl)
+		live_install(nl);
+	if (what & PC_RL_HTTP_TOKEN)
+		cfgsig_reloaded(nc);
 	return 0;
 }
 
@@ -296,13 +307,20 @@ static void thread_name(const char *name)
 #endif
 }
 
-static void slot_attach(struct pc_thread *t)
+/* @drains: the thread runs rpc_drain, so broadcasts are queued to it (set before live publishes it) */
+static void slot_attach_ex(struct pc_thread *t, int drains)
 {
 	self_slot = t;
 	t->tid = pthread_self();
+	t->drains = drains;
 	compat_thread_register(t->idx);
 	pc_qs_attach();                     /* a quiescence line */
 	__atomic_store_n(&t->live, 1, __ATOMIC_RELEASE);
+}
+
+static void slot_attach(struct pc_thread *t)
+{
+	slot_attach_ex(t, 0);
 }
 
 int pc_worker_id(void)
@@ -340,6 +358,8 @@ static void pc_broadcast(void (*fn)(int sender, void *param), void *param)
 			fn(t->idx, param);
 			continue;
 		}
+		if (!t->drains)                 /* it would never run there */
+			continue;
 		pthread_mutex_lock(&t->mx);
 		(void)pc_rpcq_put(&t->rq, fn, param);
 		pthread_mutex_unlock(&t->mx);
@@ -491,6 +511,7 @@ static void worker_loop_uring(struct worker_arg *wa, struct pc_ur *ur,
 		pc_conn_resume_paused();
 		pc_conn_resume_out();
 		pc_conn_resume_wal();
+		pc_conn_resume_sync();
 		pc_pubsub_flush_wakes();
 		pc_conn_flush_pushes();
 		pc_qs_exit();
@@ -512,6 +533,7 @@ static void worker_loop_uring(struct worker_arg *wa, struct pc_ur *ur,
 		}
 		tmo = pc_enum_pending() || pc_conn_hs_parked() || any_more ? 0
 			: pc_conn_wal_paused_open() ? 1
+			: pc_conn_sync_held_open() ? 10
 			: pc_conn_paused_open() || pc_conn_deny_open() ? 50
 			: (pc_conn_http_open() || pc_conn_udp_open() ||
 			   pc_conn_bufs_held() || pc_conn_out_paused_open() ? 1000 : -1);
@@ -601,7 +623,7 @@ static void *worker_main(void *p)
 	int use_uring = 0;
 	unsigned long long t_wake, t_wait;
 
-	slot_attach(wa->slot);
+	slot_attach_ex(wa->slot, 1);
 	{
 		char wn[16];
 
@@ -612,6 +634,7 @@ static void *worker_main(void *p)
 	pc_cluster_worker_register(wa->slot->idx, wa->slot->efd);
 	pc_pubsub_worker_register(wa->slot->idx, wa->slot->efd);
 	pc_upstream_worker_register(wa->slot->idx, wa->slot->efd);
+	pc_wal_worker_register(wa->slot->idx, wa->slot->efd);
 	pcache_ht_shadow_reads(1);          /* client reads only */
 	pc_conn_push_batching();
 	pc_pubsub_defer_wakes();
@@ -722,6 +745,7 @@ static void *worker_main(void *p)
 		pc_conn_resume_paused();
 		pc_conn_resume_out();
 		pc_conn_resume_wal();
+		pc_conn_resume_sync();
 		pc_pubsub_flush_wakes();
 		pc_conn_flush_pushes();
 		pc_qs_exit();                  /* parked across the wait */
@@ -733,6 +757,7 @@ static void *worker_main(void *p)
 		n = epoll_wait(ep, evs, 32,
 			pc_enum_pending() || pc_conn_hs_parked() ? 0
 			: pc_conn_wal_paused_open() ? 1
+			: pc_conn_sync_held_open() ? 10
 			: pc_conn_paused_open() || pc_conn_deny_open() ? 50
 			: (pc_conn_http_open() || pc_conn_udp_open() ||
 			   pc_conn_bufs_held() || pc_conn_out_paused_open() ? 1000 : -1));
@@ -880,7 +905,7 @@ static void *maint_main(void *p)
 	long long gleft;
 	int i, k, n;
 
-	slot_attach(p);
+	slot_attach_ex(p, 1);
 	thread_name("pc-maint");
 	while (!stop_flag) {
 		pc_qs_exit();                  /* parked across the sleep */
@@ -1056,7 +1081,7 @@ static void *wal_main(void *p)
 	struct pollfd pf;
 	int timeout = 200;
 
-	slot_attach(p);
+	slot_attach_ex(p, 1);
 	thread_name("pc-wal");
 	pc_wal_set_wakeup(self_slot->efd);
 	pf.fd = self_slot->efd;
@@ -1366,11 +1391,15 @@ int pc_daemon_run(struct pc_config *cfg)
 				cfg->col[i].name);
 			return 1;
 		}
-		pc_store_register(cfg->col[i].name, cols[i].ht,
-			cfg->col[i].pull,
-			cfg->col[i].mode == PC_MODE_PROXY,
-			cfg->col[i].mode == PC_MODE_SHARD,
-			cfg->col[i].eager, cfg->col[i].buckets_log2);
+		if (pc_store_register(cfg->col[i].name, cols[i].ht,
+		        cfg->col[i].pull,
+		        cfg->col[i].mode == PC_MODE_PROXY,
+		        cfg->col[i].mode == PC_MODE_SHARD,
+		        cfg->col[i].eager, cfg->col[i].buckets_log2)) {
+			LM_ERR("collection '%s': cannot register it\n",
+				cfg->col[i].name);
+			return 1;
+		}
 		if (cfg->col[i].has_autoscale)
 			pc_store_set_autoscale_idx(i, cfg->col[i].autoscale);
 		if (cfg->col[i].has_redis_types)
@@ -1390,6 +1419,7 @@ int pc_daemon_run(struct pc_config *cfg)
 	if (pc_dir_lock(cfg->state_dir, "state_dir", 1) != 0 ||
 	        pc_dir_lock(cfg->wal_dir, "wal dir", 0) != 0)
 		return 1;
+	pc_reload_started();
 	/* the collections clients created, BEFORE the replay and the snapshot import: both drop
 	 * records for a collection name they cannot resolve */
 	if (pc_store_load(cfg->state_dir) != 0)
@@ -1429,7 +1459,10 @@ int pc_daemon_run(struct pc_config *cfg)
 		LM_ERR("observability init failed\n");
 		return 1;
 	}
-	pc_pubsub_init(cfg->workers + 8);             /* worker ids are 1-based */
+	if (pc_pubsub_init(cfg->workers + 8) != 0) {  /* worker ids are 1-based */
+		LM_ERR("pub/sub: out of memory for its tables\n");
+		return 1;
+	}
 	/* read-through: the collections exist, the workers do not */
 	if (pc_upstream_init(cfg, cfg->workers + 8) != 0)
 		return 1;
@@ -1444,8 +1477,7 @@ int pc_daemon_run(struct pc_config *cfg)
 	 * the reserve covers listeners, threads, cluster, WAL/RDB and a few HTTP doors for /stats */
 	{
 		struct rlimit rl;
-		long reserve = 64 + 2L * (cfg->workers + 8) + cfg->n_listen
-			+ (cfg->cl_enabled ? 16 : 0) + 16;
+		long reserve = pc_config_fd_reserve(cfg);
 		long want = cfg->max_clients ? cfg->max_clients + reserve : 0;
 		long avail;
 
@@ -1585,10 +1617,11 @@ int pc_daemon_run(struct pc_config *cfg)
 
 		/* bring the WAL up - explicit knobs win, the probe's
 		 * policy fills what the config left at 0 */
-		if (cfg->wal_fsync == 1 &&
+		if ((cfg->wal_fsync == 1 || cfg->wal_fsync == 3) &&
 		        strcmp(pol.fsync_recommend, "always"))
-			LM_WARN("wal: fsync=always configured but the probe "
-				"recommends %s on this device\n", pol.fsync_recommend);
+			LM_WARN("wal: fsync=%s configured but the probe "
+				"recommends %s on this device\n", cfg->wal_fsync == 3 ?
+				"sync" : "always", pol.fsync_recommend);
 		{
 			static const struct pc_rdb_rule defrules[] = {
 				{ 900, 1 }, { 300, 10 }, { 60, 10000 } };
@@ -1624,6 +1657,9 @@ int pc_daemon_run(struct pc_config *cfg)
 			/* before the checkpoint below, whose marker is
 			 * stamped with this sequence */
 			pc_wal_seq_atleast(rst.last_seq);
+			/* and above the snapshot's marker: a log lost to a power loss can end below it */
+			if (rst.rdb_ok)
+				pc_wal_seq_atleast(rst.marker);
 			/* the loaded snapshot covers what it covers,
 			 * checkpoint or not - pc_wal_init asks below */
 			if (rst.rdb_ok)
@@ -1640,7 +1676,7 @@ int pc_daemon_run(struct pc_config *cfg)
 		/* fsync = always fsyncs once per drained batch, so the ring must absorb the fdatasync window:
 		 * on ms-class storage 1 MB overflows and DROPS acknowledged writes - take the probe's depth */
 		ring_kb = cfg->wal_ring_kb;
-		if (cfg->wal_fsync == 1 && !cfg->wal_ring_kb_set &&
+		if ((cfg->wal_fsync == 1 || cfg->wal_fsync == 3) && !cfg->wal_ring_kb_set &&
 		        pol.ring_kb_always > ring_kb) {
 			LM_NOTICE("wal: fsync = always on %lldus-p99 storage - "
 				"ring %d -> %d KB per writer so the pump's "
@@ -1650,7 +1686,7 @@ int pc_daemon_run(struct pc_config *cfg)
 				pc_wal_probe_result()->fsync_p99_us : 0,
 				ring_kb, pol.ring_kb_always);
 			ring_kb = pol.ring_kb_always;
-		} else if (cfg->wal_fsync == 1 && !pol.ring_kb_always) {
+		} else if ((cfg->wal_fsync == 1 || cfg->wal_fsync == 3) && !pol.ring_kb_always) {
 			LM_WARN("wal: fsync = always with no probe - the ring "
 				"depth CANNOT be sized for this device.  If "
 				"fdatasync here takes milliseconds the ring "
@@ -1659,7 +1695,7 @@ int pc_daemon_run(struct pc_config *cfg)
 				"after a restart.  Set [wal] probe = auto, or "
 				"raise ring_kb.\n");
 		}
-		if (cfg->wal_fsync == 1 && pol.fsync_recommend &&
+		if ((cfg->wal_fsync == 1 || cfg->wal_fsync == 3) && pol.fsync_recommend &&
 		        strcmp(pol.fsync_recommend, "always") != 0 &&
 		        pc_wal_probe_result()) {
 			LM_WARN("wal: fsync = always but this device measures "
@@ -1706,7 +1742,8 @@ int pc_daemon_run(struct pc_config *cfg)
 		pc_wal_set_segments_max(cfg->wal_segments_max);
 		if (pc_wal_init(cfg->wal_dir,
 		        cfg->wal_fsync == 1 ? PC_WFSYNC_ALWAYS :
-		        cfg->wal_fsync == 2 ? PC_WFSYNC_NO : PC_WFSYNC_EVERYSEC,
+		        cfg->wal_fsync == 2 ? PC_WFSYNC_NO :
+		        cfg->wal_fsync == 3 ? PC_WFSYNC_SYNC : PC_WFSYNC_EVERYSEC,
 		        cfg->wal_segment_mb ? cfg->wal_segment_mb : pol.segment_mb,
 		        cfg->wal_segments, ring_kb, wnr, wkb) != 0) {
 			free(wkb);
@@ -2069,6 +2106,7 @@ int pc_daemon_run(struct pc_config *cfg)
 				nw, w);
 	}
 	pc_metrics_mark_start();       /* uptime counts from HERE: a slow recovery is not uptime */
+	pcache_arena_flush_private();  /* the replay's and imports' cells: this thread allocates no more */
 	LM_NOTICE("perfcached ready: %d workers, %d collections, %d "
 		"listeners, arena %s\n", nw, n_cols, cfg->n_listen,
 		cfg->backing_heap ? "heap" : "reserved");
@@ -2077,6 +2115,7 @@ int pc_daemon_run(struct pc_config *cfg)
 		pthread_join(wargs[i].slot->tid, NULL);
 	pc_upstream_shutdown();                       /* no gate runs now */
 	pthread_join(mt->tid, NULL);
+	pc_alerts_stop();                             /* the last digest, while mail is up */
 	pc_mail_stop();                               /* after the alert source */
 	if (rt)
 		pthread_join(rt->tid, NULL);

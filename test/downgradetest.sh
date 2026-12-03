@@ -33,6 +33,7 @@ dir = $1
 probe = no
 fsync = always
 save = off
+segment_mb = 8
 ${2:-}
 [collection th]
 buckets_log2 = 8

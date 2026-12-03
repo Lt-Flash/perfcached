@@ -48,18 +48,24 @@
 #include "winctr_tw.h"
 #include "verbs.h"
 #include "upstreamint.h"
+#include "upstate.h"
+#include "upwt.h"
+#include "upwriter.h"
+#include "uprtgate.h"
+#include "uprewarm.h"
+#include "uppass.h"
+#include "uppull.h"
 
-static void rb_free(struct up_rb *rb, int n);
-static struct up_wq *wq;
-static int wq_n;
+struct up_wq *wq;
+int wq_n;
 const char *const upws_name[] = { "ok", "starting", "no master",
 	"two masters, no replica names one", "the master is not answering" };
 const char *const updr_name[] = { "idle", "running", "done",
 	"stopped", "failed" };
 struct up_col up_cols[UP_MAX_COLS];
-static int ncols;
+int ncols;
 static char up_state_dir[1024];       /* for the re-warm names file */
-static unsigned int next_id = 1;
+unsigned int next_id = 1;
 
 int pc_upstream_any(void)
 {
@@ -166,6 +172,7 @@ int pc_upstream_health(int i, struct pc_up_health *h)
 		sh->host = sh->hbuf;
 		sh->conns_up = __atomic_load_n(&s->conns_up, __ATOMIC_RELAXED);
 		sh->tracking_on = __atomic_load_n(&s->inv_id, __ATOMIC_ACQUIRE) > 0;
+		sh->failing = __atomic_load_n(&s->failing, __ATOMIC_RELAXED);
 		sh->state = srv_state(s);
 		sh->role = __atomic_load_n(&s->role, __ATOMIC_RELAXED);
 		sh->link_down = __atomic_load_n(&s->link_down, __ATOMIC_RELAXED);
@@ -221,7 +228,7 @@ int bcast_state(const struct up_col *uc)
 	return up && on == up ? 1 : 0;
 }
 
-static int allowed(const struct up_col *uc, const char *k, size_t kl)
+int allowed(const struct up_col *uc, const char *k, size_t kl)
 {
 	int i;
 
@@ -293,7 +300,7 @@ static struct pcache_relay *relay_share(const struct pcache_relay *r)
 	return &u->r;
 }
 
-static void relay_free(struct pcache_relay *r)
+void relay_free(struct pcache_relay *r)
 {
 	while (r) {
 		struct up_relay *u = (struct up_relay *)r;
@@ -305,16 +312,27 @@ static void relay_free(struct pcache_relay *r)
 	}
 }
 
-static void post_done(int worker, const struct up_done *d)
+/* a completion that cannot be posted: what it owns freed; a dropped invalidation becomes
+ * a drop of every record written through at the next drain */
+static void post_drop(const struct up_done *d)
+{
+	if ((d->kind == UPD_INV || d->kind == UPD_INVALL) && d->col >= 0 &&
+	    d->col < ncols)
+		__atomic_store_n(&up_cols[d->col].inv_all_pending, 1, __ATOMIC_RELEASE);
+	free(d->key);
+	free(d->val);
+	free(d->fwd);
+	rb_free(d->rb, d->nrb);
+	relay_free(d->relay);
+}
+
+void post_done(int worker, const struct up_done *d)
 {
 	struct up_wq *w;
 	uint64_t one = 1;
 
 	if (worker < 0 || worker >= wq_n) {
-		free(d->key);
-		free(d->val);
-		rb_free(d->rb, d->nrb);
-		relay_free(d->relay);
+		post_drop(d);
 		return;
 	}
 	w = &wq[worker];
@@ -329,10 +347,7 @@ static void post_done(int worker, const struct up_done *d)
 			pthread_mutex_unlock(&w->mx);
 			LM_ERR("upstream: no memory to post a completion - a "
 				"client connection stays held\n");
-			free(d->key);
-			free(d->val);
-			rb_free(d->rb, d->nrb);
-			relay_free(d->relay);
+			post_drop(d);
 			return;
 		}
 		w->q = nq;
@@ -361,21 +376,10 @@ static void post(int worker, unsigned int id, int status,
 
 static void own_apply(struct up_col *uc, const char *k, size_t kl);
 static void pull_apply(struct up_col *uc, const struct up_done *d);
-static void wt_apply(struct up_col *uc, const struct up_done *d);
-static void fa_push(struct up_fwd *f, const struct up_done *d);
-/* the writer's job plumbing, used by the forwarded-op path above it */
-static struct up_wjob *wt_job_new(const struct pc_upfw *fw);
-static void wt_job_free(struct up_wjob *j);
-static void wt_queue(struct up_col *uc, struct up_wjob *j);
-static void wt_err_add(struct up_col *uc, const char *kind, const char *cmd,
-		size_t cl, const char *key, size_t kl, const char *msg, size_t ml);
-static void wt_count_owned(struct up_col *uc);
-static void wt_refused_note(struct up_col *uc, const char *what, size_t wl,
-		const char *msg);
 /* ---- write-through invalidation: a worker drops each key broadcast tracking reports ---- */
 /* is @key's through copy another node's to fetch and hold (the owner in shard, the K holders
  * in spread when this node is not one)?  0 in eager, store, proxy and outside a cluster */
-static int through_elsewhere(pcache_htable_t *ht, const char *col,
+int through_elsewhere(pcache_htable_t *ht, const char *col,
 		size_t collen, const char *key, size_t kl)
 {
 	int k;
@@ -392,7 +396,7 @@ static int through_elsewhere(pcache_htable_t *ht, const char *col,
 
 /* the worker that applies them: the first registered (workers are slots 1..n, there is no
  * worker 0); -1 before any has registered */
-static int inv_worker(void)
+int inv_worker(void)
 {
 	int i;
 
@@ -413,8 +417,10 @@ static void inv_post(struct up_col *uc, const char *k, size_t kl)
 	d.kind = UPD_INV;
 	d.col = uc->idx;
 	d.key = malloc(kl ? kl : 1);
-	if (!d.key)
+	if (!d.key) {
+		post_drop(&d);
 		return;
+	}
 	memcpy(d.key, k, kl);
 	d.klen = kl;
 	post_done(w, &d);
@@ -422,7 +428,7 @@ static void inv_post(struct up_col *uc, const char *k, size_t kl)
 
 /* a gap in the tracking (a connection lost or new, a FLUSHALL) may have missed any change:
  * every record written through goes, not the fleet's own keys under allow ("1") */
-static void inv_post_all(struct up_col *uc)
+void inv_post_all(struct up_col *uc)
 {
 	struct up_done d;
 	int w = inv_worker();
@@ -441,7 +447,7 @@ static void inv_post_all(struct up_col *uc)
 
 /* a turn on the store's tables, for the upstream's own threads (attached at their start); a worker
  * already inside one keeps it.  1 entered here: qs_out(1) leaves */
-static int qs_in(void)
+int qs_in(void)
 {
 	if (pc_qs_inside())
 		return 0;
@@ -449,7 +455,7 @@ static int qs_in(void)
 	return 1;
 }
 
-static void qs_out(int entered)
+void qs_out(int entered)
 {
 	if (entered)
 		pc_qs_exit();
@@ -457,7 +463,7 @@ static void qs_out(int entered)
 
 /* the no-fall entry's value ('1', 't' or 'g'), 0 when none; uncounted, like every gate
  * look at the companion */
-static int nofall_mark(struct up_col *uc, const str *k)
+int nofall_mark(struct up_col *uc, const str *k)
 {
 	pcache_htable_t *nf = pc_store_find(uc->nf, uc->nflen);
 	unsigned char m = 0;
@@ -472,7 +478,7 @@ static int nofall_mark(struct up_col *uc, const str *k)
  * T594: a writer stores the record BEFORE its mark, so the record is looked for again after the
  * mark was seen, and only that version of the mark goes - a read that missed the record must not
  * drop the mark of a write landing meanwhile (the record kept, unmarked, fleet_owned for good) */
-static int nofall_bare_t(struct up_col *uc, const str *k)
+int nofall_bare_t(struct up_col *uc, const str *k)
 {
 	pcache_htable_t *nf = pc_store_find(uc->nf, uc->nflen);
 	pcache_htable_t *ht;
@@ -490,7 +496,7 @@ static int nofall_bare_t(struct up_col *uc, const str *k)
 
 /* tests only: PERFCACHED_TEST_BARE_GAP_US=<us> holds a read between missing the record and
  * looking at its mark - the window a write's record and mark land in (T594) */
-static void bare_test_gap(void)
+void bare_test_gap(void)
 {
 	static int us = -1;
 
@@ -506,13 +512,8 @@ static void bare_test_gap(void)
 		usleep((useconds_t)us);
 }
 
-static int join_key(struct up_col *uc, const char *k, size_t kl,
-		struct up_req *r, int own, int own_worker, int full);
-static void rewarm_save(struct up_col *uc, const char *state_dir);
-static void rewarm_load(struct up_col *uc, const char *state_dir);
-
 /* FNV-1a over the key */
-static uint64_t echo_hash(const char *k, size_t kl)
+uint64_t echo_hash(const char *k, size_t kl)
 {
 	uint64_t h = 1469598103934665603ULL;
 	size_t i;
@@ -524,18 +525,18 @@ static uint64_t echo_hash(const char *k, size_t kl)
 
 /* a removal of copies or records, bracketed for a read the gate let through while it ran
  * (pc_upstream_resp_lost): begun before the first entry goes, done after the last */
-static void rm_begin(struct up_col *uc)
+void rm_begin(struct up_col *uc)
 {
 	__atomic_add_fetch(&uc->rm_begin, 1, __ATOMIC_SEQ_CST);
 }
 
-static void rm_end(struct up_col *uc)
+void rm_end(struct up_col *uc)
 {
 	__atomic_add_fetch(&uc->rm_end, 1, __ATOMIC_RELEASE);
 }
 
 /* this node applied a write-through of @k now (wt_apply) */
-static void echo_note(struct up_col *uc, const char *k, size_t kl)
+void echo_note(struct up_col *uc, const char *k, size_t kl)
 {
 	uint64_t h;
 
@@ -632,13 +633,6 @@ static void inv_apply(struct up_col *uc, const char *key, size_t klen)
 		echo_refetch(uc, ht, &k);
 }
 
-struct inv_keys {
-	str *k;
-	char *mk;                          /* the mark, 't' or 'g' */
-	unsigned int *wt;                  /* the record's last write tick */
-	int n, cap;
-};
-
 static int inv_collect(const str *key, const str *val,
 		const struct pcache_rec_meta *mt, void *ctx)
 {
@@ -675,7 +669,7 @@ static int inv_collect(const str *key, const str *val,
 }
 
 /* newest-written first: the keys a client is likeliest to ask for next come back first */
-static int rw_cmp_desc(const void *a, const void *b)
+int rw_cmp_desc(const void *a, const void *b)
 {
 	unsigned int x = *(const unsigned int *)a, y = *(const unsigned int *)b;
 
@@ -684,7 +678,7 @@ static int rw_cmp_desc(const void *a, const void *b)
 
 /* room for one more name on the re-warm list, under mx: the names already fetched are moved out
  * before it grows, so a long run's re-queues do not grow it for ever.  0, -1 no memory */
-static int rw_room(struct up_col *uc)
+int rw_room(struct up_col *uc)
 {
 	int nc;
 	str *nr;
@@ -704,58 +698,6 @@ static int rw_room(struct up_col *uc)
 	uc->rw = nr;
 	uc->rw_cap = nc;
 	return 0;
-}
-
-/* the names of the 't' records a gap dropped go on the re-warm list, bounded by
- * upstream_rewarm_max; the pacer (rewarm_tick) fetches them again */
-static void rewarm_queue(struct up_col *uc, struct inv_keys *ik)
-{
-	int i, kept = 0, dropped = 0, nt = 0;
-	unsigned int *order;
-
-	for (i = 0; i < ik->n; i++)
-		if (ik->mk[i] == 't')
-			nt++;
-	order = nt ? malloc((size_t)nt * 2 * sizeof *order) : NULL;
-	if (order) {
-		int j = 0;
-
-		for (i = 0; i < ik->n; i++)
-			if (ik->mk[i] == 't') {
-				order[2 * j] = ik->wt[i];
-				order[2 * j + 1] = (unsigned int)i;
-				j++;
-			}
-		qsort(order, (size_t)nt, 2 * sizeof *order, rw_cmp_desc);
-	}
-	pthread_mutex_lock(&uc->mx);
-	for (i = 0; i < (order ? nt : ik->n); i++) {
-		int at = order ? (int)order[2 * i + 1] : i;
-
-		if (!order && ik->mk[at] != 't')
-			continue;
-		if (uc->rewarm_max <= 0 || uc->rw_n - uc->rw_head >= uc->rewarm_max) {
-			dropped++;
-			continue;
-		}
-		if (rw_room(uc) != 0) {
-			dropped++;
-			continue;
-		}
-		uc->rw[uc->rw_n++] = ik->k[at];   /* the name moves: not freed below */
-		ik->k[at].s = NULL;
-		kept++;
-	}
-	if (kept && uc->rw_n - uc->rw_head == kept)
-		uc->rw_runs++;                 /* a run starts (nothing was queued) */
-	uc->rw_dropped += (unsigned long long)dropped;
-	uc->rw_last_ms = now_ms();
-	pthread_mutex_unlock(&uc->mx);
-	free(order);
-	if (kept)
-		LM_NOTICE("collection '%s': re-warming %d of them in the background "
-			"at %d keys/s%s\n", uc->name, kept, uc->drain_rate,
-			dropped ? " (the rest over upstream_rewarm_max: when read)" : "");
 }
 
 static void inv_apply_all(struct up_col *uc)
@@ -803,129 +745,15 @@ static void inv_apply_all(struct up_col *uc)
 	free(ik.wt);
 }
 
-/* one name onto the re-warm list, under mx: a copy a tracking change flushed, or fetched while
- * its server's tracking was not up; 1 queued, 0 not (over upstream_rewarm_max) */
-static int rewarm_add_locked(struct up_col *uc, const char *k, size_t kl)
-{
-	char *c;
-
-	if (uc->rewarm_max <= 0 || uc->rw_n - uc->rw_head >= uc->rewarm_max) {
-		uc->rw_dropped++;
-		return 0;
-	}
-	if (rw_room(uc) != 0) {
-		uc->rw_dropped++;
-		return 0;
-	}
-	c = malloc(kl ? kl : 1);
-	if (!c) {
-		uc->rw_dropped++;
-		return 0;
-	}
-	memcpy(c, k, kl);
-	if (uc->rw_n == uc->rw_head)
-		uc->rw_runs++;                 /* a run starts (nothing was queued) */
-	uc->rw[uc->rw_n].s = c;
-	uc->rw[uc->rw_n].len = (int)kl;
-	uc->rw_n++;
-	uc->rw_requeued++;
-	return 1;
-}
-
-static struct up_srv *pick_rw(struct up_col *uc, uint32_t allow);
-
-/* the pacer, once a loop of an invalidation thread: up to drain_rate names a second, at most
- * RW_QUEUE_CAP fetches queued; a name a client read fetched already is skipped */
-#define RW_QUEUE_CAP 512
-static void rewarm_tick_in(struct up_col *uc)
-{
-	pcache_htable_t *ht;
-	long long now, budget;
-	int queued = 0, i, started = 0, skipped = 0;
-
-	/* a gap seen before any worker registered waited for the first request's drain;
-	 * the re-warm needs it applied now, traffic or not */
-	if (__atomic_load_n(&uc->inv_all_pending, __ATOMIC_ACQUIRE) &&
-	    inv_worker() >= 0 &&
-	    __atomic_exchange_n(&uc->inv_all_pending, 0, __ATOMIC_ACQ_REL))
-		inv_post_all(uc);
-	if (!uc->rw_n)
-		return;
-	ht = pc_store_find(uc->name, uc->nlen);
-	if (!ht)
-		return;
-	pthread_mutex_lock(&uc->mx);
-	if (uc->rw_head >= uc->rw_n) {
-		pthread_mutex_unlock(&uc->mx);
-		return;
-	}
-	/* not before a server's tracking is up: at a start, a name fetched on a server still connecting
-	 * was untracked, or flushed when its tracking came up, and lost */
-	if (!pick_rw(uc, ~0u)) {
-		pthread_mutex_unlock(&uc->mx);
-		return;
-	}
-	now = now_ms();
-	budget = (long long)uc->drain_rate * (now - uc->rw_last_ms) / 1000;
-	if (budget > uc->drain_rate)
-		budget = uc->drain_rate;
-	if (budget <= 0) {
-		pthread_mutex_unlock(&uc->mx);
-		return;
-	}
-	uc->rw_last_ms = now;
-	for (i = 0; i < srv_n(uc); i++)
-		queued += uc->srv[i].queued;
-	if (budget > RW_QUEUE_CAP - queued)
-		budget = RW_QUEUE_CAP - queued;
-	uc->rw_dispatch = 1;               /* join_key routes to pick_rw */
-	while (budget > 0 && uc->rw_head < uc->rw_n) {
-		str *k = &uc->rw[uc->rw_head++];
-		unsigned char fl = 0, mark = 0;
-		unsigned int exp = 0;
-
-		if (pcache_ht_shadow_peek(ht, k, &fl, &mark, &exp) == 0) {
-			skipped++;                 /* a read got there first */
-		} else if (join_key(uc, k->s, (size_t)k->len, NULL, 0, -1, 1) == 0) {
-			started++;
-			budget--;
-		}
-		free(k->s);
-		k->s = NULL;
-	}
-	uc->rw_dispatch = 0;
-	uc->rw_started += (unsigned long long)started;
-	uc->rw_skipped += (unsigned long long)skipped;
-	if (uc->rw_head >= uc->rw_n) {
-		uc->rw_head = uc->rw_n = 0;    /* the run is over: the list is reused */
-		pthread_mutex_unlock(&uc->mx);
-		LM_NOTICE("collection '%s': the re-warm is done - %llu fetched again, "
-			"%llu already back by a read\n", uc->name,
-			(unsigned long long)uc->rw_started,
-			(unsigned long long)uc->rw_skipped);
-		return;
-	}
-	pthread_mutex_unlock(&uc->mx);
-}
-
-/* the tick holds its table inside a quiescence turn: a resize or a drop retires it only after */
-static void rewarm_tick(struct up_col *uc)
-{
-	int q = qs_in();
-
-	rewarm_tick_in(uc);
-	qs_out(q);
-}
-
 /* the result being re-run on this worker (pc_upstream_drain sets it for the one completion it
  * hands to proto; the gate takes it once) */
-static __thread struct up_done *wt_cur;
+__thread struct up_done *wt_cur;
 /* the copies that found no room, for the request being re-run (the gate takes them once,
  * as rl_live, until the next gate or the drain) */
-static __thread struct pcache_relay *rl_cur;
-static __thread struct pcache_relay *rl_live;
+__thread struct pcache_relay *rl_cur;
+__thread struct pcache_relay *rl_live;
 
-static void relay_drop(void)
+void relay_drop(void)
 {
 	if (rl_live) {
 		rl_live = NULL;
@@ -1019,102 +847,6 @@ void pc_upstream_drain(int worker)
 	}
 }
 
-/* ---- the gate ---------------------------------------------------------- */
-
-/* command classes (upstream.h: PC_UPC_*) */
-#define UPC_NONE   PC_UPC_NONE
-#define UPC_READ   PC_UPC_READ
-#define UPC_MUTATE PC_UPC_MUTATE
-#define UPC_PLAIN  PC_UPC_PLAIN
-#define UPC_PROBE  PC_UPC_PROBE
-
-/* which arguments are keys */
-#define UPK_FIRST  0                   /* argv[1] */
-#define UPK_ALL    1                   /* argv[1..] */
-
-struct up_cmd {
-	const char *name;
-	int cls;
-	int keys;
-};
-
-static const struct up_cmd up_cmds[] = {
-	{ "GET", UPC_READ, UPK_FIRST }, { "MGET", UPC_READ, UPK_ALL },
-	{ "EXISTS", UPC_PROBE, UPK_ALL }, { "TYPE", UPC_PROBE, UPK_FIRST },
-	{ "TTL", UPC_PROBE, UPK_FIRST }, { "PTTL", UPC_PROBE, UPK_FIRST },
-	{ "HGET", UPC_READ, UPK_FIRST }, { "HMGET", UPC_READ, UPK_FIRST },
-	{ "HEXISTS", UPC_READ, UPK_FIRST }, { "HLEN", UPC_READ, UPK_FIRST },
-	{ "HSTRLEN", UPC_READ, UPK_FIRST }, { "HKEYS", UPC_READ, UPK_FIRST },
-	{ "HVALS", UPC_READ, UPK_FIRST }, { "HGETALL", UPC_READ, UPK_FIRST },
-	{ "HRANDFIELD", UPC_READ, UPK_FIRST }, { "HSCAN", UPC_READ, UPK_FIRST },
-	{ "JSON.GET", UPC_READ, UPK_FIRST },
-	{ "SET", UPC_PLAIN, UPK_FIRST },      /* refined by its options */
-	{ "SETEX", UPC_PLAIN, UPK_FIRST }, { "PSETEX", UPC_PLAIN, UPK_FIRST },
-	{ "JSON.SET", UPC_PLAIN, UPK_FIRST }, /* refined by path and NX/XX */
-	{ "DEL", UPC_MUTATE, UPK_ALL }, { "UNLINK", UPC_MUTATE, UPK_ALL },
-	{ "DELEX", UPC_MUTATE, UPK_FIRST },
-	{ "EXPIRE", UPC_MUTATE, UPK_FIRST }, { "PEXPIRE", UPC_MUTATE, UPK_FIRST },
-	{ "EXPIREAT", UPC_MUTATE, UPK_FIRST },
-	{ "PEXPIREAT", UPC_MUTATE, UPK_FIRST },
-	{ "INCR", UPC_MUTATE, UPK_FIRST }, { "DECR", UPC_MUTATE, UPK_FIRST },
-	{ "INCRBY", UPC_MUTATE, UPK_FIRST }, { "DECRBY", UPC_MUTATE, UPK_FIRST },
-	{ "HSET", UPC_MUTATE, UPK_FIRST }, { "HSETNX", UPC_MUTATE, UPK_FIRST },
-	{ "HMSET", UPC_MUTATE, UPK_FIRST }, { "HDEL", UPC_MUTATE, UPK_FIRST },
-	{ "HINCRBY", UPC_MUTATE, UPK_FIRST },
-	{ "HINCRBYFLOAT", UPC_MUTATE, UPK_FIRST },
-	{ "JSON.DEL", UPC_MUTATE, UPK_FIRST },
-	{ "JSON.NUMINCRBY", UPC_MUTATE, UPK_FIRST },
-	{ "JSON.ARRAPPEND", UPC_MUTATE, UPK_FIRST },
-};
-
-static int name_is(const char *a, size_t al, const char *b)
-{
-	size_t bl = strlen(b);
-
-	return al == bl && !strncasecmp(a, b, al);
-}
-
-static const struct up_cmd *cmd_of(const char *c, size_t cl)
-{
-	size_t i;
-
-	for (i = 0; i < sizeof up_cmds / sizeof up_cmds[0]; i++)
-		if (name_is(c, cl, up_cmds[i].name))
-			return &up_cmds[i];
-	return NULL;
-}
-
-/* SET k v [options]: plain unless it carries a condition or reads */
-static int set_class(char *const *argv, const size_t *argl, int nargs)
-{
-	int i;
-
-	for (i = 3; i < nargs; i++)
-		if (name_is(argv[i], argl[i], "NX") ||
-		    name_is(argv[i], argl[i], "XX") ||
-		    name_is(argv[i], argl[i], "GET") ||
-		    name_is(argv[i], argl[i], "KEEPTTL") ||
-		    name_is(argv[i], argl[i], "IFEQ") ||
-		    name_is(argv[i], argl[i], "IFNE"))
-			return UPC_MUTATE;
-	return UPC_PLAIN;
-}
-
-/* JSON.SET k path v [NX|XX]: plain at the root without a condition */
-static int jset_class(char *const *argv, const size_t *argl, int nargs)
-{
-	int i;
-
-	if (nargs < 3 || !(name_is(argv[2], argl[2], "$") ||
-	                   name_is(argv[2], argl[2], ".")))
-		return UPC_MUTATE;
-	for (i = 4; i < nargs; i++)
-		if (name_is(argv[i], argl[i], "NX") ||
-		    name_is(argv[i], argl[i], "XX"))
-			return UPC_MUTATE;
-	return UPC_PLAIN;
-}
-
 /* ---- the upstreams' shadow chain, and which upstream fetches --- */
 
 /* the first copy or marker of @k in any upstream's table: 0 found */
@@ -1130,7 +862,7 @@ static int sh_peek(struct up_col *uc, const str *k, unsigned char *fl,
 }
 
 /* @k changed or is the fleet's: no upstream's copy may answer */
-static void sh_remove(struct up_col *uc, const str *k)
+void sh_remove(struct up_col *uc, const str *k)
 {
 	int j;
 
@@ -1286,10 +1018,7 @@ static void fo_eval(struct up_col *uc)
 
 /* under uc->mx: the upstream a fetch goes to - of those that serve, the one with the fewest
  * fetches queued or running; else one not known yet; else an allowed master; @not left out */
-static struct up_srv *pick_in(struct up_col *uc, const struct up_srv *not,
-		uint32_t allow);
-
-static struct up_srv *pick(struct up_col *uc, const struct up_srv *not)
+struct up_srv *pick(struct up_col *uc, const struct up_srv *not)
 {
 	return pick_in(uc, not, ~0u);
 }
@@ -1302,7 +1031,7 @@ static struct up_srv *pick_key(struct up_col *uc, const char *k, size_t kl,
 }
 
 /* @allow: the servers it may be (a bit per index) */
-static struct up_srv *pick_in(struct up_col *uc, const struct up_srv *not,
+struct up_srv *pick_in(struct up_col *uc, const struct up_srv *not,
 		uint32_t allow)
 {
 	static const int order[3] = { PC_UPS_SERVE, PC_UPS_UNKNOWN,
@@ -1347,7 +1076,7 @@ static int srv_tracked(const struct up_srv *s)
 }
 
 /* the re-warm's pick: pick()'s order among the servers whose tracking is up; NULL while none is */
-static struct up_srv *pick_rw(struct up_col *uc, uint32_t allow)
+struct up_srv *pick_rw(struct up_col *uc, uint32_t allow)
 {
 	static const int order[3] = { PC_UPS_SERVE, PC_UPS_UNKNOWN,
 		PC_UPS_FALLBACK };
@@ -1414,7 +1143,6 @@ static struct up_srv *master_srv(struct up_col *uc, const char *k, size_t kl)
 	return NULL;
 }
 
-#define UP_OWN_BG_MAX 4096             /* plain writes' ownership checks in flight, per collection */
 #define UP_IFH 4096                    /* the in-flight table's buckets */
 
 /* @k's bucket in the in-flight table, uc->mx held; NULL the table cannot be made */
@@ -1427,7 +1155,7 @@ static struct up_key **if_bucket(struct up_col *uc, const char *k, size_t kl)
 
 /* join @k's single-flight entry (or start one and queue it), uc->mx held; @r the waiting
  * request (NULL: none); @own: the fetch also decides ownership (own_apply on @own_worker) */
-static int join_key(struct up_col *uc, const char *k, size_t kl,
+int join_key(struct up_col *uc, const char *k, size_t kl,
 		struct up_req *r, int own, int own_worker, int full)
 {
 	struct up_key *e, **b = if_bucket(uc, k, kl);
@@ -1496,7 +1224,7 @@ static int join_key(struct up_col *uc, const char *k, size_t kl,
 
 /* has this fleet written or deleted @k (a no-fall entry)?  On a worker; the companion is resolved
  * by name each time, so a resize of it is never a stale pointer */
-static int nofall_has(struct up_col *uc, const str *k)
+int nofall_has(struct up_col *uc, const str *k)
 {
 	pcache_htable_t *nf = pc_store_find(uc->nf, uc->nflen);
 
@@ -1512,7 +1240,7 @@ static int shadow_ok(void *ctx, const str *k)
 
 /* this fleet owns @k from here on, until the upstream's copy would expire (@exp absolute ticks,
  * 0 none); the shadow's copy goes.  A worker only: it is a logged, replicated write */
-static int nofall_put_m(struct up_col *uc, const str *k, unsigned int exp,
+int nofall_put_m(struct up_col *uc, const str *k, unsigned int exp,
 		const char *m)
 {
 	pcache_htable_t *nf = pc_store_find(uc->nf, uc->nflen);
@@ -1528,14 +1256,14 @@ static int nofall_put_m(struct up_col *uc, const str *k, unsigned int exp,
 
 /* who left the entry: "1" the fleet took the key over (Redis may not have it); "t"/"g" a write-through
  * read-back found a value / found it gone, so an invalidation or a gap may drop it */
-static int nofall_put(struct up_col *uc, const str *k, unsigned int exp)
+int nofall_put(struct up_col *uc, const str *k, unsigned int exp)
 {
 	return nofall_put_m(uc, k, exp, "1");
 }
 
 /* PROMOTE: the shadow's copy of @k becomes a logged, replicated record before a command changes it,
  * and the key is the fleet's from here; 0 done, -1 not (the copy went, or no memory) */
-static int promote(struct up_col *uc, pcache_htable_t *ht, const str *k)
+int promote(struct up_col *uc, pcache_htable_t *ht, const str *k)
 {
 	str v;
 	unsigned int exp = 0;
@@ -1564,7 +1292,7 @@ static int promote(struct up_col *uc, pcache_htable_t *ht, const str *k)
 }
 
 /* this re-run's relay of @k, NULL none */
-static const struct pcache_relay *relay_of(const str *k)
+const struct pcache_relay *relay_of(const str *k)
 {
 	const struct pcache_relay *r;
 
@@ -1576,7 +1304,7 @@ static const struct pcache_relay *relay_of(const str *k)
 
 /* promote() from the copy that found no room (the relay): 0 taken over, 1 none relayed for @k,
  * -1 not stored either */
-static int relay_promote(struct up_col *uc, pcache_htable_t *ht, const str *k)
+int relay_promote(struct up_col *uc, pcache_htable_t *ht, const str *k)
 {
 	const struct pcache_relay *r = relay_of(k);
 
@@ -1638,525 +1366,13 @@ static void pull_apply(struct up_col *uc, const struct up_done *d)
 
 /* deletes and expiries: a LOCAL key whose ownership was never decided asks the upstream first,
  * else it would read through to the upstream's copy the moment it is gone here */
-static int deletes_key(const char *c, size_t cl)
+int deletes_key(const char *c, size_t cl)
 {
 	return name_is(c, cl, "DEL") || name_is(c, cl, "UNLINK") ||
 		name_is(c, cl, "DELEX") || name_is(c, cl, "HDEL") ||
 		name_is(c, cl, "JSON.DEL") || name_is(c, cl, "EXPIRE") ||
 		name_is(c, cl, "PEXPIRE") || name_is(c, cl, "EXPIREAT") ||
 		name_is(c, cl, "PEXPIREAT");
-}
-
-static void wrongtype(struct pc_jw *out)
-{
-	pc_jw_lit(out, "-");
-	pc_jw_raw(out, pc_wrongtype_msg, strlen(pc_wrongtype_msg));
-	pc_jw_lit(out, "\r\n");
-}
-
-/* the class of command @c (RESP, or an H command inside a binary hcmd); *@del: it deletes or
- * re-arms the key; *@all: every argument from 1 is a key.  UPC_NONE: never falls through */
-int pc_upstream_cmd_class(const char *c, size_t cl, char *const *argv,
-		const size_t *argl, int nargs, int *del, int *all)
-{
-	const struct up_cmd *cm = cmd_of(c, cl);
-	int cls;
-
-	*del = 0;
-	*all = 0;
-	if (!cm)
-		return UPC_NONE;
-	cls = cm->cls;
-	if (argv && name_is(c, cl, "SET"))
-		cls = set_class(argv, argl, nargs);
-	else if (argv && name_is(c, cl, "JSON.SET"))
-		cls = jset_class(argv, argl, nargs);
-	*del = deletes_key(c, cl);
-	*all = cm->keys == UPK_ALL;
-	return cls;
-}
-
-/* the read-through gate; the write-through gate is wt_gate */
-static int gate_rt(pcache_htable_t *ht, const char *col, size_t collen,
-		int cls, int del, const char *const *keys, const size_t *kl,
-		int nkeys, int verdict, struct pc_upg *g)
-{
-	struct up_col *uc;
-	struct up_req *r;
-	int i, nj = 0, nbg = 0, need = 0;
-	/* pass 1 decides (and does the local writes, no lock held); pass 2 joins the fetches
-	 * under one hold of the lock.  The completion drains on this busy worker: never first */
-	int *jk = NULL, *jown = NULL, *bg = NULL;
-
-	memset(g, 0, sizeof *g);
-	if (!ncols || cls == UPC_NONE || nkeys < 1)
-		return PC_UPG_PROCEED;
-	uc = col_of(col, collen);
-	if (!uc)
-		return PC_UPG_PROCEED;
-	/* a collection that only mirrors its upstream refuses every write, before the gate's own local
-	 * writes: a landed write would make the key the fleet's and hide Redis's later changes */
-	if (uc->refuse && (cls == UPC_MUTATE || cls == UPC_PLAIN || del)) {
-		ST_ADD(uc->writes_refused, 1);
-		g->err = uc->refuse_msg;
-		return PC_UPG_ANSWERED;
-	}
-	for (i = 0; i < nkeys; i++) {
-		str k;
-		unsigned char fl = 0, mark = 0;
-		unsigned int exp = 0;
-		int own = 0, sh;
-
-		k.s = (char *)keys[i];
-		k.len = (int)kl[i];
-		if (!allowed(uc, keys[i], kl[i]))
-			continue;
-		/* in shard mode a key this node does not own, in spread one it does not hold, is
-		 * fetched by the owner or K holders: the read pulls it from there (op_get_miss) */
-		if ((cls == UPC_READ || cls == UPC_PROBE) &&
-		    through_elsewhere(ht, col, collen, keys[i], kl[i]))
-			continue;
-		if (pcache_ht_probe_main(ht, &k, NULL) == 0) {
-			/* a local key answers; a delete or expiry of one never decided asks the
-			 * upstream first (deletes_key) */
-			if (!del || nofall_has(uc, &k))
-				continue;
-			sh = pcache_ht_shadow_peek(ht, &k, &fl, &mark, &exp);
-			if (sh == 0 && (fl & PCACHE_F_UPMARK) &&
-			    mark == PCACHE_UPMARK_ABSENT)
-				continue;          /* known absent upstream */
-			if (sh == 0 && (!(fl & PCACHE_F_UPMARK) ||
-			    mark == PCACHE_UPMARK_PRESENT)) {
-				nofall_put(uc, &k, exp);   /* known present */
-				continue;
-			}
-			if (verdict != PC_UPV_NONE) {
-				if (verdict == PC_UPV_ERROR &&
-				    uc->on_error == PC_UP_ON_ERROR_ERROR) {
-					g->err = "upstream: the ownership check "
-						"failed (upstream unreachable or timed "
-						"out) - not deleting a key the upstream "
-						"may hold";
-					goto answered;
-				}
-				continue;
-			}
-			own = 1;
-			goto fetch;
-		}
-		bare_test_gap();
-		if (nofall_has(uc, &k) && !nofall_bare_t(uc, &k)) {
-			ST_ADD(uc->nofall_hits, 1);
-			continue;                  /* the fleet's: no fall-through */
-		}
-		sh = pcache_ht_shadow_peek(ht, &k, &fl, &mark, &exp);
-		if (sh == 0 && !(fl & PCACHE_F_UPMARK)) {
-			/* a fetched copy */
-			if (cls == UPC_READ || cls == UPC_PROBE) {
-				ST_ADD(uc->shadow_hits, 1);
-				continue;
-			}
-			if (cls == UPC_PLAIN) {
-				nofall_put(uc, &k, exp);   /* overwritten: owned */
-				continue;
-			}
-			if (promote(uc, ht, &k) != 0) {
-				g->err = "upstream: could not take the fetched "
-					"value over before changing it";
-				goto answered;
-			}
-			continue;
-		}
-		if (sh == 0) {
-			/* a marker */
-			if (mark == PCACHE_UPMARK_ABSENT) {
-				ST_ADD(uc->neg_hits, 1);
-				continue;
-			}
-			if (cls == UPC_PLAIN) {
-				/* overwriting a key the upstream holds as something this
-				 * collection cannot: owned for as long as that copy may live */
-				nofall_put(uc, &k, 0);
-				continue;
-			}
-			if (mark == PCACHE_UPMARK_PRESENT) {
-				/* the upstream has it, its value unread: a probe is answered by
-				 * the marker; a read or a change fetches the value, on a re-run too */
-				if (cls == UPC_PROBE) {
-					ST_ADD(uc->present_hits, 1);
-					continue;
-				}
-				if (verdict == PC_UPV_ERROR &&
-				    (uc->on_error == PC_UP_ON_ERROR_ERROR ||
-				     cls == UPC_MUTATE)) {
-					g->err = "upstream: the read-through "
-						"fetch failed (upstream unreachable "
-						"or timed out)";
-					goto answered;
-				}
-				if (verdict == PC_UPV_ERROR)
-					continue;
-				goto fetch;
-			}
-			if (mark == PCACHE_UPMARK_WRONGTYPE) {
-				g->wrongtype = 1;
-				goto answered;
-			}
-			g->err = "upstream: the value is larger than this "
-				"collection can hold";
-			goto answered;
-		}
-		/* nothing known about it */
-		if (cls == UPC_PLAIN &&
-		    __atomic_load_n(&uc->own_bg, __ATOMIC_RELAXED) + nbg >= UP_OWN_BG_MAX) {
-			/* past the checks queued: the fleet's at once, as if the upstream had it */
-			nofall_put(uc, &k, 0);
-			continue;
-		}
-		if (cls == UPC_PLAIN) {
-			/* a plain write does not wait: the ownership check runs in the background
-			 * and records a no-fall entry if the upstream has the key */
-			if (!bg && !(bg = malloc((size_t)nkeys * sizeof *bg)))
-				continue;
-			bg[nbg++] = i;
-			continue;
-		}
-		if (verdict != PC_UPV_NONE) {
-			/* the run after a completion: a key still unknown is not fetched again;
-			 * a mutation never runs on a guess */
-			if (verdict == PC_UPV_ERROR &&
-			    (uc->on_error == PC_UP_ON_ERROR_ERROR ||
-			     cls == UPC_MUTATE)) {
-				g->err = "upstream: the read-through fetch failed "
-					"(upstream unreachable or timed out)";
-				goto answered;
-			}
-			/* fetched with no room for the copy: a read is answered from the relay,
-			 * a change takes it over first */
-			if (cls == UPC_MUTATE && relay_promote(uc, ht, &k) < 0) {
-				g->err = "upstream: no room in the arena for the "
-					"fetched value - not changed";
-				goto answered;
-			}
-			continue;
-		}
-fetch:
-		if (!jk) {
-			jk = malloc((size_t)nkeys * sizeof *jk);
-			jown = malloc((size_t)nkeys * sizeof *jown);
-			if (!jk || !jown) {
-				g->err = "upstream: out of memory parking the "
-					"request";
-				goto answered;
-			}
-		}
-		jk[nj] = i;
-		jown[nj] = own;
-		nj++;
-	}
-	if (!nj && !nbg) {
-		free(bg);
-		return PC_UPG_PROCEED;
-	}
-	r = nj ? calloc(1, sizeof *r) : NULL;
-	if (nj && !r) {
-		g->err = "upstream: out of memory parking the request";
-		goto answered;
-	}
-	pthread_mutex_lock(&uc->mx);
-	for (i = 0; i < nbg; i++) {
-		ST_ADD(uc->own_checks, 1);
-		join_key(uc, keys[bg[i]], kl[bg[i]], NULL, 1, pc_worker_id(), 0);
-	}
-	if (r) {
-		r->worker = pc_worker_id();
-		r->status = PC_UPV_OK;
-		r->id = __atomic_fetch_add(&next_id, 1, __ATOMIC_RELAXED);
-		if (!r->id)
-			r->id = __atomic_fetch_add(&next_id, 1, __ATOMIC_RELAXED);
-		for (i = 0; i < nj; i++) {
-			if (jown[i])
-				ST_ADD(uc->own_checks, 1);
-			if (join_key(uc, keys[jk[i]], kl[jk[i]], r, jown[i],
-			        r->worker, cls == UPC_READ || cls == UPC_MUTATE) == 0)
-				need++;
-		}
-	}
-	if (!need) {
-		pthread_mutex_unlock(&uc->mx);
-		free(r);
-		free(jk);
-		free(jown);
-		free(bg);
-		return PC_UPG_PROCEED;
-	}
-	g->req = r->id;
-	ST_ADD(uc->held, 1);
-	pthread_mutex_unlock(&uc->mx);
-	free(jk);
-	free(jown);
-	free(bg);
-	return PC_UPG_HELD;
-answered:
-	free(jk);
-	free(jown);
-	free(bg);
-	return PC_UPG_ANSWERED;
-}
-
-/* what the read-back of a RESP write asks first */
-static int resp_guess(const char *c, size_t cl)
-{
-	if (cl >= 5 && !strncasecmp(c, "JSON.", 5))
-		return PC_UPFW_JSON;
-	if (cl >= 1 && (c[0] == 'H' || c[0] == 'h'))
-		return PC_UPFW_HASH;
-	if (name_is(c, cl, "DEL") || name_is(c, cl, "UNLINK") ||
-	    name_is(c, cl, "DELEX"))
-		return PC_UPFW_GONE;
-	return PC_UPFW_STRING;
-}
-
-static void resp_answer(struct pc_jw *out, const struct pc_upg *g)
-{
-	if (g->done && g->raw)
-		pc_jw_raw(out, g->raw, g->rawlen);  /* Redis's reply, as it came */
-	else if (g->wrongtype)
-		wrongtype(out);
-	else {
-		const char *e = g->err ? g->err : "upstream: no answer";
-
-		pc_jw_lit(out, "-ERR ");
-		pc_jw_raw(out, e, strlen(e));
-		pc_jw_lit(out, "\r\n");
-	}
-}
-
-/* the read this worker's gate last let through: its collection and the removals done before it
- * looked.  pc_upstream_resp_lost takes it once */
-static __thread struct up_col *lost_uc;
-static __thread struct up_col *spent_uc;   /* the collection a lost read was last found in */
-static __thread unsigned long long lost_end0;
-
-/* did a read the gate let through lose a key before its handler read it (no lock between: an
- * invalidation or a flush can land there)?  1: a read key is now unknown and a removal overlapped */
-int pc_upstream_resp_lost(pcache_htable_t *ht, const char *col, size_t collen,
-		char *const *argv, const size_t *argl, int nargs)
-{
-	struct up_col *uc = lost_uc;
-	int cls, del, all, n, i;
-	static int off = -1;
-
-	lost_uc = NULL;
-	if (off < 0) {
-		/* tests only: the lost-read check off, to show the defect */
-		off = getenv("PERFCACHED_TEST_LOST_OFF") != NULL;
-		if (off)
-			LM_WARN("upstream: PERFCACHED_TEST_LOST_OFF - a read that "
-				"lost its key answers what it read (a test setting)\n");
-	}
-	if (!uc || nargs < 2 || off)
-		return 0;
-	if (__atomic_load_n(&uc->rm_begin, __ATOMIC_SEQ_CST) == lost_end0)
-		return 0;                      /* nothing went meanwhile */
-	cls = pc_upstream_cmd_class(argv[0], argl[0], argv, argl, nargs, &del,
-		&all);
-	if ((cls != UPC_READ && cls != UPC_PROBE) || del)
-		return 0;
-	n = all ? nargs - 1 : 1;
-	for (i = 1; i <= n; i++) {
-		unsigned char fl = 0, mark = 0;
-		unsigned int exp = 0;
-		int m;
-		str k;
-
-		/* the gate's own skips: outside the prefixes, another node's */
-		if (!allowed(uc, argv[i], argl[i]) ||
-		    through_elsewhere(ht, col, collen, argv[i], argl[i]))
-			continue;
-		k.s = argv[i];
-		k.len = (int)argl[i];
-		/* a "t" mark alone is a record an echo is dropping, not the key */
-		m = nofall_mark(uc, &k);
-		if (pcache_ht_probe_main(ht, &k, NULL) == 0 || (m && m != 't') ||
-		    pcache_ht_shadow_peek(ht, &k, &fl, &mark, &exp) == 0 ||
-		    relay_of(&k))                  /* answered from the relay */
-			continue;                  /* known here: the answer stands */
-		ST_ADD(uc->read_lost, 1);
-		spent_uc = uc;
-		return 1;
-	}
-	return 0;
-}
-
-/* the lost read just found is not gated again: its retries are spent */
-void pc_upstream_lost_spent(void)
-{
-	if (spent_uc)
-		ST_ADD(spent_uc->read_lost_spent, 1);
-	spent_uc = NULL;
-}
-
-/* tests only: PERFCACHED_TEST_GATE_DELAY_US=<us> holds a read the gate let through that long
- * before its handler runs, widening the window a removal must land in */
-void pc_upstream_test_pause(void)
-{
-	static int us = -1;
-
-	if (us < 0) {
-		const char *e = getenv("PERFCACHED_TEST_GATE_DELAY_US");
-
-		us = e && atoi(e) > 0 ? atoi(e) : 0;
-		if (us)
-			LM_WARN("upstream: PERFCACHED_TEST_GATE_DELAY_US=%d - every "
-				"read the gate lets through waits %d us before it "
-				"reads (a test setting)\n", us, us);
-	}
-	if (us && lost_uc)
-		usleep((useconds_t)us);
-}
-
-int pc_upstream_resp_gate(pcache_htable_t *ht, const char *col, size_t collen,
-		char *const *argv, const size_t *argl, int nargs,
-		struct pc_jw *out, void *conn)
-{
-	struct pc_upg g;
-	struct up_col *uc;
-	int cls, del, all, rc, n, verdict;
-	struct pc_upfw fw, *fwp = NULL;
-	int kidx64[64], *kidx = kidx64;
-	const char **av = NULL;
-	size_t *al = NULL;
-	const char *a2[3];
-	size_t l2[3];
-	char ttl[24];
-	unsigned long long end0 = 0;
-
-	lost_uc = NULL;
-	relay_drop();                      /* a pipelined command after the re-run */
-	if (!ncols || nargs < 2)
-		return PC_UPG_PROCEED;
-	verdict = pc_conn_upstream_verdict(conn);
-	cls = pc_upstream_cmd_class(argv[0], argl[0], argv, argl, nargs, &del,
-		&all);
-	uc = col_of(col, collen);
-	/* the removals done before the gate looks: read first */
-	if (uc && (cls == UPC_READ || cls == UPC_PROBE) && !del)
-		end0 = __atomic_load_n(&uc->rm_end, __ATOMIC_ACQUIRE);
-	if (uc && uc->through) {
-		/* writes go to the master; a write this gate does not class (perfcached's own:
-		 * lock scripts, rate limiter) means nothing there and would change only the fleet */
-		if (cls == UPC_NONE && verdict != PC_UPV_WT) {
-			if (name_is(argv[0], argl[0], "EVAL") ||
-			    name_is(argv[0], argl[0], "EVALSHA") ||
-			    name_is(argv[0], argl[0], "RL.HIT")) {
-				wt_refused_note(uc, argv[0], argl[0], "not forwarded - "
-					"it writes perfcached only");
-				pc_jw_lit(out, "-ERR upstream_writes = through: ");
-				pc_jw_raw(out, argv[0], argl[0]);
-				pc_jw_lit(out, " is not forwarded - it writes perfcached "
-					"only\r\n");
-				return PC_UPG_ANSWERED;
-			}
-			return PC_UPG_PROCEED;
-		}
-		if (cls == UPC_MUTATE || cls == UPC_PLAIN || del ||
-		    verdict == PC_UPV_WT) {
-			int i;
-
-			memset(&fw, 0, sizeof fw);
-			fw.argc = nargs;
-			fw.argv = (const char *const *)argv;
-			fw.argl = argl;
-			n = all ? nargs - 1 : 1;
-			/* every key read back: a key left out keeps its old copy */
-			if (n > 64 && !(kidx = malloc((size_t)n * sizeof *kidx))) {
-				pc_jw_lit(out, "-ERR upstream: out of memory\r\n");
-				return PC_UPG_ANSWERED;
-			}
-			for (i = 0; i < n; i++)
-				kidx[i] = i + 1;
-			fw.nk = i;
-			fw.kidx = kidx;
-			fw.json = argl[0] >= 5 && !strncasecmp(argv[0], "JSON.", 5);
-			fw.guess = resp_guess(argv[0], argl[0]);
-			if (name_is(argv[0], argl[0], "JSON.SET")) {
-				/* perfcached's EX on JSON.SET: RedisJSON has none -
-				 * the document, then an EXPIRE */
-				int k, ex = -1;
-
-				for (k = 4; k + 1 < nargs; k++)
-					if (argl[k] == 2 && !strncasecmp(argv[k], "EX", 2)) {
-						ex = k;
-						break;
-					}
-				if (ex > 0) {
-					av = malloc((size_t)nargs * sizeof *av);
-					al = malloc((size_t)nargs * sizeof *al);
-					if (!av || !al) {
-						free(av);
-						free(al);
-						if (kidx != kidx64)
-							free(kidx);
-						pc_jw_lit(out, "-ERR upstream: out of memory\r\n");
-						return PC_UPG_ANSWERED;
-					}
-					for (k = 0, i = 0; k < nargs; k++)
-						if (k != ex && k != ex + 1) {
-							av[i] = argv[k];
-							al[i++] = argl[k];
-						}
-					fw.argc = i;
-					fw.argv = av;
-					fw.argl = al;
-					a2[0] = "EXPIRE";
-					l2[0] = 6;
-					a2[1] = argv[1];
-					l2[1] = argl[1];
-					l2[2] = argl[ex + 1] < sizeof ttl ? argl[ex + 1] : 0;
-					memcpy(ttl, argv[ex + 1], l2[2]);
-					a2[2] = ttl;
-					fw.argc2 = 3;
-					fw.argv2 = a2;
-					fw.argl2 = l2;
-				}
-			}
-			fwp = &fw;
-			n = all ? nargs - 1 : 1;
-			rc = pc_upstream_gate_fw(ht, col, collen, cls, del,
-				(const char *const *)argv + 1, argl + 1, n, verdict, &g,
-				fwp);
-			free(av);
-			free(al);
-			if (kidx != kidx64)
-				free(kidx);
-			if (rc == PC_UPG_HELD)
-				pc_conn_upstream_hold(conn, g.req);
-			else if (rc == PC_UPG_ANSWERED)
-				resp_answer(out, &g);
-			return rc;
-		}
-	}
-	if (cls == UPC_NONE)
-		return PC_UPG_PROCEED;
-	n = all ? nargs - 1 : 1;
-	rc = pc_upstream_gate(ht, col, collen, cls, del,
-		(const char *const *)argv + 1, argl + 1, n, verdict, &g);
-	if (rc == PC_UPG_HELD) {
-		pc_conn_upstream_hold(conn, g.req);
-		if (uc && (cls == UPC_READ || cls == UPC_PROBE) && !del)
-			pc_conn_upstream_set_mark(conn, end0);
-	} else if (rc == PC_UPG_ANSWERED)
-		resp_answer(out, &g);
-	else if (uc && (cls == UPC_READ || cls == UPC_PROBE) && !del &&
-	         verdict != PC_UPV_ERROR) {
-		/* for pc_upstream_resp_lost: on the run after a fetch, what went since it parked.
-		 * Not after a failed fetch: on_error answered, and a re-gate would ask twice more */
-		lost_uc = uc;
-		lost_end0 = verdict == PC_UPV_OK ?
-			pc_conn_upstream_mark(conn) : end0;
-	}
-	return rc;
 }
 
 /* ---- a connection's tracking: the shadow flushes and the pushes ---------
@@ -2312,7 +1528,7 @@ void on_push(struct uconn *c, struct rv *v)
 
 /* a DURATION (ms) as an expiry tick - the negative cache, a cover window:
  * rounded up, a second at least */
-static unsigned int ttl_ticks(long long ms)
+unsigned int ttl_ticks(long long ms)
 {
 	long long s = (ms + 999) / 1000;
 
@@ -2325,7 +1541,7 @@ static unsigned int ttl_ticks(long long ms)
 
 /* an upstream KEY's time left (PTTL, ms) as its copy's expiry tick: the last tick boundary at or
  * before the key's deadline, so the copy never outlives the key (ttl_ticks would round up) */
-static unsigned int pttl_ticks(long long ms)
+unsigned int pttl_ticks(long long ms)
 {
 	unsigned int e = compat_ticks_deadline(ms);
 
@@ -2348,8 +1564,8 @@ static void put_mark(struct up_srv *s, const str *k, char mark)
 
 /* a copy no invalidation can reach (this fetch untracked, or the tracking moved while it ran)
  * lives no longer than upstream_negative_ms: stale for at most that */
-static __thread int fill_capped;
-static __thread int fill_gen_set;      /* fill_gen is this fetch's generation */
+__thread int fill_capped;
+__thread int fill_gen_set;      /* fill_gen is this fetch's generation */
 static __thread unsigned int fill_gen;
 
 /* capped: untracked, or the server's tracking moved (or it left the topology) while out */
@@ -2427,7 +1643,7 @@ static void store_fill(struct up_srv *s, struct up_key *e, const str *k,
 }
 
 /* a HGETALL reply as a hash record (hashrec.h); <0 too big / malformed */
-static long hash_record(const struct rv *v, unsigned char **out)
+long hash_record(const struct rv *v, unsigned char **out)
 {
 	size_t n = 8, i;
 	int pairs = v->nel / 2, k;
@@ -2534,7 +1750,7 @@ static int cluster_err(const struct rv *v, struct up_key *e, const char *cur)
 }
 
 /* an error reply other than WRONGTYPE (-LOADING, -BUSY, -NOAUTH ...): the upstream refused */
-static int up_refused(const struct rv *v)
+int up_refused(const struct rv *v)
 {
 	return (v->t == '-' || v->t == '!') &&
 		!(v->s && v->len >= 9 && !strncmp(v->s, "WRONGTYPE", 9));
@@ -2543,7 +1759,7 @@ static int up_refused(const struct rv *v)
 /* fetch @k into the shadow: 0 ok (a value or a marker stored), -1 the connection failed,
  * -2 timed out, -5 redirected (the target in @e), -6 the upstream cannot answer now (TRYAGAIN,
  * CLUSTERDOWN, an error reply) */
-static int fetch(struct uconn *c, struct up_key *e)
+int fetch(struct uconn *c, struct up_key *e)
 {
 	const char *kp = e->key;
 	size_t kl = e->klen;
@@ -2559,6 +1775,9 @@ static int fetch(struct uconn *c, struct up_key *e)
 
 	k.s = (char *)kp;
 	k.len = (int)kl;
+	memset(&ty, 0, sizeof ty);
+	memset(&tt, 0, sizeof tt);
+	memset(&gv, 0, sizeof gv);
 	e->fetched = UPF_FINAL;
 	relay_free(e->unkept);             /* an earlier round's */
 	e->unkept = NULL;
@@ -2592,9 +1811,6 @@ static int fetch(struct uconn *c, struct up_key *e)
 		    send_ask(c, dl, ask, 2, a3, l3) != 0)
 			goto io;
 	}
-	memset(&ty, 0, sizeof ty);
-	memset(&tt, 0, sizeof tt);
-	memset(&gv, 0, sizeof gv);
 	if ((rc = read_ask(c, &ty, dl, ask)) != 0)
 		goto io_rc;
 	/* not here, or not now.  A redirect is followed in a cluster only: a perfcached door with
@@ -2632,13 +1848,15 @@ static int fetch(struct uconn *c, struct up_key *e)
 		return -6;
 	}
 
+	exp = tt.t == ':' && tt.n >= 0 ? pttl_ticks(tt.n) : 0;
 	if (tt.t == ':' && tt.n == -2) {
+		rv_free(&tt);
 		put_mark(s, &k, PCACHE_UPMARK_ABSENT);  /* gone meanwhile */
 		ST_ADD(uc->absent, 1);
 		rv_free(&gv);
 		goto done;
 	}
-	exp = tt.t == ':' && tt.n >= 0 ? pttl_ticks(tt.n) : 0;
+	rv_free(&tt);                      /* an integer; an upstream may send anything */
 
 	if (!strcmp(tname, "none")) {
 		put_mark(s, &k, PCACHE_UPMARK_ABSENT);
@@ -2745,6 +1963,7 @@ done:
 io:
 	rc = -1;
 io_rc:
+	rv_free(&tt);
 	uc_close(c);
 	if (rc == -3) {
 		/* a value larger than any record: marked so it is not read
@@ -2757,372 +1976,6 @@ io_rc:
 }
 
 /* ---- the connection threads ------------------------------------------- */
-
-/* ---- a pull answered after the fetch: in shard mode the owner fetches a through key a peer
- * pulled (op_get_miss); the cluster thread, the only sender on its socket, sends the M_PULL_RSP */
-static struct {
-	pthread_mutex_t mx;
-	struct up_pull **q;
-	int n, cap;
-} PA = { PTHREAD_MUTEX_INITIALIZER, NULL, 0, 0 };
-
-static void pa_push(struct up_pull *p)
-{
-	pthread_mutex_lock(&PA.mx);
-	if (PA.n == PA.cap) {
-		int nc = PA.cap ? PA.cap * 2 : 32;
-		struct up_pull **nq = realloc(PA.q, (size_t)nc * sizeof *nq);
-
-		if (!nq) {
-			pthread_mutex_unlock(&PA.mx);
-			relay_free(p->relay);
-			free(p);                   /* the asker's slot times out */
-			return;
-		}
-		PA.q = nq;
-		PA.cap = nc;
-	}
-	PA.q[PA.n++] = p;
-	pthread_mutex_unlock(&PA.mx);      /* the cluster loop's next beat takes it */
-}
-
-int pc_upstream_pull_fetch(const char *col, size_t collen, const char *key,
-		size_t klen, uint32_t addr, uint16_t port, uint32_t req)
-{
-	struct up_col *uc = ncols ? col_of(col, collen) : NULL;
-	struct up_req *r;
-	struct up_pull *p;
-
-	if (!uc || klen > INT_MAX || !allowed(uc, key, klen))
-		return 0;
-	{
-		/* the owner's negative marker answers a pull as it answers a client's read: a key
-		 * every upstream said is absent is not fetched again within upstream_negative_ms */
-		pcache_htable_t *ht = pc_store_find(uc->name, uc->nlen);
-		unsigned char fl = 0, mark = 0;
-		unsigned int exp = 0;
-		str k;
-
-		k.s = (char *)key;
-		k.len = (int)klen;
-		if (ht && pcache_ht_shadow_peek(ht, &k, &fl, &mark, &exp) == 0 &&
-		    (fl & PCACHE_F_UPMARK) && mark == PCACHE_UPMARK_ABSENT) {
-			ST_ADD(uc->neg_hits, 1);
-			return 0;
-		}
-	}
-	r = calloc(1, sizeof *r);
-	p = malloc(sizeof *p + klen);
-	if (!r || !p) {
-		free(r);
-		free(p);
-		return 0;
-	}
-	p->addr = addr;
-	p->port = port;
-	p->req = req;
-	p->col = uc->idx;
-	p->relay = NULL;
-	p->klen = klen;
-	memcpy(p->key, key, klen);
-	r->worker = -1;
-	r->status = PC_UPV_OK;
-	r->id = __atomic_fetch_add(&next_id, 1, __ATOMIC_RELAXED);
-	r->pull = p;
-	pthread_mutex_lock(&uc->mx);
-	if (join_key(uc, key, klen, r, 0, -1, 1) != 0 || !r->left) {
-		pthread_mutex_unlock(&uc->mx);
-		free(r);
-		free(p);
-		return 0;
-	}
-	ST_ADD(uc->pull_fetches, 1);
-	pthread_mutex_unlock(&uc->mx);
-	return 1;
-}
-
-int pc_upstream_pull_answer_take(uint32_t *addr, uint16_t *port, uint32_t *req,
-		char *col, size_t ccap, size_t *collen, char *key, size_t kcap,
-		size_t *klen)
-{
-	/* a copy that found no room, answered to the pull_serve after this (the cluster thread's reads)
-	 * until the next take */
-	static __thread struct pcache_relay *pa_live;
-	struct up_pull *p;
-	struct up_col *uc;
-
-	if (pa_live) {
-		pcache_ht_set_relay(NULL, NULL);
-		relay_free(pa_live);
-		pa_live = NULL;
-	}
-	pthread_mutex_lock(&PA.mx);
-	if (!PA.n) {
-		pthread_mutex_unlock(&PA.mx);
-		return 0;
-	}
-	p = PA.q[0];
-	memmove(PA.q, PA.q + 1, (size_t)(PA.n - 1) * sizeof *PA.q);
-	PA.n--;
-	pthread_mutex_unlock(&PA.mx);
-	uc = p->col >= 0 && p->col < ncols ? &up_cols[p->col] : NULL;
-	if (!uc || uc->nlen >= ccap || p->klen >= kcap) {
-		relay_free(p->relay);
-		free(p);
-		return pc_upstream_pull_answer_take(addr, port, req, col, ccap,
-			collen, key, kcap, klen);
-	}
-	if (p->relay) {
-		pa_live = p->relay;
-		pcache_ht_set_relay(pc_store_find(uc->name, uc->nlen), pa_live);
-	}
-	*addr = p->addr;
-	*port = p->port;
-	*req = p->req;
-	memcpy(col, uc->name, uc->nlen);
-	col[uc->nlen] = 0;
-	*collen = uc->nlen;
-	memcpy(key, p->key, p->klen);
-	*klen = p->klen;
-	free(p);
-	return 1;
-}
-
-/* ---- a forwarded write run through at the owner: the Redis command the op means goes to the writer,
- * wt_apply stores what Redis holds here, the asker gets ok/newval (a master refusal is ok 0) ---- */
-static struct {
-	pthread_mutex_t mx;
-	struct up_fwd_ack {
-		uint32_t addr;
-		uint16_t port;
-		uint32_t req;
-		int ok;
-		long long newval;
-	} *q;
-	int n, cap;
-} FA = { PTHREAD_MUTEX_INITIALIZER, NULL, 0, 0 };
-
-static void fa_queue(uint32_t addr, uint16_t port, uint32_t req, int ok,
-		long long newval)
-{
-	struct up_fwd_ack *a;
-
-	pthread_mutex_lock(&FA.mx);
-	if (FA.n == FA.cap) {
-		int nc = FA.cap ? FA.cap * 2 : 32;
-		struct up_fwd_ack *nq = realloc(FA.q, (size_t)nc * sizeof *nq);
-
-		if (!nq) {
-			pthread_mutex_unlock(&FA.mx);
-			return;                    /* the asker's slot times out */
-		}
-		FA.q = nq;
-		FA.cap = nc;
-	}
-	a = &FA.q[FA.n++];
-	a->addr = addr;
-	a->port = port;
-	a->req = req;
-	a->ok = ok;
-	a->newval = newval;
-	pthread_mutex_unlock(&FA.mx);      /* the cluster loop's next beat sends it */
-}
-
-/* the forward plane's answer to what Redis said (handle_fwd_op's ok/newval
- * for each op, with the master deciding instead of the holder's table) */
-static void fa_push(struct up_fwd *f, const struct up_done *d)
-{
-	int iserr = d->wst == UPW_R_ERR ||
-		(d->val && d->vlen > 0 && (d->val[0] == '-' || d->val[0] == '!'));
-	int ok = 0;
-	long long nv = 0;
-
-	if (iserr) {
-		if (d->val && strstr(d->val, "WRONGTYPE"))
-			nv = PC_FWD_E_TYPE;        /* the type error, typed */
-	} else {
-		switch (f->op) {
-		case 0:                        /* SET: +OK */
-		case 1:                        /* DEL: the count */
-		case 3:                        /* EXPIRE/PERSIST: 1 re-armed */
-			ok = d->ival != 0;
-			break;
-		case 2:                        /* INCRBY/DECRBY: the new value */
-			ok = 1;
-			nv = d->ival;
-			break;
-		case 4: case 5:                /* SET NX/XX: decided; stored? */
-			ok = 1;
-			nv = d->ival != 0;
-			break;
-		default:
-			break;
-		}
-	}
-	fa_queue(f->addr, f->port, f->req, ok, nv);
-	free(f);
-}
-
-int pc_upstream_fwd_through(const char *col, size_t collen, int op,
-		const char *key, size_t klen, const char *val, size_t vlen,
-		unsigned int ttl_rel, long long delta, uint32_t addr, uint16_t port,
-		uint32_t req)
-{
-	struct up_col *uc = ncols ? col_of(col, collen) : NULL;
-	const char *av[6], *a2[3];
-	size_t al[6], l2[3];
-	char tb[24], db[24];
-	static const int k1[1] = { 1 };
-	struct pc_upfw fw;
-	struct up_wjob *j;
-	struct up_fwd *f;
-	int ac = 0, n2 = 0, guess = UPWG_STRING;
-
-	if (!uc || !uc->through || op < 0 || op > 5 || !allowed(uc, key, klen))
-		return 0;                      /* not a through key here: the usual forward */
-	/* the Redis command the op means (handle_fwd_op's contract: ttl_rel in
-	 * seconds, PCACHE_EXP_PRESERVE keeps the key's, 0 none) */
-	switch (op) {
-	case 0: case 4: case 5:
-		av[ac] = "SET"; al[ac++] = 3;
-		av[ac] = key; al[ac++] = klen;
-		av[ac] = val; al[ac++] = vlen;
-		if (op != 0) {
-			av[ac] = op == 4 ? "NX" : "XX";
-			al[ac++] = 2;
-		}
-		if (ttl_rel && ttl_rel != PCACHE_EXP_PRESERVE) {
-			av[ac] = "EX"; al[ac++] = 2;
-			av[ac] = tb;
-			al[ac++] = (size_t)snprintf(tb, sizeof tb, "%u", ttl_rel);
-		}
-		break;
-	case 1:
-		av[ac] = "DEL"; al[ac++] = 3;
-		av[ac] = key; al[ac++] = klen;
-		guess = UPWG_GONE;
-		break;
-	case 2:
-		av[ac] = delta < 0 ? "DECRBY" : "INCRBY"; al[ac++] = 6;
-		av[ac] = key; al[ac++] = klen;
-		av[ac] = db;
-		al[ac++] = (size_t)snprintf(db, sizeof db, "%lld",
-			delta < 0 ? -delta : delta);
-		if (ttl_rel != PCACHE_EXP_PRESERVE) {
-			a2[0] = ttl_rel ? "EXPIRE" : "PERSIST";
-			l2[0] = ttl_rel ? 6 : 7;
-			a2[1] = key;
-			l2[1] = klen;
-			n2 = 2;
-			if (ttl_rel) {
-				a2[2] = tb;
-				l2[2] = (size_t)snprintf(tb, sizeof tb, "%u", ttl_rel);
-				n2 = 3;
-			}
-		}
-		break;
-	case 3:
-		if (ttl_rel && ttl_rel != PCACHE_EXP_PRESERVE) {
-			av[ac] = "EXPIRE"; al[ac++] = 6;
-			av[ac] = key; al[ac++] = klen;
-			av[ac] = tb;
-			al[ac++] = (size_t)snprintf(tb, sizeof tb, "%u", ttl_rel);
-		} else {
-			av[ac] = "PERSIST"; al[ac++] = 7;
-			av[ac] = key; al[ac++] = klen;
-		}
-		break;
-	}
-	memset(&fw, 0, sizeof fw);
-	fw.argc = ac;
-	fw.argv = av;
-	fw.argl = al;
-	fw.argc2 = n2;
-	fw.argv2 = a2;
-	fw.argl2 = l2;
-	fw.nk = 1;
-	fw.kidx = k1;
-	fw.guess = guess;
-	j = wt_job_new(&fw);
-	f = j ? malloc(sizeof *f) : NULL;
-	if (!j || !f) {
-		wt_job_free(j);
-		free(f);
-		return -1;                     /* refused now: the asker hears no */
-	}
-	f->addr = addr;
-	f->port = port;
-	f->req = req;
-	f->op = op;
-	j->fwd = f;
-	j->worker = inv_worker();
-	j->id = __atomic_fetch_add(&next_id, 1, __ATOMIC_RELAXED);
-	if (!j->id)
-		j->id = __atomic_fetch_add(&next_id, 1, __ATOMIC_RELAXED);
-	pthread_mutex_lock(&uc->mx);
-	if (j->worker < 0 ||
-	    uc->wq_n + __atomic_load_n(&uc->w_inflight, __ATOMIC_RELAXED) >=
-	    uc->wq_max) {
-		static const char qmsg[] = "upstream: the write-through queue is "
-			"full - a peer's forwarded write not applied";
-
-		pthread_mutex_unlock(&uc->mx);
-		ST_ADD(uc->wt_qfull, 1);
-		wt_err_add(uc, "refused", av[0], al[0], key, klen, qmsg,
-			sizeof qmsg - 1);
-		wt_job_free(j);
-		free(f);
-		return -1;
-	}
-	wt_queue(uc, j);
-	pthread_mutex_unlock(&uc->mx);
-	ST_ADD(uc->fwd_through, 1);
-	return 1;
-}
-
-int pc_upstream_fwd_ack_take(uint32_t *addr, uint16_t *port, uint32_t *req,
-		int *ok, long long *newval)
-{
-	struct up_fwd_ack a;
-
-	pthread_mutex_lock(&FA.mx);
-	if (!FA.n) {
-		pthread_mutex_unlock(&FA.mx);
-		return 0;
-	}
-	a = FA.q[0];
-	memmove(FA.q, FA.q + 1, (size_t)(FA.n - 1) * sizeof *FA.q);
-	FA.n--;
-	pthread_mutex_unlock(&FA.mx);
-	*addr = a.addr;
-	*port = a.port;
-	*req = a.req;
-	*ok = a.ok;
-	*newval = a.newval;
-	return 1;
-}
-
-const char *pc_upstream_pull_lost(const char *col, size_t collen,
-		const char *key, size_t klen)
-{
-	struct up_col *uc = ncols ? col_of(col, collen) : NULL;
-	pcache_htable_t *ht;
-
-	if (!uc || uc->on_error != PC_UP_ON_ERROR_ERROR || !allowed(uc, key, klen))
-		return NULL;
-	ht = pc_store_find(uc->name, uc->nlen);
-	if (!ht || !through_elsewhere(ht, col, collen, key, klen))
-		return NULL;
-	return "upstream: the read-through fetch failed (upstream unreachable "
-		"or timed out)";
-}
-
-int pc_upstream_pull_extra_ms(const char *col, size_t collen)
-{
-	struct up_col *uc = ncols ? col_of(col, collen) : NULL;
-
-	return uc ? uc->timeout_ms + 100 : 0;              /* read-only too */
-}
 
 /* finish @e: count every waiting request down, post the ones done */
 static void finish(struct up_col *uc, struct up_key *e, int status)
@@ -3215,6 +2068,8 @@ static int bcast_prefixes(const struct up_col *uc, const char **pv, size_t *pl,
 	return i < uc->npat ? 0 : n;
 }
 
+static void inv_down(struct up_srv *s, struct uconn *c);
+
 /* this connection hears every change Redis makes under the collection's prefixes, not only
  * the keys fetched through it */
 static void bcast_on(struct up_srv *s, struct uconn *c, long long dl)
@@ -3236,19 +2091,24 @@ static void bcast_on(struct up_srv *s, struct uconn *c, long long dl)
 		av[n] = "PREFIX"; al[n++] = 6;
 		av[n] = pv[i]; al[n++] = pl[i];
 	}
-	ok = send_cmd(c, dl, n, av, al) == 0 && read_reply(c, &v, dl) == 0;
-	if (ok) {
-		ok = is_ok(&v);
-		if (!ok)
-			LM_WARN("collection '%s': %s refused broadcast tracking "
-				"(%.*s) - a change another Redis client makes to a "
-				"key written through here is NOT seen until the key "
-				"expires.  Allow CLIENT TRACKING for the upstream user "
-				"(Redis 6+)\n", uc->name, s->addr,
-				(int)(v.s ? (v.len < 120 ? v.len : 120) : 1),
-				v.s ? v.s : "?");
-		rv_free(&v);
+	if (send_cmd(c, dl, n, av, al) != 0 || read_reply(c, &v, dl) != 0) {
+		/* no answer is no refusal: a late +OK would leave Redis broadcasting unseen */
+		LM_WARN("collection '%s': %s did not answer CLIENT TRACKING ON BCAST in "
+			"time - the tracking connection is dialled again\n", uc->name,
+			s->addr);
+		inv_down(s, c);
+		return;
 	}
+	ok = is_ok(&v);
+	if (!ok)
+		LM_WARN("collection '%s': %s refused broadcast tracking "
+			"(%.*s) - a change another Redis client makes to a "
+			"key written through here is NOT seen until the key "
+			"expires.  Allow CLIENT TRACKING for the upstream user "
+			"(Redis 6+)\n", uc->name, s->addr,
+			(int)(v.s ? (v.len < 120 ? v.len : 120) : 1),
+			v.s ? v.s : "?");
+	rv_free(&v);
 	__atomic_store_n(&s->bcast, ok ? 1 : -1, __ATOMIC_RELAXED);
 	if (ok)
 		LM_NOTICE("collection '%s': broadcast tracking on %s - %s\n",
@@ -3311,7 +2171,7 @@ static void *inv_loop(void *arg)
 				int w;
 
 				if (__atomic_load_n(&s->is_sentinel, __ATOMIC_RELAXED))
-					return NULL;       /* a sentinel: no data to track */
+					goto out;          /* a sentinel: no data to track */
 				for (w = 0; w < 10 && !uc->stop; w++)
 					nap_ms(100);
 				continue;
@@ -3321,8 +2181,7 @@ static void *inv_loop(void *arg)
 					"- no tracking: a fetched copy lives at most "
 					"upstream_negative_ms (%d ms)\n", uc->name,
 					uc->neg_ms);
-				uc_close(&c);
-				return NULL;
+				goto out;
 			}
 			if (!c.run_id[0]) {
 				LM_WARN("collection '%s': the upstream does not say "
@@ -3332,17 +2191,17 @@ static void *inv_loop(void *arg)
 					"a fetched copy lives at most upstream_negative_ms "
 					"(%d ms).  Allow +info for the upstream user and "
 					"restart\n", uc->name, uc->neg_ms);
-				uc_close(&c);
-				return NULL;
+				goto out;
 			}
+			memset(&v, 0, sizeof v);
 			if (send_cmd(&c, dl, 2, av, al) != 0 ||
 			    read_reply(&c, &v, dl) != 0 || v.t != ':') {
 				if (!said++)
 					LM_NOTICE("collection '%s': the upstream does "
 						"not answer CLIENT ID - no tracking\n",
 						uc->name);
-				uc_close(&c);
-				return NULL;
+				rv_free(&v);
+				goto out;
 			}
 			/* the server first, then the id: a fetch connection that
 			 * sees the id compares against this server */
@@ -3358,6 +2217,8 @@ static void *inv_loop(void *arg)
 				"%.12s\n", uc->name, s->addr, s->inv_id, c.run_id);
 			if (uc->through)
 				bcast_on(s, &c, now_ms() + uc->timeout_ms);
+			if (c.fd < 0)
+				continue;          /* no answer to BCAST: dialled again */
 		}
 		rc = read_reply(&c, &v, now_ms() + 1000);
 		rewarm_tick(uc);               /* at most once a second when quiet */
@@ -3372,6 +2233,7 @@ static void *inv_loop(void *arg)
 		}
 		rv_free(&v);                   /* not a push: nothing asked */
 	}
+out:
 	uc_close(&c);
 	free(c.buf);
 	return NULL;
@@ -3579,9 +2441,11 @@ static void *conn_main(void *arg)
 				ST_ADD(uc->cl_moved, 1);
 				cl_kick(uc);
 			}
-			if (e->redirs < 3 && !uc->stop)
-				k = uc->discover == PC_UP_DISC_NO ? cl_srv_find(uc, e->rhost, e->rport)
-					: srv_add(uc, e->rhost, e->rport, UPO_CLUSTER);
+			if (e->redirs < 3 && !uc->stop) {
+				k = cl_redirect_to(uc, e->rhost, e->rport);
+				if (k < 0)
+					cl_kick(uc);       /* a node the map lacks: asked again */
+			}
 			pthread_mutex_lock(&uc->mx);
 			unbusy(s);
 			if (k >= 0) {
@@ -3682,3439 +2546,18 @@ static void *conn_main(void *arg)
 	return NULL;
 }
 
-/* ---- write-through: a client write goes to the upstream's MASTER first (one writer thread and
- * RESP2 connection per collection), is read back, and the fleet holds what Redis holds ---- */
-
-#define WT_BATCH       32              /* writes per pipelined round */
-#define WT_ROLE_MS     10000           /* the master's ROLE, while idle */
-#define WT_BACKOFF_MAX 10000
-#define WT_JSON_MS     60000           /* RedisJSON missing: asked again */
-#define WT_OWNED_MS    60000           /* the fleet's own keys counted */
-
-/* tests only: PERFCACHED_TEST_WT_OWNED_MS=<ms> walks that often */
-static long long wt_owned_ms(void)
-{
-	static long long ms = -1;
-
-	if (ms < 0) {
-		const char *e = getenv("PERFCACHED_TEST_WT_OWNED_MS");
-
-		ms = e && atoll(e) > 0 ? atoll(e) : WT_OWNED_MS;
-	}
-	return ms;
-}
-#define WT_UNK_CACHE   128             /* commands classed per collection */
-
-
-/* a growing byte buffer (a relayed reply, a job's copy) */
-struct wbuf {
-	char *p;
-	size_t n, cap;
-};
-
-static int wb_put(struct wbuf *b, const void *p, size_t n)
-{
-	if (b->n + n > b->cap) {
-		size_t nc = b->cap ? b->cap : 256;
-		char *np;
-
-		while (nc < b->n + n)
-			nc *= 2;
-		np = realloc(b->p, nc);
-		if (!np)
-			return -1;
-		b->p = np;
-		b->cap = nc;
-	}
-	memcpy(b->p + b->n, p, n);
-	b->n += n;
-	return 0;
-}
-
-/* set on the writer thread: only its writes are counted by command (the pass reader's are reads) */
-static __thread int wt_is_writer;
-
-/* printable ASCII of @s[@n] into @d: the page and the log want neither control bytes nor
- * UTF-8 cut in half */
-static void wt_asc(char *d, size_t dn, const char *s, size_t n)
-{
-	size_t i;
-
-	if (!s)
-		n = 0;
-	if (n >= dn)
-		n = dn - 1;
-	for (i = 0; i < n; i++)
-		d[i] = s[i] >= 32 && s[i] < 127 ? s[i] : '?';
-	d[n] = 0;
-}
-
-static void wt_err_add(struct up_col *uc, const char *kind, const char *cmd,
-		size_t cl, const char *key, size_t kl, const char *msg, size_t ml)
-{
-	struct wt_err *e;
-	size_t i;
-
-	pthread_mutex_lock(&uc->mx);
-	e = &uc->werr[uc->werr_n++ % WT_NERR];
-	e->at = (long long)time(NULL);
-	snprintf(e->kind, sizeof e->kind, "%s", kind);
-	wt_asc(e->cmd, sizeof e->cmd, cmd, cl);
-	for (i = 0; e->cmd[i]; i++)
-		e->cmd[i] = (char)tolower((unsigned char)e->cmd[i]);
-	wt_asc(e->key, sizeof e->key, key, kl);
-	while (ml && (msg[ml - 1] == '\r' || msg[ml - 1] == '\n'))
-		ml--;
-	wt_asc(e->msg, sizeof e->msg, msg, ml);
-	pthread_mutex_unlock(&uc->mx);
-}
-
-/* the row of command @nm (case folded); the last row takes the rest */
-static struct wt_cmd *wc_row(struct up_col *uc, const char *nm, size_t nl,
-		int passed)
-{
-	char lc[24];
-	int i, n = __atomic_load_n(&uc->nwcmd, __ATOMIC_ACQUIRE);
-	struct wt_cmd *r;
-
-	if (nl >= sizeof lc)
-		nl = sizeof lc - 1;
-	for (i = 0; i < (int)nl; i++)
-		lc[i] = (char)tolower((unsigned char)nm[i]);
-	lc[nl] = 0;
-	for (i = 0; i < n; i++)
-		if (!strcmp(uc->wcmd[i].name, lc))
-			return &uc->wcmd[i];
-	if (n == WT_NCMD)
-		return &uc->wcmd[WT_NCMD - 1];
-	r = &uc->wcmd[n];
-	if (n == WT_NCMD - 1)
-		strcpy(r->name, "other");
-	else {
-		memcpy(r->name, lc, nl + 1);
-		r->passed = passed;
-	}
-	__atomic_store_n(&uc->nwcmd, n + 1, __ATOMIC_RELEASE);
-	return r;
-}
-
-/* one write's outcome (WC_*), by its command, timed from its queueing
- * unless it failed; an error or a failure is also kept with its text */
-static void wt_note(struct up_col *uc, const struct up_wjob *j, int what,
-		const char *msg, size_t ml)
-{
-	struct wt_cmd *r;
-	const char *k = NULL;
-	size_t kl = 0;
-	long long us;
-
-	if (!wt_is_writer || !j || j->argc < 1)
-		return;
-	r = wc_row(uc, j->argv[0], j->argl[0], j->unk);
-	ST_ADD(r->c[what], 1);
-	us = now_us() - j->tq;
-	if (what != WC_FAIL && us >= 0) {
-		ST_ADD(r->c[WC_US], (unsigned long long)us);
-		ST_ADD(r->c[WC_TN], 1);
-		pc_winmax_note(&uc->w_maxus, get_ticks(), (unsigned long long)us);
-	}
-	if (what != WC_RERR && what != WC_FAIL)
-		return;
-	if (j->nkeys > 0 && j->kidx) {
-		k = j->argv[j->kidx[0]];
-		kl = j->argl[j->kidx[0]];
-	} else if (j->argc > 1) {
-		k = j->argv[1];
-		kl = j->argl[1];
-	}
-	wt_err_add(uc, what == WC_RERR ? "redis" : "failed", j->argv[0],
-		j->argl[0], k, kl, msg, ml);
-}
-
-/* a write refused here, before any round trip: counted, and kept with
- * the client's command and why */
-static void wt_refused_note(struct up_col *uc, const char *what, size_t wl,
-		const char *msg)
-{
-	ST_ADD(uc->wt_refused, 1);
-	wt_err_add(uc, "refused", what ? what : "", what ? wl : 0, NULL, 0,
-		msg, strlen(msg));
-}
-
-void pc_upstream_wt_refused(const char *col, size_t collen, const char *what,
-		size_t wl, const char *msg)
-{
-	struct up_col *uc;
-
-	if (!ncols)
-		return;
-	uc = col_of(col, collen);
-	if (uc && uc->through)
-		wt_refused_note(uc, what, wl, msg);
-}
-
-static void wt_finish(struct up_col *uc, struct up_wjob *j, int wst,
-		const char *val, size_t vlen, long long ival, struct up_rb *rb,
-		int nrb)
-{
-	struct up_done d;
-
-	memset(&d, 0, sizeof d);
-	d.kind = UPD_WT;
-	d.id = j->id;
-	d.col = uc->idx;
-	d.wseq = __atomic_add_fetch(&uc->wt_seq, 1, __ATOMIC_RELAXED);   /* the pass reader's too */
-	d.fwd = j->fwd;                    /* the drain acks the asker */
-	j->fwd = NULL;
-	d.wst = wst;
-	d.ival = ival;
-	d.rb = rb;
-	d.nrb = nrb;
-	if (val) {
-		d.val = malloc(vlen + 1);
-		if (d.val) {
-			memcpy(d.val, val, vlen);
-			d.val[vlen] = 0;
-			d.vlen = vlen;
-		}
-	}
-	post_done(j->worker, &d);
-}
-
-static void wt_fail(struct up_col *uc, struct up_wjob *j, const char *msg)
-{
-	ST_ADD(uc->wt_failed, 1);
-	if (j->upfill) {
-		ST_ADD(uc->upf_errors, 1);
-		ST_ADD(uc->upf_answered, 1);
-	}
-	wt_note(uc, j, WC_FAIL, msg, strlen(msg));
-	wt_finish(uc, j, UPW_R_ERR, msg, strlen(msg), 0, NULL, 0);
-}
-
-/* the time a write must have left to be sent: a quarter of upstream_timeout_ms, at least 5 ms */
-static long long wt_need_ms(const struct up_col *uc)
-{
-	long long need = uc->timeout_ms / 4;
-
-	return need < 5 ? 5 : need;
-}
-
-static void wt_job_free(struct up_wjob *j)
-{
-	if (j)
-		free(j->fwd);                  /* a context not handed over */
-	free(j);
-}
-
-static void wt_why(struct up_col *uc, const char *fmt, const char *a)
-{
-	pthread_mutex_lock(&uc->mx);
-	snprintf(uc->w_why, sizeof uc->w_why, fmt, a);
-	pthread_mutex_unlock(&uc->mx);
-}
-
-/* is @s's address the one a replica names as its master?  By name, then by
- * the addresses both resolve to (a replica names its master by IP) */
-int same_host(const char *a, const char *b)
-{
-	struct addrinfo hints, *ra = NULL, *rb = NULL, *x, *y;
-	int same = 0;
-
-	if (!strcasecmp(a, b))
-		return 1;
-	memset(&hints, 0, sizeof hints);
-	hints.ai_family = pc_resolve_family();     /* no AAAA without IPv6 */
-	hints.ai_socktype = SOCK_STREAM;
-	if (getaddrinfo(a, NULL, &hints, &ra) != 0)
-		return 0;
-	if (getaddrinfo(b, NULL, &hints, &rb) != 0) {
-		freeaddrinfo(ra);
-		return 0;
-	}
-	for (x = ra; x && !same; x = x->ai_next)
-		for (y = rb; y && !same; y = y->ai_next)
-			if (x->ai_family == y->ai_family &&
-			    x->ai_addrlen == y->ai_addrlen) {
-				pc_addr ax, ay;
-
-				if (pc_addr_from_sa(&ax, x->ai_addr, x->ai_addrlen) == 0 &&
-				    pc_addr_from_sa(&ay, y->ai_addr, y->ai_addrlen) == 0)
-					same = pc_addr_eq_host(&ax, &ay);
-			}
-	freeaddrinfo(ra);
-	freeaddrinfo(rb);
-	return same;
-}
-
-/* RedisJSON on the master: COMMAND INFO JSON.SET JSON.DEL (MODULE LIST is @admin, this is not).
- * 1 yes, 0 no, -1 the connection failed */
-static int wt_json_check(struct uconn *c)
-{
-	struct up_col *uc = c->uc;
-	const char *av[4] = { "COMMAND", "INFO", "JSON.SET", "JSON.DEL" };
-	size_t al[4] = { 7, 4, 8, 8 };
-	long long dl = now_ms() + uc->timeout_ms;
-	struct rv v;
-	int yes;
-
-	ST_ADD(uc->wt_checks, 1);
-	if (send_cmd(c, dl, 4, av, al) != 0 || read_reply(c, &v, dl) != 0)
-		return -1;
-	yes = v.t == '*' && v.nel == 2 && v.el[0].t == '*' && v.el[1].t == '*';
-	rv_free(&v);
-	return yes;
-}
-
-/* the sentinels name a master, and it is not @s */
-static int wt_sen_moved(struct up_col *uc, const struct up_srv *s)
-{
-	int sm;
-
-	if (!__atomic_load_n(&uc->sen_started, __ATOMIC_ACQUIRE))
-		return 0;
-	sm = __atomic_load_n(&uc->sen_master, __ATOMIC_ACQUIRE);
-	return sm >= 0 && sm != s->idx;
-}
-
-/* the master among the listed upstreams, by ROLE: one master is it, two are decided by the
- * replicas they follow, none or a tie is no target; on success *@c is connected to it */
-static int wt_discover(struct up_col *uc, struct uconn *c)
-{
-	int masters[PC_UP_MAX_SRV], nm = 0, j, k, pick = -1, state, sm;
-	long long dl;
-
-	uc_close(c);
-	for (j = 0; j < srv_n(uc); j++) {
-		struct uconn p;
-
-		if (__atomic_load_n(&uc->srv[j].gone, __ATOMIC_RELAXED) ||
-		    __atomic_load_n(&uc->srv[j].is_sentinel, __ATOMIC_RELAXED))
-			continue;              /* out of the topology, or no data */
-		memset(&p, 0, sizeof p);
-		p.uc = uc;
-		p.s = &uc->srv[j];
-		p.fd = -1;
-		p.wr = 1;
-		p.wcred = 1;
-		dl = now_ms() + uc->timeout_ms;
-		if (uc_connect(&p, dl) != 0) {
-			free(p.buf);               /* uc_close keeps it */
-			continue;
-		}
-		if (__atomic_load_n(&uc->srv[j].role, __ATOMIC_RELAXED) == UPR_MASTER)
-			masters[nm++] = j;
-		uc_close(&p);
-		free(p.buf);
-	}
-	sm = __atomic_load_n(&uc->sen_started, __ATOMIC_ACQUIRE) ?
-		__atomic_load_n(&uc->sen_master, __ATOMIC_ACQUIRE) : -1;
-	if (sm >= 0) {                     /* the master the sentinels name, no other */
-		for (k = 0; k < nm; k++)
-			if (masters[k] == sm)
-				pick = sm;
-	} else if (nm == 1)
-		pick = masters[0];
-	else if (nm > 1) {
-		/* split-brain guard: the master the serving replicas follow; a master nobody
-		 * follows is cut off */
-		int votes[PC_UP_MAX_SRV], best = -1, tie = 0;
-
-		for (k = 0; k < nm; k++) {
-			struct up_srv *m = &uc->srv[masters[k]];
-
-			votes[k] = 0;
-			for (j = 0; j < srv_n(uc); j++) {
-				struct up_srv *r = &uc->srv[j];
-				char mh[64];
-
-				if (__atomic_load_n(&r->role, __ATOMIC_RELAXED) != UPR_REPLICA ||
-				    __atomic_load_n(&r->link_down, __ATOMIC_RELAXED))
-					continue;
-				pthread_mutex_lock(&r->run_mx);
-				memcpy(mh, r->mhost, sizeof mh);
-				pthread_mutex_unlock(&r->run_mx);
-				if (__atomic_load_n(&r->mport, __ATOMIC_RELAXED) == m->port &&
-				    mh[0] && same_host(mh, m->host))
-					votes[k]++;
-			}
-		}
-		for (k = 0; k < nm; k++) {
-			if (!votes[k])
-				continue;
-			if (best < 0)
-				best = k;
-			else
-				tie = 1;
-		}
-		if (best >= 0 && !tie)
-			pick = masters[best];
-	}
-	state = pick >= 0 ? UPWS_OK : nm > 1 ? UPWS_AMBIG : UPWS_NOMASTER;
-	if (pick >= 0) {
-		memset(c, 0, offsetof(struct uconn, buf));
-		c->uc = uc;
-		c->s = &uc->srv[pick];
-		c->fd = -1;
-		c->wr = 1;
-		c->wcred = 1;
-		dl = now_ms() + uc->timeout_ms;
-		if (uc_connect(c, dl) != 0 || __atomic_load_n(&uc->srv[pick].role,
-		        __ATOMIC_RELAXED) != UPR_MASTER) {
-			uc_close(c);
-			pick = -1;
-			state = UPWS_DOWN;
-		}
-	}
-	if (pick >= 0) {
-		int js = wt_json_check(c);
-
-		if (js < 0) {
-			uc_close(c);
-			pick = -1;
-			state = UPWS_DOWN;
-		} else {
-			int was = __atomic_exchange_n(&uc->w_json, js, __ATOMIC_RELAXED);
-
-			if (!js && was != 0)
-				LM_WARN("collection '%s': the master %s has no RedisJSON "
-					"(COMMAND INFO JSON.SET) - JSON writes are refused, "
-					"not forwarded; asked again every %d s\n", uc->name,
-					uc->srv[pick].addr, WT_JSON_MS / 1000);
-		}
-	}
-	if (__atomic_load_n(&uc->w_master, __ATOMIC_RELAXED) != pick) {
-		if (pick >= 0)
-			LM_NOTICE("collection '%s': write-through to the master %s\n",
-				uc->name, uc->srv[pick].addr);
-		else
-			LM_WARN("collection '%s': write-through has no target - %s; "
-				"writes are refused until one is found\n", uc->name,
-				upws_name[state]);
-	}
-	__atomic_store_n(&uc->w_master, pick, __ATOMIC_RELAXED);
-	__atomic_store_n(&uc->w_state, state, __ATOMIC_RELAXED);
-	if (pick < 0)
-		wt_why(uc, "%s", upws_name[state]);
-	return pick >= 0 ? 0 : -1;
-}
-
-static int rec_fits(size_t kl, size_t vl)
-{
-	return kl <= 0xFFFF && PCACHE_REC_SIZE(kl, vl) <= PCACHE_CELL_MAX;
-}
-
-/* one key's read-back, its replies read: TYPE's name, PTTL and the value asked with them (the
- * guess); 1 a second ask is needed (*@need the command), 0 *@rb filled */
-static int rb_from(struct up_col *uc, const char *tname, const struct rv *tt,
-		const struct rv *gv, int asked, struct up_rb *rb, int *need)
-{
-	long long pttl = tt->t == ':' ? tt->n : -1;
-	int want;
-
-	rb->exp = pttl >= 0 ? pttl_ticks(pttl) : 0;   /* as its copies */
-	if (up_refused(tt)) {
-		rb->what = UPRB_RELEASE;       /* refused, not answered: Redis's */
-		return 0;
-	}
-	if (!strcmp(tname, "none") || pttl == -2) {
-		rb->what = UPRB_GONE;
-		return 0;
-	}
-	want = !strcmp(tname, "string") ? UPWG_STRING : !strcmp(tname, "hash") ?
-		UPWG_HASH : !strcmp(tname, "ReJSON-RL") ? UPWG_JSON : -1;
-	if (want < 0) {
-		rb->what = UPRB_RELEASE;       /* list, set, zset, stream, a module */
-		return 0;
-	}
-	if (want != asked) {
-		*need = want;
-		return 1;
-	}
-	if (up_refused(gv)) {
-		rb->what = UPRB_RELEASE;
-		return 0;
-	}
-	if (want == UPWG_HASH) {
-		unsigned char *rec = NULL;
-		long n;
-
-		if ((gv->t != '*' && gv->t != '%') || gv->nel == 0) {
-			rb->what = UPRB_GONE;
-			return 0;
-		}
-		n = hash_record(gv, &rec);
-		if (n < 0) {
-			rb->what = UPRB_RELEASE;   /* larger than a record: Redis's */
-			return 0;
-		}
-		rb->val = (char *)rec;
-		rb->vlen = (size_t)n;
-		rb->fl = PCACHE_F_HASH;
-	} else {
-		if (gv->t != '$' && gv->t != '+') {
-			rb->what = UPRB_GONE;      /* changed meanwhile */
-			return 0;
-		}
-		rb->val = malloc(gv->len ? gv->len : 1);
-		if (!rb->val) {
-			rb->what = UPRB_RELEASE;
-			return 0;
-		}
-		memcpy(rb->val, gv->s, gv->len);
-		rb->vlen = gv->len;
-		rb->fl = want == UPWG_JSON ? PCACHE_F_JSON : 0;
-	}
-	rb->what = UPRB_VALUE;
-	(void)uc;
-	return 0;
-}
-
-static const char *const rb_cmd[3] = { "GET", "HGETALL", "JSON.GET" };
-static const size_t rb_cmdl[3] = { 3, 7, 8 };
-
-/* send the read-back of @k: TYPE, PTTL and the guessed value */
-static int rb_send(struct uconn *c, long long dl, const char *k, size_t kl,
-		int guess)
-{
-	const char *a1[2] = { "TYPE", k }, *a2[2] = { "PTTL", k }, *a3[2];
-	size_t l1[2] = { 4, kl }, l2[2] = { 4, kl }, l3[2];
-
-	if (send_cmd(c, dl, 2, a1, l1) != 0 || send_cmd(c, dl, 2, a2, l2) != 0)
-		return -1;
-	if (guess == UPWG_GONE)
-		return 0;
-	a3[0] = rb_cmd[guess];
-	l3[0] = rb_cmdl[guess];
-	a3[1] = k;
-	l3[1] = kl;
-	return send_cmd(c, dl, 2, a3, l3);
-}
-
-/* read one key's read-back (its replies follow in order), asking again on the same connection
- * when the guess was the wrong type.  0 ok, <0 the connection (read_reply's code) */
-static int rb_read_at(struct uconn *c, long long dl, const char *k, size_t kl,
-		int guess, struct up_rb *rb);
-
-/* a read-back is bounded by the record ceiling at least, whatever upstream_pass_max_kb says */
-static int rb_read(struct uconn *c, long long dl, const char *k, size_t kl,
-		int guess, struct up_rb *rb)
-{
-	size_t was = rv_max;
-	int rc;
-
-	if (rv_max < PCACHE_CELL_MAX)
-		rv_max = PCACHE_CELL_MAX;
-	rc = rb_read_at(c, dl, k, kl, guess, rb);
-	rv_max = was;
-	return rc;
-}
-
-static int rb_read_at(struct uconn *c, long long dl, const char *k, size_t kl,
-		int guess, struct up_rb *rb)
-{
-	struct rv ty, tt, gv;
-	char tname[32];
-	size_t tn;
-	int rc, need = -1;
-
-	memset(&gv, 0, sizeof gv);
-	if ((rc = read_reply(c, &ty, dl)) != 0)
-		return rc;
-	tn = ty.t == '+' && ty.len < sizeof tname ? ty.len : 0;
-	memcpy(tname, ty.s ? ty.s : "", tn);
-	tname[tn] = 0;
-	rv_free(&ty);
-	if ((rc = read_reply(c, &tt, dl)) != 0)
-		return rc;
-	if (guess != UPWG_GONE && (rc = read_reply(c, &gv, dl)) != 0) {
-		rv_free(&tt);
-		return rc;
-	}
-	rc = rb_from(c->uc, tname, &tt, &gv, guess, rb, &need);
-	rv_free(&gv);
-	if (rc == 1) {
-		/* the type was not the one asked: its value now */
-		const char *a[2] = { rb_cmd[need], k };
-		size_t l[2] = { rb_cmdl[need], kl };
-
-		if (send_cmd(c, dl, 2, a, l) != 0) {
-			rv_free(&tt);
-			return -1;
-		}
-		if ((rc = read_reply(c, &gv, dl)) != 0) {
-			rv_free(&tt);
-			return rc;
-		}
-		rc = rb_from(c->uc, tname, &tt, &gv, need, rb, &need);
-		rv_free(&gv);
-		if (rc == 1)
-			rb->what = UPRB_RELEASE;   /* changed type twice: Redis's */
-	}
-	/* grown past a record at Redis (an APPEND, a document): Redis's, and no older copy stays */
-	if (rb->what == UPRB_VALUE && !rec_fits(kl, rb->vlen)) {
-		free(rb->val);
-		rb->val = NULL;
-		rb->vlen = 0;
-		rb->what = UPRB_RELEASE;
-	}
-	rv_free(&tt);
-	rb->key = malloc(kl ? kl : 1);
-	if (!rb->key) {
-		free(rb->val);
-		rb->val = NULL;
-		return 0;                      /* nothing applied for it */
-	}
-	memcpy(rb->key, k, kl);
-	rb->klen = kl;
-	return 0;
-}
-
-static void rb_free(struct up_rb *rb, int n)
-{
-	int i;
-
-	if (!rb)
-		return;                        /* failed before it was made */
-	for (i = 0; i < n; i++) {
-		free(rb[i].key);
-		free(rb[i].val);
-	}
-	free(rb);
-}
-
-/* the number a native verb answers with: OK 1, an integer itself, nil and
- * anything else 0 */
-static long long reply_ival(const struct rv *v)
-{
-	if (v->t == ':')
-		return v->n;
-	if (v->t == '+')
-		return 1;
-	return 0;
-}
-
-/* ---- the unknown commands' classes (upstream_unknown = pass) -------------- */
-
-#define UK_WRITE   0x01
-#define UK_READ    0x02
-#define UK_REFUSE  0x04                /* admin, dangerous, blocking, pubsub,
-                                        * another database, a transaction */
-#define UK_MOVABLE 0x08                /* keys only COMMAND GETKEYS knows */
-#define UK_NONE    0x10                /* Redis has no such command */
-#define UK_SUBS    0x20                /* a container: COMMAND INFO lists sub-commands */
-
-struct uk_ent {
-	char name[40];
-	int flags, first, last, step;
-	const char *why;                   /* UK_REFUSE: what to say */
-};
-
-struct uk_cache {
-	struct uk_ent e[WT_UNK_CACHE];
-	struct uk_ent miss;                /* a "name|sub" Redis has not: answered, never cached */
-	int n;
-};
-
-static int rv_has(const struct rv *a, const char *w)
-{
-	int i;
-	size_t wl = strlen(w);
-
-	if (!a || (a->t != '*' && a->t != '~'))
-		return 0;
-	for (i = 0; i < a->nel; i++)
-		if (a->el[i].s && a->el[i].len == wl &&
-		    !strncasecmp(a->el[i].s, w, wl))
-			return 1;
-	return 0;
-}
-
-/* Redis's COMMAND INFO of @name (a container's "name|sub"): flags, the key
- * positions and the ACL categories decide.  Cached for the master's life */
-static const struct uk_ent *uk_class(struct uconn *c, struct uk_cache *uk,
-		const char *name, size_t nl)
-{
-	struct up_col *uc = c->uc;
-	const char *av[3] = { "COMMAND", "INFO", name };
-	size_t al[3] = { 7, 4, nl };
-	long long dl = now_ms() + uc->timeout_ms;
-	struct uk_ent *e;
-	struct rv v;
-	int i, none;
-
-	for (i = 0; i < uk->n; i++)
-		if (strlen(uk->e[i].name) == nl && !strncasecmp(uk->e[i].name, name, nl))
-			return &uk->e[i];
-	if (nl >= sizeof uk->e[0].name)
-		return NULL;
-	if (send_cmd(c, dl, 3, av, al) != 0 || read_reply(c, &v, dl) != 0)
-		return NULL;
-	ST_ADD(uc->wt_checks, 1);
-	none = v.t != '*' || v.nel < 1 || v.el[0].t != '*' || v.el[0].nel < 6;
-	e = none && memchr(name, '|', nl) ? &uk->miss : uk->n < WT_UNK_CACHE ?
-		&uk->e[uk->n++] : &uk->e[WT_UNK_CACHE - 1];
-	memset(e, 0, sizeof *e);
-	memcpy(e->name, name, nl);
-	if (none) {
-		e->flags = UK_NONE;
-	} else {
-		const struct rv *d = &v.el[0], *fl = &d->el[2],
-			*cat = d->nel > 6 ? &d->el[6] : NULL;
-
-		e->first = d->el[3].t == ':' ? (int)d->el[3].n : 0;
-		e->last = d->el[4].t == ':' ? (int)d->el[4].n : 0;
-		e->step = d->el[5].t == ':' ? (int)d->el[5].n : 1;
-		e->flags = rv_has(fl, "write") ? UK_WRITE : UK_READ;
-		if (d->nel > 9 && d->el[9].t == '*' && d->el[9].nel > 0)
-			e->flags |= UK_MOVABLE | UK_SUBS;
-		if (rv_has(fl, "movablekeys"))
-			e->flags |= UK_MOVABLE;
-		if (rv_has(fl, "admin") || rv_has(cat, "@admin") ||
-		    rv_has(cat, "@dangerous")) {
-			e->flags |= UK_REFUSE;
-			e->why = "an admin or dangerous command";
-		} else if (rv_has(fl, "blocking") || rv_has(cat, "@blocking")) {
-			e->flags |= UK_REFUSE;
-			e->why = "a blocking command";
-		} else if (rv_has(fl, "pubsub") || rv_has(cat, "@pubsub")) {
-			e->flags |= UK_REFUSE;
-			e->why = "pub/sub - not bridged";
-		} else if (rv_has(cat, "@transaction") || rv_has(fl, "no_multi") ||
-		    rv_has(cat, "@scripting")) {
-			e->flags |= UK_REFUSE;
-			e->why = "transactions and scripts are not passed";
-		}
-	}
-	rv_free(&v);
-	return e;
-}
-
-/* the keys of @argv, as Redis sees them: positions, or COMMAND GETKEYS.
- * Returns how many (into kidx), 0 keyless, -1 the connection failed */
-static int uk_keys(struct uconn *c, const struct uk_ent *e, int argc,
-		char *const *argv, const size_t *argl, int *kidx, int max)
-{
-	struct up_col *uc = c->uc;
-	int n = 0, i;
-
-	if (!(e->flags & UK_MOVABLE)) {
-		int last = e->last < 0 ? argc + e->last : e->last;
-
-		if (e->first <= 0)
-			return 0;
-		for (i = e->first; i <= last && i < argc && n < max; ) {
-			int st = e->step > 0 ? e->step : 1;
-
-			kidx[n++] = i;
-			if (st > argc - i)         /* past the arguments: no int overflow */
-				break;
-			i += st;
-		}
-		return n;
-	}
-	{
-		/* COMMAND GETKEYS <the command>: names the keys, which are
-		 * found among the arguments again (by content) */
-		const char **av = malloc((size_t)(argc + 2) * sizeof *av);
-		size_t *al = malloc((size_t)(argc + 2) * sizeof *al);
-		long long dl = now_ms() + uc->timeout_ms;
-		struct rv v;
-		int rc;
-
-		if (!av || !al) {
-			free(av);
-			free(al);
-			return -1;
-		}
-		av[0] = "COMMAND";
-		al[0] = 7;
-		av[1] = "GETKEYS";
-		al[1] = 7;
-		for (i = 0; i < argc; i++) {
-			av[i + 2] = argv[i];
-			al[i + 2] = argl[i];
-		}
-		rc = send_cmd(c, dl, argc + 2, av, al) != 0 ||
-			read_reply(c, &v, dl) != 0;
-		free(av);
-		free(al);
-		if (rc)
-			return -1;
-		if (v.t == '*')
-			for (i = 0; i < v.nel && n < max; i++) {
-				int a;
-
-				for (a = 1; a < argc; a++)
-					if (v.el[i].s && argl[a] == v.el[i].len &&
-					    !memcmp(argv[a], v.el[i].s, argl[a])) {
-						kidx[n++] = a;
-						break;
-					}
-			}
-		rv_free(&v);
-		return n;
-	}
-}
-
-/* ---- the writer --------------------------------------------------------- */
-
-/* a write whose deadline went (all but a quarter) while it queued */
-#define WT_EXPIRED_MSG "upstream: the write waited too long for the master " \
-	"(under a quarter of upstream_timeout_ms left) - not applied"
-
-/* the commands after a job's first - @n2 of its trailing ones, then the
- * read-back of every key */
-static int wt_send_rest(struct uconn *c, long long dl,
-		const struct up_wjob *j, const int *kidx, int nk, int n2)
-{
-	int k;
-
-	for (k = 0; k < n2; k++)
-		if (send_cmd(c, dl, j->argc2, (const char *const *)j->argv +
-		        j->argc + k * j->argc2, j->argl + j->argc + k * j->argc2) != 0)
-			return -1;
-	for (k = 0; k < nk; k++)
-		if (rb_send(c, dl, j->argv[kidx[k]], j->argl[kidx[k]],
-		        j->guess) != 0)
-			return -1;
-	return 0;
-}
-
-/* ---- what Redis's value replaces: an upfill whose NX Redis declined compares Redis's value with
- * the one the sweep offered (same, retimed, differed); `upfill <col> check` only compares ---- */
-#define UPF_SAME     0
-#define UPF_RETIMED  1
-#define UPF_DIFFERED 2
-#define UPF_MISSING  3                 /* check: Redis lacks it - a run writes it */
-#define UPF_NAME_MAX 100               /* differing keys named per sweep */
-#define UPF_EXP_SLACK 2                /* ticks: the PTTL's rounding */
-
-#define UPF_UNCOMPARED 4                /* not decided: counted apart */
-#define UPF_HOW_TEXT   0                /* the bytes (or the text pass) said */
-#define UPF_HOW_WALKED 1                /* a document walked */
-
-/* Redis's read-back against what the fleet had: UPF_*; *@how the path */
-static int upf_compare(const char *v, size_t vl, int json, unsigned int exp,
-		const struct up_rb *rb, int *how)
-{
-	int same, walked = 0;
-
-	*how = UPF_HOW_TEXT;
-	if (rb->what == UPRB_GONE)
-		return UPF_MISSING;
-	if (rb->what != UPRB_VALUE)
-		return UPF_DIFFERED;           /* a type the fleet cannot hold */
-	if (!!(rb->fl & PCACHE_F_JSON) != !!json || (rb->fl & PCACHE_F_HASH))
-		return UPF_DIFFERED;
-	same = json ? up_json_same(v, vl, rb->val, rb->vlen, &walked) :
-		vl == rb->vlen && !memcmp(v, rb->val, vl);
-	if (walked)
-		*how = UPF_HOW_WALKED;
-	if (same < 0)
-		return UPF_UNCOMPARED;
-	if (!same)
-		return UPF_DIFFERED;
-	if (!exp != !rb->exp)
-		return UPF_RETIMED;
-	if (exp && (exp > rb->exp ? exp - rb->exp : rb->exp - exp) > UPF_EXP_SLACK)
-		return UPF_RETIMED;
-	return UPF_SAME;
-}
-
-/* "never" or "in N s" */
-static void upf_exp_txt(char *d, size_t dn, unsigned int exp)
-{
-	unsigned int now = get_ticks();
-
-	if (!exp)
-		snprintf(d, dn, "never");
-	else
-		snprintf(d, dn, "in %u s", exp > now ? exp - now : 0);
-}
-
-/* count one comparison; a differing value is named (never its bytes: a collection may hold
- * credentials), at most UPF_NAME_MAX a sweep; in a check a key Redis lacks means a run writes it */
-static void upf_judge(struct up_col *uc, const char *k, size_t kl,
-		const char *v, size_t vl, int json, unsigned int exp,
-		const struct up_rb *rb)
-{
-	int how, r = upf_compare(v, vl, json, exp, rb, &how);
-	char kb[128], e1[24], e2[24];
-
-	if (r == UPF_MISSING && !uc->upf_check)
-		r = UPF_DIFFERED;              /* declined, then deleted: gone here too */
-	if (r == UPF_UNCOMPARED) {         /* never folded into differed */
-		ST_ADD(uc->upf_uncompared, 1);
-		return;
-	}
-	if (r != UPF_MISSING)              /* how a verdict on a key Redis had came */
-		ST_ADD(*(how == UPF_HOW_WALKED ? &uc->upf_cmp_walked :
-			&uc->upf_cmp_text), 1);
-	ST_ADD(*(r == UPF_SAME ? &uc->upf_same : r == UPF_RETIMED ?
-		&uc->upf_retimed : r == UPF_MISSING ? &uc->upf_missing :
-		&uc->upf_differed), 1);
-	if (r != UPF_DIFFERED)
-		return;
-	if (__atomic_fetch_add(&uc->upf_named, 1, __ATOMIC_RELAXED) >=
-	    UPF_NAME_MAX)
-		return;
-	wt_asc(kb, sizeof kb, k, kl);
-	upf_exp_txt(e1, sizeof e1, exp);
-	if (rb->what != UPRB_VALUE) {
-		LM_NOTICE("collection '%s': upfill%s: Redis %s '%s' - %s\n",
-			uc->name, uc->upf_check ? " check" : "",
-			rb->what == UPRB_GONE ? "no longer holds" :
-			"holds a type the fleet cannot keep for", kb,
-			uc->upf_check ? "a run would drop the fleet's copy" :
-			"the fleet's copy is dropped on every member");
-		return;
-	}
-	upf_exp_txt(e2, sizeof e2, rb->exp);
-	LM_NOTICE("collection '%s': upfill%s: Redis holds '%s' with another "
-		"value - %s (the fleet: %s, %zu bytes, expires %s; Redis: %s, "
-		"%zu bytes, expires %s)\n", uc->name, uc->upf_check ? " check" : "",
-		kb, uc->upf_check ? "a run would replace the fleet's with it" :
-		"it replaces the fleet's on every member", json ? "a document" :
-		"a string", vl, e1, (rb->fl & PCACHE_F_JSON) ? "a document" :
-		(rb->fl & PCACHE_F_HASH) ? "a hash" : "a string", rb->vlen, e2);
-}
-
-/* ---- the comparison on the sweep's own thread: the writer hands it copies over a bounded queue and
- * goes on (a document's walk there held the clients' writes); what does not fit is uncompared ---- */
-#define UPF_CQ_MAX   1024
-#define UPF_CQ_BYTES (8u << 20)
-
-struct upf_cj {
-	struct upf_cj *next;
-	char *key, *val;
-	size_t klen, vlen, bytes;
-	int json;
-	unsigned int exp;
-	struct up_rb rb;                   /* Redis's: what, its own val copy */
-};
-
-static void upf_cj_free(struct upf_cj *c)
-{
-	free(c->key);
-	free(c->val);
-	free(c->rb.val);
-	free(c);
-}
-
-/* the writer: one declined NX's comparison to the sweep's thread */
-static void upf_handoff(struct up_col *uc, const struct up_wjob *j,
-		const struct up_rb *rb)
-{
-	const char *v = j->argv[j->upf_vi];
-	size_t vl = j->argl[j->upf_vi], rl = rb->what == UPRB_VALUE ? rb->vlen : 0;
-	size_t bytes = rb->klen + vl + rl;
-	struct upf_cj *c;
-	int fits;
-
-	/* a look without the lock first: a full queue costs no allocation */
-	if (__atomic_load_n(&uc->upf_qn, __ATOMIC_RELAXED) >= UPF_CQ_MAX ||
-	    __atomic_load_n(&uc->upf_qbytes, __ATOMIC_RELAXED) + bytes >
-	    UPF_CQ_BYTES || !(c = calloc(1, sizeof *c)))
-		goto uncompared;
-	c->key = malloc(rb->klen ? rb->klen : 1);
-	c->val = malloc(vl ? vl : 1);
-	c->rb.val = malloc(rl ? rl : 1);   /* a byte for an empty value too */
-	if (!c->key || !c->val || !c->rb.val) {
-		upf_cj_free(c);
-		goto uncompared;
-	}
-	memcpy(c->key, rb->key, rb->klen);
-	memcpy(c->val, v, vl);
-	if (rl)
-		memcpy(c->rb.val, rb->val, rl);
-	c->klen = rb->klen;
-	c->vlen = vl;
-	c->json = j->json;
-	c->exp = j->upf_exp;
-	c->rb.what = rb->what;
-	c->rb.vlen = rl;
-	c->rb.exp = rb->exp;
-	c->rb.fl = rb->fl;
-	c->bytes = bytes;
-	pthread_mutex_lock(&uc->upf_qmx);
-	fits = uc->upf_qn < UPF_CQ_MAX && uc->upf_qbytes + bytes <= UPF_CQ_BYTES;
-	if (fits) {
-		if (uc->upf_qt)
-			uc->upf_qt->next = c;
-		else
-			uc->upf_qh = c;
-		uc->upf_qt = c;
-		__atomic_store_n(&uc->upf_qn, uc->upf_qn + 1, __ATOMIC_RELAXED);
-		__atomic_store_n(&uc->upf_qbytes, uc->upf_qbytes + bytes,
-			__ATOMIC_RELAXED);
-	}
-	pthread_mutex_unlock(&uc->upf_qmx);
-	if (fits)
-		return;
-	upf_cj_free(c);
-uncompared:
-	ST_ADD(uc->upf_uncompared, 1);
-}
-
-/* the sweep's thread: judge what the writer handed over (@judge 0: drop
- * it, at shutdown) */
-static void upf_drain_q(struct up_col *uc, int judge)
-{
-	struct upf_cj *c;
-
-	for (;;) {
-		pthread_mutex_lock(&uc->upf_qmx);
-		c = uc->upf_qh;
-		if (c) {
-			uc->upf_qh = c->next;
-			if (!uc->upf_qh)
-				uc->upf_qt = NULL;
-			__atomic_store_n(&uc->upf_qn, uc->upf_qn - 1,
-				__ATOMIC_RELAXED);
-			__atomic_store_n(&uc->upf_qbytes, uc->upf_qbytes - c->bytes,
-				__ATOMIC_RELAXED);
-		}
-		pthread_mutex_unlock(&uc->upf_qmx);
-		if (!c)
-			return;
-		if (judge)
-			upf_judge(uc, c->key, c->klen, c->val, c->vlen, c->json,
-				c->exp, &c->rb);
-		upf_cj_free(c);
-	}
-}
-
-/* a pacing sleep that keeps the comparisons moving */
-static void upf_nap(struct up_col *uc, int ms)
-{
-	upf_drain_q(uc, 1);
-	nap_ms(ms);
-}
-
-/* a job with trailing commands sends them only after its first command's answer (an EXPIRE only
- * where the NX applied, the write did not fail): never pipelined behind or ahead of another job */
-#define WT_EARLY(j) ((j)->n2)
-
-/* a job that waited (almost) its whole deadline in the queue is not sent, so certainly not applied
- * (sent with a few ms left it would time out, and the next behind it).  1 failed here, 0 it may go */
-static int wt_expired(struct up_col *uc, struct up_wjob *j, long long now)
-{
-	if (j->t0 + uc->timeout_ms - now >= wt_need_ms(uc))
-		return 0;
-	ST_ADD(uc->wt_qexpired, 1);
-	wt_fail(uc, j, WT_EXPIRED_MSG);
-	return 1;
-}
-
-/* a job's commands on the wire: its first, then (unless it waits for the first's answer) the
- * trailing ones and the read-backs.  0, or -1 the connection failed (how much went out is unknown) */
-static int wt_put(struct uconn *c, const struct up_wjob *j, const int *kidx,
-		int nk, long long dl)
-{
-	if (send_cmd(c, dl, j->argc, (const char *const *)j->argv, j->argl) != 0)
-		return -1;
-	if (!WT_EARLY(j) && wt_send_rest(c, dl, j, kidx, nk, j->n2) != 0)
-		return -1;
-	return 0;
-}
-
-#define WT_GET_DEMOTED -4              /* READONLY: the master stepped down */
-#define WT_GET_MOVED   -5              /* MOVED: not applied, not answered */
-#define WT_MOVED_MSG "upstream: the Redis Cluster moved the key's slot - write not applied, retry"
-
-/* the replies of a job sent behind its first, which said MOVED - each says it too */
-static int wt_skip(struct uconn *c, long long dl, const struct up_wjob *j, int nk)
-{
-	struct rv v;
-	int n = WT_EARLY(j) ? 0 : j->n2, k, rc;
-
-	if (!WT_EARLY(j))
-		for (k = 0; k < nk; k++)
-			n += j->guess == UPWG_GONE ? 2 : 3;
-	for (k = 0; k < n; k++) {
-		if ((rc = read_reply(c, &v, dl)) != 0)
-			return rc;
-		rv_free(&v);
-	}
-	return 0;
-}
-
-/* keys @k.. of a write whose read-back of key @k was over the ceiling: Redis's, released (the
- * replies after it are not read).  0, -1 no memory */
-static int rb_release_rest(struct up_rb *rb, int k, int nk, const struct up_wjob *j,
-		const int *kidx)
-{
-	for (; k < nk; k++) {
-		size_t kl = j->argl[kidx[k]];
-
-		free(rb[k].key);
-		free(rb[k].val);
-		memset(&rb[k], 0, sizeof rb[k]);
-		rb[k].what = UPRB_RELEASE;
-		if (!(rb[k].key = malloc(kl ? kl : 1)))
-			return -1;
-		memcpy(rb[k].key, j->argv[kidx[k]], kl);
-		rb[k].klen = kl;
-	}
-	return 0;
-}
-
-/* a sent job's answer: its replies read in order, the fleet told, the client answered.  0, or <0
- * the job failed here and the connection is closed (WT_GET_DEMOTED: it answered READONLY) */
-static int wt_get(struct up_col *uc, struct uconn *c, struct up_wjob *j,
-		const int *kidx, int nk)
-{
-	long long dl = j->t0 + uc->timeout_ms;     /* from the queueing */
-	struct up_rb *rb = NULL;
-	struct wbuf out = { NULL, 0, 0 };
-	struct rv v, v2;
-	size_t sp = 0, ep = 0;
-	long long ival;
-	int rc, k, isnil, iserr, big = 0;
-	/* the trailing EXPIRE / PERSIST waits for its first command's answer */
-	int n2 = j->n2, early = WT_EARLY(j);
-	char em[160];
-	size_t eml = 0;
-
-	if ((rc = read_reply_span(c, &v, dl, &sp, &ep)) != 0)
-		goto io_rc;
-	/* the reply as it came - copied NOW, the next read may move it */
-	if (wb_put(&out, c->buf + sp, ep - sp) != 0) {
-		rv_free(&v);
-		goto io;
-	}
-	iserr = v.t == '-' || v.t == '!';
-	isnil = v.t == '_';
-	ival = reply_ival(&v);
-	if (iserr) {                       /* its text, for the stats */
-		eml = v.s ? (v.len < sizeof em ? v.len : sizeof em) : 0;
-		if (eml)
-			memcpy(em, v.s, eml);
-	}
-	if (iserr && v.s && v.len >= 8 && !strncmp(v.s, "READONLY", 8)) {
-		/* the master was demoted: looked for again (rate-limited) */
-		rv_free(&v);
-		free(out.p);
-		LM_WARN("collection '%s': %s answers READONLY - it is no longer "
-			"the master\n", uc->name, c->s->addr);
-		if (uc->cluster)
-			cl_kick(uc);
-		wt_fail(uc, j, "upstream: the master stepped down - write not "
-			"applied, retry");
-		uc_close(c);
-		__atomic_store_n(&uc->w_master, -1, __ATOMIC_RELAXED);
-		__atomic_store_n(&uc->w_state, UPWS_DOWN, __ATOMIC_RELAXED);
-		return WT_GET_DEMOTED;
-	}
-	if (iserr && uc->cluster && v.s && ((v.len > 6 && !strncmp(v.s, "MOVED ", 6)) ||
-	    (v.len > 4 && !strncmp(v.s, "ASK ", 4)))) {
-		/* not applied: the slot is another node's (re-run once there), or migrating
-		 * (refused: its re-run would need ASKING before every command) */
-		char t[160], *sp, *col;
-		int ask = v.s[0] == 'A';
-
-		snprintf(t, sizeof t, "%.*s", (int)(v.len < sizeof t - 1 ? v.len : sizeof t - 1),
-			v.s);
-		rv_free(&v);
-		free(out.p);
-		if ((rc = wt_skip(c, dl, j, nk)) != 0) {
-			uc_close(c);
-			wt_fail(uc, j, "upstream: the connection to the master failed - write not "
-				"applied (the Redis Cluster moved the key's slot)");
-			return rc;
-		}
-		cl_kick(uc);
-		ST_ADD(uc->cl_moved, 1);
-		sp = strchr(t, ' ') ? strchr(strchr(t, ' ') + 1, ' ') : NULL;
-		col = sp ? strrchr(sp + 1, ':') : NULL;
-		if (ask || j->moved || !col || (size_t)(col - sp - 1) >= sizeof j->mhost ||
-		    atoi(col + 1) <= 0 || atoi(col + 1) > 65535 ||
-		    (col == sp + 1 && strlen(c->s->host) >= sizeof j->mhost)) {
-			wt_fail(uc, j, ask ? "upstream: the key's slot is migrating in the Redis "
-				"Cluster - write not applied, retry" : "upstream: the Redis Cluster "
-				"moved the key's slot again - write not applied, retry");
-			return 0;
-		}
-		*col = 0;
-		snprintf(j->mhost, sizeof j->mhost, "%.63s", col == sp + 1 ? c->s->host : sp + 1);
-		j->mport = atoi(col + 1);
-		j->moved = 1;
-		return WT_GET_MOVED;
-	}
-	if (iserr && j->json && v.s && v.len >= 15 &&
-	    !strncmp(v.s, "ERR unknown command", 19 <= v.len ? 19 : v.len)) {
-		/* the refusal is the evidence: no RedisJSON there now */
-		if (__atomic_exchange_n(&uc->w_json, 0, __ATOMIC_RELAXED) != 0)
-			LM_WARN("collection '%s': the master %s refused a JSON "
-				"command as unknown - JSON writes are refused until "
-				"it has RedisJSON\n", uc->name, c->s->addr);
-	}
-	rv_free(&v);
-	if (early) {
-		/* only where the first applied: a value Redis kept keeps Redis's expiry */
-		if (iserr || isnil)
-			n2 = 0;
-		if (wt_send_rest(c, dl, j, kidx, nk, n2) != 0)
-			goto io;
-	}
-	for (k = 0; k < n2; k++) {
-		if ((rc = read_reply(c, &v2, dl)) != 0)
-			goto io_rc;
-		rv_free(&v2);
-	}
-	if (nk) {
-		rb = calloc((size_t)nk, sizeof *rb);
-		if (!rb)
-			goto io;                   /* replies unread: reconnect */
-	}
-	for (k = 0; k < nk; k++)
-		if ((rc = rb_read(c, dl, j->argv[kidx[k]], j->argl[kidx[k]],
-		        j->guess, &rb[k])) != 0) {
-			if (rc != -3 || rb_release_rest(rb, k, nk, j, kidx) != 0)
-				goto io_rc;
-			big = 1;                   /* the rest unread: answered, then closed */
-			break;
-		}
-	if (j->upfill) {
-		ST_ADD(*(iserr ? &uc->upf_errors : isnil ? &uc->upf_kept :
-			&uc->upf_written), 1);
-		if (!iserr && isnil) {             /* compared on the sweep's thread */
-			if (nk == 1 && rb[0].key)
-				upf_handoff(uc, j, &rb[0]);
-			else
-				ST_ADD(uc->upf_uncompared, 1);
-		}
-		ST_ADD(uc->upf_answered, 1);
-	}
-	if (iserr || (isnil && !j->upfill)) {
-		/* refused or not applied: the fleet keeps what it had - but an upfill's NX that
-		 * Redis declined reads the key back all the same: Redis's value wins */
-		rb_free(rb, nk);
-		rb = NULL;
-		nk = 0;
-		if (iserr)
-			ST_ADD(uc->wt_rerr, 1);
-		else
-			ST_ADD(uc->wt_nil, 1);
-	} else {
-		ST_ADD(*(isnil ? &uc->wt_nil : &uc->wt_ok), 1);
-		for (k = 0; k < nk; k++)
-			ST_ADD(*(rb[k].what == UPRB_VALUE ? &uc->wt_rb_value :
-				rb[k].what == UPRB_GONE ? &uc->wt_rb_gone :
-				&uc->wt_rb_release), 1);
-	}
-	ST_ADD(uc->wt_us_sum, (unsigned long long)(now_us() - j->tq));
-	ST_ADD(uc->wt_n, 1);
-	wt_note(uc, j, iserr ? WC_RERR : isnil ? WC_NIL : WC_OK, em, eml);
-	wt_finish(uc, j, UPW_R_DONE, out.p, out.n, ival, rb, nk);
-	free(out.p);
-	if (big) {
-		uc_close(c);
-		return -1;
-	}
-	return 0;
-io:
-	rc = -1;
-io_rc:
-	rb_free(rb, nk);
-	free(out.p);
-	if (rc == -2)
-		ST_ADD(uc->wt_timeouts, 1);
-	if (rc == -3)
-		wt_fail(uc, j, "upstream: the reply is larger than "
-			"upstream_pass_max_kb - not passed");
-	else
-		wt_fail(uc, j, rc == -2 ? "upstream: the write-through timed out - "
-			"it may or may not have been applied" : "upstream: the "
-			"connection to the master failed - the write may or may not "
-			"have been applied");
-	uc_close(c);
-	return -1;
-}
-
-/* one job alone: the quarter rule, its commands, its answer.  0, or -1 the
- * connection failed (the job answered) */
-static int wt_run(struct up_col *uc, struct uconn *c, struct up_wjob *j,
-		const int *kidx, int nk)
-{
-	if (wt_expired(uc, j, now_ms()))
-		return 0;
-	if (wt_put(c, j, kidx, nk, j->t0 + uc->timeout_ms) != 0) {
-		wt_fail(uc, j, "upstream: the connection to the master failed - "
-			"the write may or may not have been applied");
-		uc_close(c);
-		return -1;
-	}
-	ST_ADD(uc->wt_fwd, 1);
-	{
-		int rc = wt_get(uc, c, j, kidx, nk);
-
-		return rc == WT_GET_MOVED ? rc : rc < 0 ? -1 : 0;
-	}
-}
-
-/* a run of plain jobs pipelined, then the answers in order: per-key order holds (one connection) and
- * the run costs one round trip.  0, or -1 the connection failed (every job answered) */
-static int wt_pipe(struct up_col *uc, struct uconn *c, struct up_wjob **js,
-		int n)
-{
-	long long now = now_ms();
-	int i, lim = n, dead = 0, sent = 0;
-	char *go = calloc((size_t)n, 1);   /* 1: on the wire */
-
-	if (!go) {
-		for (i = 0; i < n; i++)
-			wt_fail(uc, js[i], "upstream: out of memory - write not "
-				"applied");
-		return 0;
-	}
-	for (i = 0; i < n; i++) {
-		if (wt_expired(uc, js[i], now))
-			continue;
-		if (wt_put(c, js[i], js[i]->kidx, js[i]->nkeys,
-		        js[i]->t0 + uc->timeout_ms) != 0) {
-			wt_fail(uc, js[i], "upstream: the connection to the master "
-				"failed - the write may or may not have been applied");
-			lim = i;                   /* the answers before it may come */
-			break;
-		}
-		ST_ADD(uc->wt_fwd, 1);
-		go[i] = 1;
-		sent++;
-	}
-	for (i = lim + 1; i < n; i++)
-		wt_fail(uc, js[i], "upstream: the connection to the master failed "
-			"- write not applied (never sent)");
-	if (sent > 1)
-		ST_ADD(uc->wt_pipelined, (unsigned long long)sent);
-	for (i = 0; i < lim; i++) {
-		int k;
-
-		if (!go[i])
-			continue;
-		if (dead || c->fd < 0) {
-			/* an answer before it failed, or the send side closed */
-			wt_fail(uc, js[i], dead == WT_GET_DEMOTED ? "upstream: the "
-				"master stepped down - write not applied, retry" :
-				"upstream: the connection to the master failed - the "
-				"write may or may not have been applied");
-			if (!dead)
-				dead = -1;
-			continue;
-		}
-		k = wt_get(uc, c, js[i], js[i]->kidx, js[i]->nkeys);
-		if (k < 0 && k != WT_GET_MOVED)
-			dead = k;                  /* it answered; the conn is closed */
-	}
-	free(go);
-	if (dead || lim < n) {
-		uc_close(c);
-		return -1;
-	}
-	return 0;
-}
-
-/* the master of a job's slot: its index, -1 none known, -2 no shard serves the slot, -3 its keys
- * are in different slots (Redis would answer CROSSSLOT) */
-static int wr_slot_master(struct up_col *uc, const struct up_wjob *j)
-{
-	int k, slot = -1, m = -1;
-
-	for (k = 0; k < j->nkeys; k++) {
-		int sl = pc_key_slot(j->argv[j->kidx[k]], j->argl[j->kidx[k]]);
-
-		if (slot >= 0 && sl != slot)
-			return -3;
-		slot = sl;
-	}
-	if (slot < 0)
-		return -1;
-	pthread_mutex_lock(&uc->mx);
-	if (uc->cmap) {
-		unsigned char sh = uc->cmap->sh[slot];
-
-		m = sh == UP_NOSHARD ? -2 : uc->cmap->master[sh];
-	}
-	pthread_mutex_unlock(&uc->mx);
-	return m;
-}
-
-/* the writer's connection to master @m, opened when first needed; NULL unreachable, or no longer
- * a master (the map asked again) */
-static struct uconn *wr_conn(struct up_col *uc, struct uconn *wc, int m)
-{
-	struct uconn *c = &wc[m];
-
-	if (c->uc && c->fd >= 0 &&
-	    c->incarn != __atomic_load_n(&uc->srv[m].incarn, __ATOMIC_ACQUIRE))
-		uc_close(c);                   /* the slot took another address */
-	if (c->uc && c->fd >= 0)
-		return c;
-	if (!c->uc) {
-		c->uc = uc;
-		c->s = &uc->srv[m];
-		c->fd = -1;
-		c->wr = 1;
-		c->wcred = 1;
-	}
-	/* one that failed lately fails fast (a dead host's timeout once a second, not once a job) and
-	 * the map is asked again: its slots may have a new master */
-	if (c->backoff_until && now_ms() < c->backoff_until)
-		return NULL;
-	if (uc_connect(c, now_ms() + uc->timeout_ms) != 0 ||
-	    __atomic_load_n(&uc->srv[m].role, __ATOMIC_RELAXED) != UPR_MASTER) {
-		uc_close(c);
-		c->backoff_until = now_ms() + 1000;
-		cl_kick(uc);
-		return NULL;
-	}
-	c->backoff_until = 0;
-	if (__atomic_load_n(&uc->w_json, __ATOMIC_RELAXED) <= 0) {
-		int js = wt_json_check(c);
-
-		if (js < 0) {
-			uc_close(c);
-			return NULL;
-		}
-		__atomic_store_n(&uc->w_json, js, __ATOMIC_RELAXED);
-	}
-	__atomic_store_n(&uc->w_state, UPWS_OK, __ATOMIC_RELAXED);
-	return c;
-}
-
-/* a job a MOVED sent back, run once on the node it names */
-static void wr_moved(struct up_col *uc, struct uconn *wc, struct up_wjob *j)
-{
-	int k = uc->discover == PC_UP_DISC_NO ? cl_srv_find(uc, j->mhost, j->mport)
-		: srv_add(uc, j->mhost, j->mport, UPO_CLUSTER);
-	struct uconn *c = k >= 0 ? wr_conn(uc, wc, k) : NULL;
-
-	j->moved = 2;
-	if (!c) {
-		wt_fail(uc, j, "upstream: the node the Redis Cluster moved the key's slot "
-			"to is not reachable - write not applied");
-		return;
-	}
-	(void)wt_run(uc, c, j, j->kidx, j->nkeys);
-}
-
-/* a batch for a Redis Cluster: each job to its slot's master over that master's own connection,
- * one master's run of plain jobs pipelined, the MOVED ones re-run once where it says */
-static void wr_cluster(struct up_col *uc, struct up_wjob **batch, int nb, struct uconn *wc)
-{
-	int tgt[WT_BATCH], i, k;
-
-	for (i = 0; i < nb; i++)
-		tgt[i] = batch[i]->unk ? -4 : wr_slot_master(uc, batch[i]);
-	for (i = 0; i < nb; i++) {
-		struct up_wjob *j = batch[i];
-		int n = 1, json = __atomic_load_n(&uc->w_json, __ATOMIC_RELAXED);
-		struct uconn *c;
-
-		__atomic_store_n(&uc->w_inflight, nb - i, __ATOMIC_RELAXED);
-		if (tgt[i] < 0) {
-			if (tgt[i] == -1 || tgt[i] == -2) {
-				__atomic_store_n(&uc->w_state, UPWS_NOMASTER, __ATOMIC_RELAXED);
-				cl_kick(uc);           /* nothing sent, so no MOVED will ask */
-			}
-			wt_fail(uc, j, tgt[i] == -4 ? "upstream: a command perfcached does not "
-				"know is not passed to a Redis Cluster" : tgt[i] == -3 ?
-				"upstream: CROSSSLOT the keys of this write are in different slots "
-				"of the Redis Cluster - not applied" : tgt[i] == -2 ? "upstream: no "
-				"node of the Redis Cluster serves the key's slot - write not applied"
-				: "upstream: no master known for the key's slot - write not applied");
-			wt_job_free(j);
-			continue;
-		}
-		if (j->json && !json) {
-			ST_ADD(uc->wt_json_refused, 1);
-			wt_fail(uc, j, "upstream: the Redis Cluster has no RedisJSON - JSON "
-				"writes are not forwarded");
-			wt_job_free(j);
-			continue;
-		}
-		if (!(c = wr_conn(uc, wc, tgt[i]))) {
-			char msg[200];
-
-			snprintf(msg, sizeof msg, "upstream: %.80s, the master of the key's slot, "
-				"is not reachable - write not applied", uc->srv[tgt[i]].addr);
-			__atomic_store_n(&uc->w_state, UPWS_DOWN, __ATOMIC_RELAXED);
-			wt_fail(uc, j, msg);
-			wt_job_free(j);
-			continue;
-		}
-		while (i + n < nb && tgt[i + n] == tgt[i] && !WT_EARLY(j) &&
-		       !WT_EARLY(batch[i + n]) && !(batch[i + n]->json && !json))
-			n++;
-		if (n > 1)
-			(void)wt_pipe(uc, c, batch + i, n);
-		else
-			(void)wt_run(uc, c, j, j->kidx, j->nkeys);
-		for (k = 0; k < n; k++) {
-			if (batch[i + k]->moved == 1)
-				wr_moved(uc, wc, batch[i + k]);
-			wt_job_free(batch[i + k]);
-		}
-		i += n - 1;
-	}
-}
-
-static void pr_queue(struct up_col *uc, struct up_wjob *j);
-
-/* an unknown command's keys checked, then written here (0, -1, WT_GET_MOVED as wt_run) or 1 a read
- * for the pass reader */
-static int wt_unknown_run(struct up_col *uc, struct uconn *c, struct up_wjob *j,
-		const struct uk_ent *e, const char *nm, const int *kidx, int nk)
-{
-	char msg[200];
-	int i;
-
-	for (i = 0; i < nk; i++)
-		if (!allowed(uc, j->argv[kidx[i]], j->argl[kidx[i]])) {
-			ST_ADD(uc->pass_refused, 1);
-			wt_fail(uc, j, "upstream: a key outside upstream_prefixes - "
-				"not passed");
-			return 0;
-		}
-	if (e->flags & UK_WRITE) {
-		if (!nk) {
-			snprintf(msg, sizeof msg, "upstream: %s is not passed - a "
-				"write that names no key would change Redis under the "
-				"fleet", nm);
-			ST_ADD(uc->pass_refused, 1);
-			wt_fail(uc, j, msg);
-			return 0;
-		}
-		ST_ADD(uc->pass_w, 1);
-		j->guess = UPWG_STRING;
-		return wt_run(uc, c, j, kidx, nk);
-	}
-	ST_ADD(uc->pass_r, 1);
-	return 1;
-}
-
-/* an unknown command: classed, then written here or read by the pass
- * reader.  0 answered (or handed on), -1 the connection failed */
-static int wt_unknown(struct up_col *uc, struct uconn *c, struct uk_cache *uk,
-		struct up_wjob *j)
-{
-	char nm[96];
-	size_t nl = j->argl[0];
-	const struct uk_ent *e;
-	struct uk_ent ec;                  /* the class, copied: the next lookup may reuse its slot */
-	int kbuf[64], *kidx = kbuf, nk, i;
-	char msg[200];
-
-	if (nl >= 40) {
-		wt_fail(uc, j, "upstream: unknown command");
-		return 0;
-	}
-	for (i = 0; i < (int)nl; i++)
-		nm[i] = (char)tolower((unsigned char)j->argv[0][i]);
-	nm[nl] = 0;
-	/* never, whatever Redis says: another database, a transaction */
-	if (!strcmp(nm, "move") || !strcmp(nm, "swapdb") || !strcmp(nm, "select") ||
-	    !strcmp(nm, "multi") || !strcmp(nm, "exec") || !strcmp(nm, "discard") ||
-	    !strcmp(nm, "watch") || !strcmp(nm, "unwatch")) {
-		ST_ADD(uc->pass_refused, 1);
-		snprintf(msg, sizeof msg, "upstream: %s is not passed (another "
-			"database, or a transaction)", nm);
-		wt_fail(uc, j, msg);
-		return 0;
-	}
-	if (!strcmp(nm, "copy"))
-		for (i = 3; i < j->argc; i++)
-			if (j->argl[i] == 2 && !strncasecmp(j->argv[i], "DB", 2)) {
-				ST_ADD(uc->pass_refused, 1);
-				wt_fail(uc, j, "upstream: COPY ... DB is not passed "
-					"(another database)");
-				return 0;
-			}
-	e = uk_class(c, uk, j->argv[0], nl);
-	if (e) {
-		ec = *e;
-		e = &ec;
-	}
-	if (e && (e->flags & UK_SUBS) && j->argc > 1 && nl + 1 + j->argl[1] < 40) {
-		/* a container: its subcommand's class ("object|encoding") */
-		char sub[96];
-		size_t sl = 0;
-		const struct uk_ent *se;
-
-		memcpy(sub, j->argv[0], nl);
-		sl = nl;
-		sub[sl++] = '|';
-		memcpy(sub + sl, j->argv[1], j->argl[1]);
-		sl += j->argl[1];
-		for (i = 0; i < (int)sl; i++)
-			sub[i] = (char)tolower((unsigned char)sub[i]);
-		se = uk_class(c, uk, sub, sl);
-		if (!se)
-			return -1;                 /* its reply may still come: closed */
-		if (!(se->flags & UK_NONE))
-			ec = *se;
-	}
-	if (!e)
-		return -1;
-	if (e->flags & UK_NONE) {
-		snprintf(msg, sizeof msg, "unknown command '%s' (the upstream has "
-			"none either)", nm);
-		ST_ADD(uc->pass_refused, 1);
-		wt_fail(uc, j, msg);
-		return 0;
-	}
-	if (e->flags & UK_REFUSE) {
-		snprintf(msg, sizeof msg, "upstream: %s is not passed - %s", nm,
-			e->why);
-		ST_ADD(uc->pass_refused, 1);
-		wt_fail(uc, j, msg);
-		return 0;
-	}
-	/* every key the command names, however many: each is checked and read back */
-	if (j->argc > 64 && !(kidx = malloc((size_t)j->argc * sizeof *kidx))) {
-		wt_fail(uc, j, "upstream: out of memory - not passed");
-		return 0;
-	}
-	nk = uk_keys(c, e, j->argc, j->argv, j->argl, kidx, j->argc > 64 ? j->argc : 64);
-	if (nk < 0)
-		i = -1;
-	else if ((i = wt_unknown_run(uc, c, j, e, nm, kidx, nk)) == 1)
-		pr_queue(uc, j);               /* the reader owns it now */
-	if (kidx != kbuf)
-		free(kidx);
-	return i;
-}
-
-/* the job queue: under uc->mx */
-static void wt_queue(struct up_col *uc, struct up_wjob *j)
-{
-	j->next = NULL;
-	if (uc->wq_tail)
-		uc->wq_tail->next = j;
-	else
-		uc->wq_head = j;
-	uc->wq_tail = j;
-	uc->wq_n++;
-	pthread_cond_signal(&uc->wcv);
-}
-
-/* a job from the forward spec: one allocation holding the argv of every
- * command, their lengths, the key indexes and the bytes */
-static struct up_wjob *wt_job_new(const struct pc_upfw *fw)
-{
-	int n2 = fw->argc2 ? (fw->n2 > 0 ? fw->n2 : 1) : 0;
-	int na2 = n2 * fw->argc2, na = fw->argc + na2, i, nk = fw->nk;
-	size_t bytes = 0, sz;
-	struct up_wjob *j;
-	char *p;
-
-	for (i = 0; i < fw->argc; i++)
-		bytes += fw->argl[i];
-	for (i = 0; i < na2; i++)
-		bytes += fw->argl2[i];
-	sz = sizeof *j + (size_t)na * (sizeof(char *) + sizeof(size_t)) +
-		(size_t)(nk > 0 ? nk : 1) * sizeof(int) + bytes + 8;
-	j = calloc(1, sz);
-	if (!j)
-		return NULL;
-	j->argv = (char **)(j + 1);
-	j->argl = (size_t *)(j->argv + na);
-	j->kidx = (int *)(j->argl + na);
-	p = (char *)(j->kidx + (nk > 0 ? nk : 1));
-	for (i = 0; i < fw->argc; i++) {
-		j->argv[i] = p;
-		j->argl[i] = fw->argl[i];
-		memcpy(p, fw->argv[i], fw->argl[i]);
-		p += fw->argl[i];
-	}
-	for (i = 0; i < na2; i++) {
-		j->argv[fw->argc + i] = p;
-		j->argl[fw->argc + i] = fw->argl2[i];
-		memcpy(p, fw->argv2[i], fw->argl2[i]);
-		p += fw->argl2[i];
-	}
-	j->argc = fw->argc;
-	j->argc2 = fw->argc2;
-	j->n2 = n2;
-	for (i = 0; i < nk; i++)
-		j->kidx[i] = fw->kidx[i];
-	j->nkeys = nk;
-	j->json = fw->json;
-	j->guess = fw->guess;
-	j->unk = fw->unk;
-	j->t0 = now_ms();
-	j->tq = now_us();
-	return j;
-}
-
-/* Redis's error text without its '-' and line end, for the native doors */
-static __thread char wt_rerr_buf[256];
-
-/* a write whose value alone no record holds: Redis would take it and the fleet keep an older copy.
- * A JSON document's size is the one Redis serializes, known only from the read-back */
-static int wt_too_big(const struct pc_upfw *fw)
-{
-	const char *c;
-	size_t cl, sum = 0;
-	int i;
-
-#define WT_IS(s) (cl == sizeof(s) - 1 && !strncasecmp(c, s, cl))
-	if (fw->unk || fw->argc < 3)
-		return 0;
-	c = fw->argv[0];
-	cl = fw->argl[0];
-	if (WT_IS("MSET") || WT_IS("MSETNX")) {
-		for (i = 1; i + 1 < fw->argc; i += 2)
-			if (!rec_fits(fw->argl[i], fw->argl[i + 1]))
-				return 1;
-		return 0;
-	}
-	if (WT_IS("HSET") || WT_IS("HMSET") || WT_IS("HSETNX")) {
-		for (i = 2; i < fw->argc; i++)
-			sum += fw->argl[i];        /* the record encodes each, and more */
-		return !rec_fits(fw->argl[1], sum);
-	}
-	if (WT_IS("SET") || WT_IS("SETNX") || WT_IS("GETSET") || WT_IS("APPEND"))
-		return !rec_fits(fw->argl[1], fw->argl[2]);
-	if ((WT_IS("SETEX") || WT_IS("PSETEX")) && fw->argc > 3)
-		return !rec_fits(fw->argl[1], fw->argl[3]);
-#undef WT_IS
-	return 0;
-}
-
-/* a write on a write-through collection */
-static int wt_gate(struct up_col *uc, const char *const *keys,
-		const size_t *kl, int nkeys, int verdict, struct pc_upg *g,
-		const struct pc_upfw *fw)
-{
-	struct up_wjob *j;
-	int i, any = 0;
-
-	if (verdict == PC_UPV_WT) {
-		/* the re-run: the answer is the master's, and the worker
-		 * already made the fleet hold what Redis holds */
-		struct up_done *d = wt_cur;
-
-		wt_cur = NULL;
-		if (!d) {
-			g->err = "upstream: the write-through's answer was lost";
-			return PC_UPG_ANSWERED;
-		}
-		if (d->wst == UPW_R_ERR) {
-			g->err = d->val ? d->val : "upstream: the write-through failed";
-			return PC_UPG_ANSWERED;
-		}
-		g->done = 1;
-		g->raw = d->val;
-		g->rawlen = d->vlen;
-		g->ival = d->ival;
-		if (d->val && d->vlen > 1 && (d->val[0] == '-' || d->val[0] == '!')) {
-			size_t n = d->vlen - 1;
-
-			while (n && (d->val[n] == '\r' || d->val[n] == '\n'))
-				n--;
-			if (n >= sizeof wt_rerr_buf)
-				n = sizeof wt_rerr_buf - 1;
-			memcpy(wt_rerr_buf, d->val + 1, n);
-			wt_rerr_buf[n] = 0;
-			g->rerr = wt_rerr_buf;
-		}
-		return PC_UPG_ANSWERED;
-	}
-	if (!fw || fw->refuse) {
-		g->err = fw && fw->refuse ? fw->refuse :
-			"upstream_writes = through does not forward this command";
-		if (fw && fw->what)
-			wt_refused_note(uc, fw->what, fw->whatlen, g->err);
-		else if (fw && fw->argc > 0)
-			wt_refused_note(uc, fw->argv[0], fw->argl[0], g->err);
-		else
-			wt_refused_note(uc, NULL, 0, g->err);
-		return PC_UPG_ANSWERED;
-	}
-	if (!fw->unk) {
-		for (i = 0; i < nkeys; i++)
-			if (allowed(uc, keys[i], kl[i]))
-				any = 1;
-		if (!any)
-			return PC_UPG_PROCEED;     /* not the upstream's keys: here */
-	}
-	if (wt_too_big(fw)) {
-		g->err = "value too large";        /* as on any collection */
-		wt_refused_note(uc, fw->what ? fw->what : fw->argv[0],
-			fw->what ? fw->whatlen : fw->argl[0], g->err);
-		return PC_UPG_ANSWERED;
-	}
-	if (fw->json && __atomic_load_n(&uc->w_json, __ATOMIC_RELAXED) == 0) {
-		/* known to have no RedisJSON: refused here, no round trip */
-		ST_ADD(uc->wt_json_refused, 1);
-		g->err = "upstream: the master has no RedisJSON - JSON writes are "
-			"not forwarded";
-		wt_err_add(uc, "refused", fw->argc > 0 ? fw->argv[0] : NULL,
-			fw->argc > 0 ? fw->argl[0] : 0, NULL, 0, g->err,
-			strlen(g->err));
-		return PC_UPG_ANSWERED;
-	}
-	j = wt_job_new(fw);
-	if (!j) {
-		g->err = "upstream: out of memory parking the write";
-		return PC_UPG_ANSWERED;
-	}
-	j->worker = pc_worker_id();
-	j->id = __atomic_fetch_add(&next_id, 1, __ATOMIC_RELAXED);
-	if (!j->id)
-		j->id = __atomic_fetch_add(&next_id, 1, __ATOMIC_RELAXED);
-	g->req = j->id;
-	/* the completion is drained on this worker, busy until the door has
-	 * parked the request: it cannot arrive first */
-	pthread_mutex_lock(&uc->mx);
-	if (uc->wq_n + __atomic_load_n(&uc->w_inflight, __ATOMIC_RELAXED) >=
-	    uc->wq_max) {
-		/* past upstream_write_queue: refused now, certainly not applied, instead of
-		 * parked behind a slow master */
-		static __thread char qmsg[160];
-
-		pthread_mutex_unlock(&uc->mx);
-		snprintf(qmsg, sizeof qmsg, "upstream: the write-through queue is "
-			"full (%d waiting for the master) - not applied", uc->wq_max);
-		ST_ADD(uc->wt_qfull, 1);
-		wt_err_add(uc, "refused", fw->argc > 0 ? fw->argv[0] : NULL,
-			fw->argc > 0 ? fw->argl[0] : 0, NULL, 0, qmsg, strlen(qmsg));
-		wt_job_free(j);
-		g->req = 0;
-		g->err = qmsg;
-		return PC_UPG_ANSWERED;
-	}
-	wt_queue(uc, j);
-	pthread_mutex_unlock(&uc->mx);
-	ST_ADD(uc->held, 1);
-	return PC_UPG_HELD;
-}
-
-/* is @fw a write the forward plane carries as one of its ops (SET [NX|XX] [EX], DEL, INCRBY/DECRBY,
- * EXPIRE, PERSIST)?  Hash, JSON and MSET writes run through where the client is */
-static int fw_plane_op(const struct pc_upfw *fw)
-{
-	static const char *const ops[] = { "SET", "DEL", "INCRBY", "DECRBY",
-		"EXPIRE", "PERSIST" };
-	size_t i;
-
-	if (fw->argc < 2 || fw->json)
-		return 0;
-	for (i = 0; i < sizeof ops / sizeof *ops; i++)
-		if (fw->argl[0] == strlen(ops[i]) &&
-		    !strncasecmp(fw->argv[0], ops[i], fw->argl[0]))
-			return 1;
-	return 0;
-}
-
-int pc_upstream_gate_fw(pcache_htable_t *ht, const char *col, size_t collen,
-		int cls, int del, const char *const *keys, const size_t *kl,
-		int nkeys, int verdict, struct pc_upg *g, const struct pc_upfw *fw)
-{
-	struct up_col *uc;
-
-	memset(g, 0, sizeof *g);
-	relay_drop();                      /* one re-run's, never the next command's */
-	if (rl_cur && verdict != PC_UPV_NONE) {
-		rl_live = rl_cur;
-		rl_cur = NULL;
-		pcache_ht_set_relay(ht, rl_live);
-	}
-	if (!ncols)
-		return PC_UPG_PROCEED;
-	uc = col_of(col, collen);
-	if (uc && uc->through && verdict != PC_UPV_WT && fw && !fw->refuse &&
-	    !fw->unk && nkeys == 1 && fw_plane_op(fw) && pc_store_shard_enabled(ht) &&
-	    pc_cluster_enabled() && pc_shard_owner(col, collen, keys[0], kl[0]) != 0)
-		/* in shard mode the OWNER runs the write-through: the op forwards as every write
-		 * does and the owner's handle_fwd_op hands it to pc_upstream_fwd_through */
-		return PC_UPG_PROCEED;
-	if (uc && uc->through && (verdict == PC_UPV_WT || (fw && fw->unk) ||
-	    cls == UPC_MUTATE || cls == UPC_PLAIN || del))
-		return wt_gate(uc, keys, kl, nkeys, verdict, g, fw);
-	return gate_rt(ht, col, collen, cls, del, keys, kl, nkeys, verdict, g);
-}
-
-int pc_upstream_gate(pcache_htable_t *ht, const char *col, size_t collen,
-		int cls, int del, const char *const *keys, const size_t *kl,
-		int nkeys, int verdict, struct pc_upg *g)
-{
-	return pc_upstream_gate_fw(ht, col, collen, cls, del, keys, kl, nkeys,
-		verdict, g, NULL);
-}
-
-int pc_upstream_binds(const char *col, size_t collen)
-{
-	int i;
-
-	for (i = 0; i < ncols; i++) {
-		if (up_cols[i].nlen == collen &&
-		    !memcmp(up_cols[i].name, col, collen))
-			return 1;
-		if (up_cols[i].nflen == collen &&
-		    !memcmp(up_cols[i].nf, col, collen))
-			return 2;
-	}
-	return 0;
-}
-
-unsigned int pc_upstream_copy_exp(const char *col, size_t collen,
-		unsigned int ttl)
-{
-	unsigned int e;
-
-	if (!ttl)
-		return 0;
-	if (!ncols || pc_upstream_binds(col, collen) != 1)
-		return get_ticks() + ttl;
-	e = get_ticks() + ttl - 1;
-	return e ? e : 1;                  /* 0 is "never" */
-}
-
-int pc_upstream_through(const char *col, size_t collen)
-{
-	struct up_col *uc = ncols ? col_of(col, collen) : NULL;
-
-	return uc && uc->through;
-}
-
-/* a peer's record of a through collection is Redis's by construction (its author stored it after
- * Redis confirmed), so it is marked "t" here on arrival, passively and with the record's version */
-void pc_upstream_note_copy(const char *col, size_t collen, const char *k,
-		size_t kl, unsigned int exp, unsigned long long ver)
-{
-	struct up_col *uc = ncols ? col_of(col, collen) : NULL;
-	pcache_htable_t *nf;
-	str key, v;
-	int rc;
-
-	if (!uc || !uc->through || kl > INT_MAX || !allowed(uc, k, kl))
-		return;
-	nf = pc_store_find(uc->nf, uc->nflen);
-	if (!nf)
-		return;
-	key.s = (char *)k;
-	key.len = (int)kl;
-	v.s = "t";
-	v.len = 1;
-	sh_remove(uc, &key);
-	rc = pcache_ht_store_ver(nf, &key, &v, exp, PCACHE_F_PASSIVE, ver);
-	if (rc == 0)
-		ST_ADD(uc->copies_marked, 1);
-	else if (rc == PCACHE_E_OLDER)
-		/* the author's mark - written after the record, so newer -
-		 * came in first: the copy is marked already, by that */
-		ST_ADD(uc->copies_premarked, 1);
-}
-
-int pc_upstream_mark_held(const char *col, size_t collen, const char *k,
-		size_t kl)
-{
-	pcache_htable_t *ht;
-	str key;
-	int i;
-
-	for (i = 0; i < ncols; i++)
-		if (up_cols[i].nflen == collen && !memcmp(up_cols[i].nf, col, collen))
-			break;
-	if (i == ncols || kl > INT_MAX ||
-	    !(ht = pc_store_find(up_cols[i].name, up_cols[i].nlen)))
-		return 0;
-	key.s = (char *)k;
-	key.len = (int)kl;
-	return pcache_ht_probe_main(ht, &key, NULL) == 0;
-}
-
-int pc_upstream_allowed(const char *col, size_t collen, const char *k,
-		size_t kl)
-{
-	struct up_col *uc = ncols ? col_of(col, collen) : NULL;
-
-	return uc && allowed(uc, k, kl);
-}
-
-int pc_upstream_resp_pass(const char *col, size_t collen, char *const *argv,
-		const size_t *argl, int nargs, struct pc_jw *out, void *conn)
-{
-	struct up_col *uc = ncols ? col_of(col, collen) : NULL;
-	struct pc_upfw fw;
-	struct pc_upg g;
-	int rc;
-
-	if (!uc || !uc->through || !uc->unknown_pass || nargs < 1 || !conn)
-		return PC_UPG_PROCEED;
-	memset(&fw, 0, sizeof fw);
-	fw.argc = nargs;
-	fw.argv = (const char *const *)argv;
-	fw.argl = argl;
-	fw.unk = 1;
-	memset(&g, 0, sizeof g);
-	rc = wt_gate(uc, NULL, NULL, 0, pc_conn_upstream_verdict(conn), &g, &fw);
-	if (rc == PC_UPG_HELD)
-		pc_conn_upstream_hold(conn, g.req);
-	else if (rc == PC_UPG_ANSWERED)
-		resp_answer(out, &g);
-	return rc;
-}
-
-/* on the worker that queued the write, before its command answers: the fleet holds what Redis
- * holds (a value as its record, gone as gone with a short no-fall cover, other types left to Redis) */
-static void wt_apply(struct up_col *uc, const struct up_done *d)
-{
-	pcache_htable_t *ht = pc_store_find(uc->name, uc->nlen);
-	pcache_htable_t *nf = pc_store_find(uc->nf, uc->nflen);
-	int i;
-
-	if (!ht)
-		return;
-	for (i = 0; i < d->nrb; i++) {
-		const struct up_rb *r = &d->rb[i];
-		str k;
-
-		uint64_t oh = 0;
-		pthread_mutex_t *om = NULL;
-
-		if (!r->key)
-			continue;
-		k.s = r->key;
-		k.len = (int)r->klen;
-		/* a read-back older than the newest applied for this key (another worker applied
-		 * a later write first) is not applied */
-		if (uc->order && d->wseq) {
-			struct up_order *o;
-
-			oh = echo_hash(r->key, r->klen);
-			om = &uc->order_mx[oh % UP_ORDER_LOCKS];
-			o = &uc->order[oh % UP_ORDER_N];
-			pthread_mutex_lock(om);
-			if (o->h == oh && o->seq > d->wseq) {
-				pthread_mutex_unlock(om);
-				ST_ADD(uc->wt_stale, 1);
-				continue;
-			}
-			o->h = oh;
-			o->seq = d->wseq;
-		}
-		if (r->what == UPRB_VALUE) {
-			/* the record lands BEFORE the copies go, so a read on another worker
-			 * finds the one or the other, never neither */
-			if (pc_verb_store_local(ht, &k, r->val, r->vlen, r->exp,
-			        r->fl) == 0) {
-				nofall_put_m(uc, &k, r->exp, "t");
-				echo_note(uc, k.s, (size_t)k.len);
-				sh_remove(uc, &k);
-			} else {
-				/* not held (the arena full): an older copy must not answer for it */
-				rm_begin(uc);
-				sh_remove(uc, &k);
-				pc_verb_remove_local(ht, &k);
-				if (nf)
-					pc_verb_remove_local(nf, &k);
-				rm_end(uc);
-			}
-		} else if (r->what == UPRB_GONE) {
-			long long cover = uc->max_lag_ms > 2000 ? uc->max_lag_ms : 2000;
-
-			/* a delete's echo drops the "g" mark, and a read could reach a replica
-			 * still holding the key: noted first, so that read goes to the master */
-			echo_note(uc, k.s, (size_t)k.len);
-			rm_begin(uc);
-			sh_remove(uc, &k);
-			pc_verb_remove_local(ht, &k);
-			nofall_put_m(uc, &k, ttl_ticks(cover), "g");
-			rm_end(uc);
-		} else {
-			rm_begin(uc);
-			sh_remove(uc, &k);
-			pc_verb_remove_local(ht, &k);
-			if (nf)
-				pc_verb_remove_local(nf, &k);
-			rm_end(uc);
-		}
-		if (om)
-			pthread_mutex_unlock(om);
-	}
-}
-
-static void *wr_main(void *arg)
-{
-	struct up_col *uc = arg;
-	struct uconn c;
-	struct uk_cache *uk = calloc(1, sizeof *uk);
-	long long next_try = 0, backoff = 1000, next_role = 0, next_json = 0;
-	long long next_own = 0;
-
-	struct uconn *wc = calloc(PC_UP_MAX_SRV, sizeof *wc);   /* a master each */
-
-	pc_qs_attach();                    /* the owned count walks the collection in a turn */
-	memset(&c, 0, sizeof c);
-	c.uc = uc;
-	c.s = &uc->srv[0];
-	c.fd = -1;
-	c.wr = 1;
-	c.wcred = 1;
-	wt_is_writer = 1;                  /* its writes are counted by command */
-	rv_max = (size_t)uc->pass_max;
-#ifdef __linux__
-	{
-		char tn[16];
-
-		snprintf(tn, sizeof tn, "pc-wr-%.9s", uc->name);
-		prctl(PR_SET_NAME, (unsigned long)tn, 0, 0, 0);
-	}
-#endif
-	for (;;) {
-		struct up_wjob *batch[WT_BATCH];
-		int nb = 0, i;
-		long long now;
-
-		pthread_mutex_lock(&uc->mx);
-		if (!uc->wq_head && !uc->stop) {
-			struct timespec ts;
-
-			clock_gettime(CLOCK_REALTIME, &ts);
-			ts.tv_sec += 1;
-			pthread_cond_timedwait(&uc->wcv, &uc->mx, &ts);
-		}
-		if (uc->stop) {
-			pthread_mutex_unlock(&uc->mx);
-			break;
-		}
-		{
-			/* this thread's CPU, once a loop (once a second idle, once a batch
-			 * busy); stats show its share of five minutes */
-			struct timespec tc;
-
-			if (clock_gettime(CLOCK_THREAD_CPUTIME_ID, &tc) == 0)
-				__atomic_store_n(&uc->wt_cpu_us,
-					(unsigned long long)tc.tv_sec * 1000000ULL +
-					(unsigned long long)tc.tv_nsec / 1000ULL,
-					__ATOMIC_RELAXED);
-		}
-		while (uc->wq_head && nb < WT_BATCH) {
-			batch[nb++] = uc->wq_head;
-			uc->wq_head = uc->wq_head->next;
-			uc->wq_n--;
-		}
-		/* still waiting for the master, so still under the bound */
-		__atomic_store_n(&uc->w_inflight, nb, __ATOMIC_RELAXED);
-		if (!uc->wq_head)
-			uc->wq_tail = NULL;
-		pthread_mutex_unlock(&uc->mx);
-
-		now = now_ms();
-		if (wc && __atomic_load_n(&uc->cluster, __ATOMIC_ACQUIRE)) {
-			if (c.fd >= 0)
-				uc_close(&c);
-			if (now >= next_own) {
-				next_own = now + wt_owned_ms();
-				wt_count_owned(uc);
-			}
-			wr_cluster(uc, batch, nb, wc);
-			__atomic_store_n(&uc->w_inflight, 0, __ATOMIC_RELAXED);
-			continue;
-		}
-		/* its master left the topology (or its slot took another address), or the
-		 * sentinels name another */
-		if (c.fd >= 0 && (__atomic_load_n(&c.s->gone, __ATOMIC_RELAXED) ||
-		    c.incarn != __atomic_load_n(&c.s->incarn, __ATOMIC_ACQUIRE) ||
-		    wt_sen_moved(uc, c.s))) {
-			LM_WARN("collection '%s': %s is no longer the master (%s) - looking "
-				"again\n", uc->name, c.peer, wt_sen_moved(uc, c.s) ?
-				"the sentinels name another" : "gone from the topology");
-			uc_close(&c);
-			__atomic_store_n(&uc->w_master, -1, __ATOMIC_RELAXED);
-			__atomic_store_n(&uc->w_state, UPWS_DOWN, __ATOMIC_RELAXED);
-			next_try = 0;
-		}
-		/* the target: at the start, after a failure (backoff), and the
-		 * master's ROLE every 10 s while connected */
-		if (c.fd >= 0 && now >= next_role) {
-			long long dl = now + uc->timeout_ms;
-
-			next_role = now + WT_ROLE_MS;
-			if (role_check(&c, dl) != 0 ||
-			    __atomic_load_n(&c.s->role, __ATOMIC_RELAXED) != UPR_MASTER) {
-				LM_WARN("collection '%s': %s is no longer the master "
-					"(ROLE) - looking again\n", uc->name, c.s->addr);
-				uc_close(&c);
-				__atomic_store_n(&uc->w_master, -1, __ATOMIC_RELAXED);
-				__atomic_store_n(&uc->w_state, UPWS_DOWN, __ATOMIC_RELAXED);
-				next_try = 0;
-			}
-		}
-		if (c.fd < 0 && now >= next_try) {
-			if (wt_discover(uc, &c) == 0) {
-				backoff = 1000;
-				next_role = now_ms() + WT_ROLE_MS;
-				next_json = now_ms() + WT_JSON_MS;
-			} else {
-				next_try = now_ms() + backoff;
-				backoff = backoff * 2 > WT_BACKOFF_MAX ? WT_BACKOFF_MAX :
-					backoff * 2;
-			}
-		}
-		if (c.fd >= 0 && now >= next_json &&
-		    !__atomic_load_n(&uc->w_json, __ATOMIC_RELAXED)) {
-			int js = wt_json_check(&c);
-
-			next_json = now + WT_JSON_MS;
-			if (js > 0) {
-				__atomic_store_n(&uc->w_json, 1, __ATOMIC_RELAXED);
-				LM_NOTICE("collection '%s': the master %s has RedisJSON "
-					"now - JSON writes are forwarded\n", uc->name,
-					c.s->addr);
-			} else if (js < 0)
-				uc_close(&c);
-		}
-		if (now >= next_own) {
-			/* the keys the fleet still owns here, for /stats */
-			next_own = now + wt_owned_ms();
-			wt_count_owned(uc);
-		}
-		for (i = 0; i < nb; i++) {
-			struct up_wjob *j = batch[i];
-			int rc, n = 1, k;
-
-			__atomic_store_n(&uc->w_inflight, nb - i, __ATOMIC_RELAXED);
-
-			/* the plain jobs that follow go with it in one round trip - not an unknown
-			 * command, a waiting upfill, or a JSON write the master cannot take */
-			while (c.fd >= 0 && i + n < nb && !j->unk && !WT_EARLY(j) &&
-			       !batch[i + n]->unk && !WT_EARLY(batch[i + n]) &&
-			       !(j->json && !__atomic_load_n(&uc->w_json,
-			         __ATOMIC_RELAXED)) &&
-			       !(batch[i + n]->json && !__atomic_load_n(&uc->w_json,
-			         __ATOMIC_RELAXED)))
-				n++;
-			if (n > 1) {
-				if (wt_pipe(uc, &c, batch + i, n) < 0) {
-					next_try = 0;      /* looked for at once */
-					__atomic_store_n(&uc->w_state, UPWS_DOWN,
-						__ATOMIC_RELAXED);
-					__atomic_store_n(&uc->w_master, -1,
-						__ATOMIC_RELAXED);
-				}
-				for (k = 0; k < n; k++) {
-					if (batch[i + k]->moved == 1)       /* MOVED, no map yet */
-						wt_fail(uc, batch[i + k], WT_MOVED_MSG);
-					wt_job_free(batch[i + k]);
-				}
-				i += n - 1;
-				continue;
-			}
-
-			if (c.fd < 0) {
-				char msg[200];
-
-				/* behind a write that timed out and took the connection, the rest of
-				 * the batch spent its deadline queueing: expired, not unreachable */
-				if (wt_expired(uc, j, now_ms())) {
-					wt_job_free(j);
-					continue;
-				}
-				snprintf(msg, sizeof msg, "upstream: no master reachable "
-					"for collection %.40s (%s) - write not applied", uc->name,
-					upws_name[__atomic_load_n(&uc->w_state,
-					__ATOMIC_RELAXED)]);
-				wt_fail(uc, j, msg);
-				wt_job_free(j);
-				continue;
-			}
-			if (j->json && !__atomic_load_n(&uc->w_json, __ATOMIC_RELAXED)) {
-				char msg[300];
-
-				ST_ADD(uc->wt_json_refused, 1);
-				snprintf(msg, sizeof msg, "upstream: the master %.200s has "
-					"no RedisJSON - JSON writes are not forwarded",
-					c.s->addr);
-				wt_fail(uc, j, msg);
-				wt_job_free(j);
-				continue;
-			}
-			if (j->unk)
-				rc = wt_unknown(uc, &c, uk, j);
-			else
-				rc = wt_run(uc, &c, j, j->kidx, j->nkeys);
-			if (rc == WT_GET_MOVED) {          /* MOVED, no map yet */
-				wt_fail(uc, j, WT_MOVED_MSG);
-				rc = 0;
-			}
-			if (rc == 1)
-				continue;          /* the pass reader has it */
-			if (rc < 0 && c.fd >= 0 && j->unk)
-				wt_fail(uc, j, "upstream: the connection to the master "
-					"failed classing the command");
-			if (rc < 0) {
-				uc_close(&c);
-				next_try = 0;      /* looked for at once - then backoff */
-				__atomic_store_n(&uc->w_state, UPWS_DOWN, __ATOMIC_RELAXED);
-				__atomic_store_n(&uc->w_master, -1, __ATOMIC_RELAXED);
-			}
-			wt_job_free(j);
-		}
-		__atomic_store_n(&uc->w_inflight, 0, __ATOMIC_RELAXED);
-	}
-	uc_close(&c);
-	free(c.buf);
-	free(uk);
-	if (wc) {
-		int m;
-
-		for (m = 0; m < PC_UP_MAX_SRV; m++) {
-			if (wc[m].uc)
-				uc_close(&wc[m]);
-			free(wc[m].buf);
-		}
-		free(wc);
-	}
-	return NULL;
-}
-
-/* ---- the pass reader: unknown READS, on a replica ------------------------ */
-
-static void pr_queue(struct up_col *uc, struct up_wjob *j)
-{
-	pthread_mutex_lock(&uc->mx);
-	if (uc->pr_n >= uc->wq_max) {          /* the same bound */
-		pthread_mutex_unlock(&uc->mx);
-		ST_ADD(uc->wt_qfull, 1);
-		wt_fail(uc, j, "upstream: the pass reader's queue is full - the "
-			"command was not passed");
-		wt_job_free(j);
-		return;
-	}
-	uc->pr_n++;
-	j->next = NULL;
-	if (uc->pr_tail)
-		uc->pr_tail->next = j;
-	else
-		uc->pr_head = j;
-	uc->pr_tail = j;
-	pthread_cond_signal(&uc->prcv);
-	pthread_mutex_unlock(&uc->mx);
-}
-
-static void *pr_main(void *arg)
-{
-	struct up_col *uc = arg;
-	struct uconn c;
-
-	memset(&c, 0, sizeof c);
-	c.uc = uc;
-	c.fd = -1;
-	c.wr = 1;
-	rv_max = (size_t)uc->pass_max;
-#ifdef __linux__
-	{
-		char tn[16];
-
-		snprintf(tn, sizeof tn, "pc-pr-%.9s", uc->name);
-		prctl(PR_SET_NAME, (unsigned long)tn, 0, 0, 0);
-	}
-#endif
-	for (;;) {
-		struct up_wjob *j;
-		struct up_srv *s;
-		struct rv v;
-		size_t sp = 0, ep = 0;
-		long long dl;
-		int rc;
-
-		pthread_mutex_lock(&uc->mx);
-		if (!uc->pr_head && !uc->stop) {
-			struct timespec ts;
-
-			clock_gettime(CLOCK_REALTIME, &ts);
-			ts.tv_sec += 1;
-			pthread_cond_timedwait(&uc->prcv, &uc->mx, &ts);
-		}
-		if (uc->stop) {
-			pthread_mutex_unlock(&uc->mx);
-			break;
-		}
-		j = uc->pr_head;
-		if (j) {
-			uc->pr_head = j->next;
-			if (!uc->pr_head)
-				uc->pr_tail = NULL;
-			uc->pr_n--;
-		}
-		/* a replica that serves - the fetches' choice */
-		s = j ? pick(uc, NULL) : NULL;
-		pthread_mutex_unlock(&uc->mx);
-		if (!j)
-			continue;
-		if (!s || srv_state(s) == PC_UPS_OFF) {
-			wt_fail(uc, j, "upstream: no upstream serves reads - the "
-				"command was not passed");
-			wt_job_free(j);
-			continue;
-		}
-		if (c.fd >= 0 && (c.s != s ||
-		    c.incarn != __atomic_load_n(&s->incarn, __ATOMIC_ACQUIRE)))
-			uc_close(&c);
-		c.s = s;
-		dl = j->t0 + uc->timeout_ms;      /* from the queueing */
-		if (dl - now_ms() < wt_need_ms(uc)) {
-			ST_ADD(uc->wt_qexpired, 1);
-			wt_fail(uc, j, "upstream: the command waited too long for a "
-				"replica (under a quarter of upstream_timeout_ms left) - "
-				"not passed");
-			wt_job_free(j);
-			continue;
-		}
-		if (c.fd < 0 && uc_connect(&c, dl) != 0) {
-			wt_fail(uc, j, "upstream: the replica did not answer - the "
-				"command was not passed");
-			wt_job_free(j);
-			continue;
-		}
-		if (send_cmd(&c, dl, j->argc, (const char *const *)j->argv,
-		        j->argl) != 0)
-			rc = -1;
-		else
-			rc = read_reply_span(&c, &v, dl, &sp, &ep);
-		if (rc == 0) {
-			wt_finish(uc, j, UPW_R_DONE, c.buf + sp, ep - sp,
-				reply_ival(&v), NULL, 0);
-			rv_free(&v);
-		} else {
-			wt_fail(uc, j, rc == -3 ? "upstream: the reply is larger than "
-				"upstream_pass_max_kb - not passed" : rc == -2 ?
-				"upstream: the read timed out" : "upstream: the replica's "
-				"connection failed");
-			uc_close(&c);
-		}
-		wt_job_free(j);
-	}
-	uc_close(&c);
-	free(c.buf);
-	return NULL;
-}
-
-/* ---- the drain sweep ----------------------------------------------------- */
-
-#define DR_BATCH    256                /* keys per SCAN and per pipeline */
-#define DR_INFLIGHT 8192               /* posted, not yet applied */
-
-static int pull_worker;                /* round-robin over the workers */
-
-/* when a sweep that has moved @done keys and @bytes since @t0 (mono ms) may go on: the later of
- * what upstream_drain_rate (keys) and upstream_drain_mb_rate (bytes) allow; 0 for either is no cap */
-static long long sweep_due(const struct up_col *uc, long long t0,
-		long long done, long long bytes)
-{
-	long long a = uc->drain_rate > 0 ? t0 + done * 1000 / uc->drain_rate : 0;
-	long long b = uc->drain_mb_rate > 0 ?
-		t0 + bytes * 1000 / ((long long)uc->drain_mb_rate << 20) : 0;
-
-	return a > b ? a : b;
-}
-
-/* hand one read key to a worker (it decides and writes) */
-static void pull_post(struct up_col *uc, const char *k, size_t kl,
-		const char *v, size_t vl, unsigned int exp, unsigned char fl)
-{
-	struct up_done d;
-	int i, w = -1;
-
-	while (__atomic_load_n(&uc->drain_inflight, __ATOMIC_RELAXED) >
-	       DR_INFLIGHT && !uc->drain_stop)
-		nap_ms(5);                     /* the workers are behind */
-	for (i = 0; i < wq_n; i++) {
-		int j = (pull_worker + i) % wq_n;
-
-		if (wq[j].efd >= 0) {
-			w = j;
-			break;
-		}
-	}
-	if (w < 0)
-		return;
-	pull_worker = w + 1;
-	memset(&d, 0, sizeof d);
-	d.kind = UPD_PULL;
-	d.col = uc->idx;
-	d.key = malloc(kl ? kl : 1);
-	d.val = malloc(vl ? vl : 1);
-	if (!d.key || !d.val) {
-		free(d.key);
-		free(d.val);
-		ST_ADD(uc->dr_errors, 1);
-		return;
-	}
-	memcpy(d.key, k, kl);
-	memcpy(d.val, v, vl);
-	d.klen = kl;
-	d.vlen = vl;
-	d.exp = exp;
-	d.fl = fl;
-	__atomic_add_fetch(&uc->dr_bytes, (long long)vl, __ATOMIC_RELAXED);
-	__atomic_add_fetch(&uc->drain_inflight, 1, __ATOMIC_RELAXED);
-	post_done(w, &d);
-}
-
-/* read one batch of keys: TYPE, PTTL and GET for all in one pipeline, then HGETALL / JSON.GET for
- * the hashes and documents in a second.  0, -3 key *@big's reply is over rv_max (the connection
- * stopped mid-reply), other <0 the connection failed (the batch is read again) */
-static int drain_batch(struct uconn *c, char **ks, size_t *kl, int n, int *big)
-{
-	struct up_col *uc = c->uc;
-	long long dl = now_ms() + uc->timeout_ms * 4LL + 50LL * n;
-	unsigned char *kind;               /* 'h' hash, 'j' json, 0 done */
-	unsigned int *exps;
-	int i, rc = 0;
-
-	if (n <= 0)                        /* a SCAN page may be empty */
-		return 0;
-	kind = calloc((size_t)n, 1);
-	exps = calloc((size_t)n, sizeof *exps);
-	if (!kind || !exps) {
-		free(kind);
-		free(exps);
-		return -1;
-	}
-	for (i = 0; i < n; i++) {
-		const char *a1[2] = { "TYPE", ks[i] }, *a2[2] = { "PTTL", ks[i] },
-			*a3[2] = { "GET", ks[i] };
-		size_t l1[2] = { 4, kl[i] }, l2[2] = { 4, kl[i] },
-			l3[2] = { 3, kl[i] };
-
-		if (send_cmd(c, dl, 2, a1, l1) != 0 ||
-		    send_cmd(c, dl, 2, a2, l2) != 0 ||
-		    send_cmd(c, dl, 2, a3, l3) != 0) {
-			rc = -1;
-			goto out;
-		}
-	}
-	for (i = 0; i < n; i++) {
-		struct rv ty, tt, gv;
-		char tname[32];
-		size_t tn;
-
-		if ((rc = read_reply(c, &ty, dl)) != 0)
-			goto fail;
-		tn = ty.t == '+' && ty.len < sizeof tname ? ty.len : 0;
-		memcpy(tname, ty.s ? ty.s : "", tn);
-		tname[tn] = 0;
-		rv_free(&ty);
-		if ((rc = read_reply(c, &tt, dl)) != 0)
-			goto fail;
-		if ((rc = read_reply(c, &gv, dl)) != 0) {
-			rv_free(&tt);
-			goto fail;
-		}
-		ST_ADD(uc->dr_scanned, 1);
-		if (!strcmp(tname, "none") || (tt.t == ':' && tt.n == -2)) {
-			ST_ADD(uc->dr_absent, 1);
-			rv_free(&gv);
-			continue;
-		}
-		exps[i] = tt.t == ':' && tt.n >= 0 ? pttl_ticks(tt.n) : 0;
-		if (!strcmp(tname, "string")) {
-			if (gv.t == '$' || gv.t == '+')
-				pull_post(uc, ks[i], kl[i], gv.s, gv.len, exps[i], 0);
-			else
-				ST_ADD(uc->dr_absent, 1);
-		} else if (!strcmp(tname, "hash")) {
-			kind[i] = 'h';
-		} else if (!strcmp(tname, "ReJSON-RL")) {
-			kind[i] = 'j';
-		} else {
-			ST_ADD(uc->dr_wrongtype, 1);
-		}
-		rv_free(&gv);
-	}
-	/* the second pipeline: hashes and documents */
-	for (i = 0; i < n; i++) {
-		const char *a[2];
-		size_t l[2];
-
-		if (!kind[i])
-			continue;
-		a[0] = kind[i] == 'h' ? "HGETALL" : "JSON.GET";
-		l[0] = strlen(a[0]);
-		a[1] = ks[i];
-		l[1] = kl[i];
-		if (send_cmd(c, dl, 2, a, l) != 0) {
-			rc = -1;
-			goto out;
-		}
-	}
-	for (i = 0; i < n; i++) {
-		struct rv gv;
-
-		if (!kind[i])
-			continue;
-		if ((rc = read_reply(c, &gv, dl)) != 0)
-			goto fail;
-		if (kind[i] == 'h') {
-			unsigned char *rec = NULL;
-			long rl;
-
-			if ((gv.t != '%' && gv.t != '*') || !gv.nel) {
-				ST_ADD(uc->dr_absent, 1);
-			} else if ((rl = hash_record(&gv, &rec)) < 0) {
-				ST_ADD(uc->dr_toobig, 1);
-			} else {
-				pull_post(uc, ks[i], kl[i], (char *)rec, (size_t)rl,
-					exps[i], PCACHE_F_HASH);
-				free(rec);
-			}
-		} else if (gv.t == '$') {
-			pull_post(uc, ks[i], kl[i], gv.s, gv.len, exps[i],
-				PCACHE_F_JSON);
-		} else {
-			ST_ADD(uc->dr_absent, 1);
-		}
-		rv_free(&gv);
-	}
-	goto out;
-fail:
-	*big = i;
-	rc = rc == -3 ? -3 : -1;
-out:
-	free(kind);
-	free(exps);
-	return rc;
-}
-
-/* tests only: PERFCACHED_TEST_DRAIN_UNAPPLIED=1 counts one post at the sweep's end that no worker
- * applies, as when the workers stopped first - its end then waits for the shutdown */
-static int drain_unapplied(void)
-{
-	static int v = -1;
-
-	if (v < 0) {
-		const char *e = getenv("PERFCACHED_TEST_DRAIN_UNAPPLIED");
-
-		v = e && atoi(e) > 0;
-	}
-	return v;
-}
-
-static void *drain_main(void *arg)
-{
-	struct up_col *uc = arg;
-	struct uconn c;
-	struct up_srv *tg[PC_UP_MAX_SRV];
-	long long t0 = now_ms(), done = 0;
-	int p, t, ntg = 0, failures = 0;   /* tg: the servers swept, one a shard */
-	int failed = 0;
-
-	pc_qs_attach();                        /* each page's table is found in a turn */
-	memset(&c, 0, sizeof c);
-	c.uc = uc;
-	pthread_mutex_lock(&uc->mx);           /* one that serves */
-	if (uc->cluster && uc->cmap) {         /* a server of each shard, a SCAN each */
-		for (t = 0; t < uc->cmap->nsh; t++)
-			if ((tg[ntg] = pick_in(uc, NULL, uc->cmap->nodes[t])) != NULL)
-				ntg++;
-			else
-				LM_WARN("collection '%s': the drain sweep has no server for shard %d of "
-					"the Redis Cluster - its keys are not swept\n", uc->name, t);
-	} else if ((tg[0] = pick(uc, NULL)) != NULL)
-		ntg = 1;
-	if (!ntg)
-		tg[ntg++] = &uc->srv[0];
-	pthread_mutex_unlock(&uc->mx);
-	c.s = tg[0];
-	c.fd = -1;
-	/* never tracked: the sweep writes the collection, not the shadow (nothing to drop);
-	 * tracking would make the upstream push an invalidation per later write to any key */
-	c.notrack = 1;
-	fill_capped = 0;
-	fill_gen_set = 0;
-#ifdef __linux__
-	{
-		char tn[16];
-
-		snprintf(tn, sizeof tn, "pc-drn-%.8s", uc->name);
-		prctl(PR_SET_NAME, (unsigned long)tn, 0, 0, 0);
-	}
-#endif
-	LM_NOTICE("collection '%s': the drain sweep starts - every key the "
-		"upstream holds under %d pattern(s), read and written here where "
-		"the fleet has not taken it over (at most %d keys and %d MB a "
-		"second)\n", uc->name, uc->npat, uc->drain_rate,
-		uc->drain_mb_rate);
-	for (p = 0; p < uc->npat * ntg && !uc->drain_stop; p++) {
-		char cur[32] = "0";
-		int q = p % uc->npat, more = 1;   /* the last page not read yet */          /* each pattern on each shard's server */
-		unsigned int inc = __atomic_load_n(&tg[p / uc->npat]->incarn, __ATOMIC_ACQUIRE);
-
-		if (c.s != tg[p / uc->npat] || (c.fd >= 0 && c.incarn != inc)) {
-			uc_close(&c);
-			c.s = tg[p / uc->npat];
-		}
-		do {
-			/* its slot took another address: the cursor is not its */
-			if (__atomic_load_n(&c.s->incarn, __ATOMIC_ACQUIRE) != inc) {
-				uc_close(&c);
-				break;
-			}
-			const char *av[6] = { "SCAN", cur, "MATCH", uc->pat[q],
-				"COUNT", "256" };
-			size_t al[6];
-			long long dl = now_ms() + uc->timeout_ms * 4LL;
-			struct rv v;
-			char **ks = NULL;
-			size_t *kl = NULL;
-			int n = 0, i, ok = 0, rc = 0, big = 0;
-
-			al[0] = 4;
-			al[1] = strlen(cur);
-			al[2] = 5;
-			al[3] = (size_t)uc->patlen[q];
-			al[4] = 5;
-			al[5] = 3;
-			if (c.fd < 0 && uc_connect(&c, dl) != 0)
-				goto retry;
-			if (send_cmd(&c, dl, 6, av, al) != 0 ||
-			    read_reply(&c, &v, dl) != 0)
-				goto retry;
-			if ((v.t != '*' && v.t != '>') || v.nel != 2 ||
-			    !v.el[0].s || v.el[0].len >= sizeof cur) {
-				rv_free(&v);
-				goto retry;
-			}
-			{
-				char next[32];
-
-				memcpy(next, v.el[0].s, v.el[0].len);
-				next[v.el[0].len] = 0;
-				n = v.el[1].nel;
-				ks = calloc((size_t)(n ? n : 1), sizeof *ks);
-				kl = calloc((size_t)(n ? n : 1), sizeof *kl);
-				for (i = 0; ks && kl && i < n; i++) {
-					kl[i] = v.el[1].el[i].len;
-					ks[i] = malloc(kl[i] ? kl[i] : 1);
-					if (ks[i])
-						memcpy(ks[i], v.el[1].el[i].s, kl[i]);
-				}
-				rv_free(&v);
-				ok = ks && kl;
-				for (i = 0; ok && i < n; i++)
-					ok = ks[i] != NULL;
-				if (ok) {
-					/* the sweep takes the keys that belong HERE (the owner's
-					 * in shard, a holder's in spread); the rest are skipped */
-					int q = qs_in();   /* the table, for this page only */
-					pcache_htable_t *ht = pc_store_find(uc->name,
-						uc->nlen);
-					int m = 0;
-
-					for (i = 0; i < n; i++) {
-						if (ht && through_elsewhere(ht, uc->name,
-						        uc->nlen, ks[i], kl[i])) {
-							ST_ADD(uc->dr_elsewhere, 1);
-							free(ks[i]);
-							continue;
-						}
-						ks[m] = ks[i];
-						kl[m++] = kl[i];
-					}
-					qs_out(q);
-					for (i = m; i < n; i++)
-						ks[i] = NULL;
-					done += n - m;
-					n = m;
-				}
-				/* a value over the ceiling: counted, left out, the batch read again */
-				while (ok && (rc = drain_batch(&c, ks, kl, n, &big)) == -3) {
-					ST_ADD(uc->dr_toobig, 1);
-					uc_close(&c);
-					free(ks[big]);
-					memmove(ks + big, ks + big + 1, (size_t)(n - big - 1) * sizeof *ks);
-					memmove(kl + big, kl + big + 1, (size_t)(n - big - 1) * sizeof *kl);
-					ks[--n] = NULL;
-					done++;
-					if (uc_connect(&c, now_ms() + uc->timeout_ms * 4LL) != 0)
-						ok = 0;
-				}
-				if (ok && rc == 0) {
-					memcpy(cur, next, strlen(next) + 1);
-					more = strcmp(cur, "0") != 0;
-					done += n;
-					failures = 0;
-				} else {
-					ok = 0;
-				}
-				for (i = 0; ks && i < n; i++)
-					free(ks[i]);
-				free(ks);
-				free(kl);
-			}
-			if (!ok)
-				goto retry;
-			/* the rate caps, keys and bytes: the upstream may be production */
-			{
-				long long want = sweep_due(uc, t0, done,
-					__atomic_load_n(&uc->dr_bytes, __ATOMIC_RELAXED));
-
-				while (now_ms() < want && !uc->drain_stop)
-					nap_ms((int)(want - now_ms() < 50 ?
-						want - now_ms() : 50));
-			}
-			continue;
-retry:
-			uc_close(&c);
-			ST_ADD(uc->dr_errors, 1);
-			if (++failures > 10) {
-				LM_ERR("collection '%s': the drain sweep gave up - the "
-					"upstream failed ten times running\n", uc->name);
-				failed = 1;
-				goto out;
-			}
-			nap_ms(500);
-		} while (more && !uc->drain_stop);
-	}
-out:
-	if (drain_unapplied())
-		__atomic_add_fetch(&uc->drain_inflight, 1, __ATOMIC_RELAXED);
-	/* the workers finish what was posted before the state is final: a new updrain joins this
-	 * thread only then, and never while it waits for the worker that asks */
-	while (__atomic_load_n(&uc->drain_inflight, __ATOMIC_RELAXED) > 0 &&
-	       !uc->stop)
-		nap_ms(10);
-	uc->drain_t1 = (long long)time(NULL);
-	uc->drain_state = failed ? UPDR_FAILED : uc->drain_stop ? UPDR_STOPPED : UPDR_DONE;
-	LM_NOTICE("collection '%s': the drain sweep %s - %llu read, %llu taken "
-		"over, %llu the fleet already had, %llu gone, %llu of a type it "
-		"cannot hold, %llu too big, %llu errors, %llu other nodes' to take\n",
-		uc->name, updr_name[uc->drain_state], ST_GET(uc->dr_scanned),
-		ST_GET(uc->dr_pulled), ST_GET(uc->dr_owned), ST_GET(uc->dr_absent),
-		ST_GET(uc->dr_wrongtype), ST_GET(uc->dr_toobig),
-		ST_GET(uc->dr_errors), ST_GET(uc->dr_elsewhere));
-	uc_close(&c);
-	free(c.buf);
-	pc_qs_detach();
-	return NULL;
-}
-
-/* ---- upfill: the keys the fleet owns (no companion "t"/"g") go to the master THROUGH THE WRITER as
- * SET/JSON.SET ... NX, so Redis's value wins; hashes, locks and rate limits are skipped ---- */
-
-struct upf_keys {
-	const struct up_col *uc;
-	unsigned int now;
-	str *k;
-	int n, cap;
-};
-
-/* the walk of the COLLECTION: every live record inside upstream_prefixes; the companion is read
- * afterwards (upf_filter) with no lock held, not under this bucket lock */
-static int upf_collect(const str *key, const str *val,
-		const struct pcache_rec_meta *mt, void *ctx)
-{
-	struct upf_keys *uk = ctx;
-
-	(void)val;
-	if ((mt && mt->expires && mt->expires <= uk->now) ||
-	    !allowed(uk->uc, key->s, (size_t)key->len))
-		return 0;
-	if (uk->n == uk->cap) {
-		int nc = uk->cap ? uk->cap * 2 : 256;
-		str *nk = realloc(uk->k, (size_t)nc * sizeof *nk);
-
-		if (!nk)
-			return 0;
-		uk->k = nk;
-		uk->cap = nc;
-	}
-	uk->k[uk->n].s = malloc((size_t)key->len ? (size_t)key->len : 1);
-	if (!uk->k[uk->n].s)
-		return 0;
-	memcpy(uk->k[uk->n].s, key->s, (size_t)key->len);
-	uk->k[uk->n].len = key->len;
-	uk->n++;
-	return 0;
-}
-
-/* keep the keys whose state Redis does not hold: no companion entry, or
- * "1" (taken over); drop "t" (written through) and "g" (found gone) */
-static void upf_filter(struct up_col *uc, struct upf_keys *uk)
-{
-	pcache_htable_t *nf = pc_store_find(uc->nf, uc->nflen);
-	int i, n = 0;
-
-	for (i = 0; i < uk->n; i++) {
-		str v = { NULL, 0 };
-		unsigned int exp = 0;
-		unsigned char fl = 0;
-		int m = 0;
-
-		if (nf && pcache_ht_fetch_ex(nf, &uk->k[i], &v, &exp, &fl) == 0) {
-			m = v.len > 0 ? (unsigned char)v.s[0] : 0;
-			free(v.s);
-		}
-		if (m == 't' || m == 'g') {
-			free(uk->k[i].s);
-			continue;
-		}
-		uk->k[n++] = uk->k[i];
-	}
-	uk->n = n;
-}
-
-static void upf_gather(struct up_col *uc, struct upf_keys *uk)
-{
-	int q = qs_in();                   /* the walk is one turn (the sweep's and the writer's) */
-	pcache_htable_t *ht = pc_store_find(uc->name, uc->nlen);
-
-	memset(uk, 0, sizeof *uk);
-	uk->uc = uc;
-	uk->now = get_ticks();
-	if (ht) {
-		pcache_ht_iter_meta(ht, upf_collect, uk);
-		upf_filter(uc, uk);
-	}
-	qs_out(q);
-}
-
-/* @k's record, found afresh in a turn of its own: a sweep paces for minutes, and a resize or a
- * drop retires the table it found at its start.  0, or -1 none */
-static int upf_fetch(struct up_col *uc, const str *k, str *v, unsigned int *exp,
-		unsigned char *fl)
-{
-	int q = qs_in(), rc;
-	pcache_htable_t *ht = pc_store_find(uc->name, uc->nlen);
-
-	rc = ht && pcache_ht_fetch_ex(ht, k, v, exp, fl) == 0 ? 0 : -1;
-	qs_out(q);
-	return rc;
-}
-
-static void upf_release(struct upf_keys *uk)
-{
-	int i;
-
-	for (i = 0; i < uk->n; i++)
-		free(uk->k[i].s);
-	free(uk->k);
-	uk->k = NULL;
-	uk->n = uk->cap = 0;
-}
-
-static int own_cmp(const void *a, const void *b)
-{
-	unsigned long long x = *(const unsigned long long *)a;
-	unsigned long long y = *(const unsigned long long *)b;
-
-	return x < y ? -1 : x > y;
-}
-
-/* the writer, a minute apart: how many keys the fleet still owns here - only a key unmarked at
- * this walk and the one before (a write in flight holds its record a moment before its "t") */
-static void wt_count_owned(struct up_col *uc)
-{
-	struct upf_keys uk;
-	unsigned long long *h = NULL;
-	long long n = 0;
-	int i, j, l;
-
-	upf_gather(uc, &uk);
-	if (uk.n && !(h = malloc((size_t)uk.n * sizeof *h))) {
-		upf_release(&uk);
-		return;                        /* the last count stands */
-	}
-	for (i = 0; i < uk.n; i++) {
-		unsigned long long x = 1469598103934665603ULL;   /* FNV-1a */
-
-		for (l = 0; l < uk.k[i].len; l++)
-			x = (x ^ (unsigned char)uk.k[i].s[l]) * 1099511628211ULL;
-		h[i] = x;
-	}
-	if (uk.n > 1)
-		qsort(h, (size_t)uk.n, sizeof *h, own_cmp);
-	pthread_mutex_lock(&uc->own_mx);
-	if (!uc->own_seen)
-		n = uk.n;
-	else
-		for (i = 0, j = 0; i < uk.n && j < uc->own_prev_n; )
-			if (h[i] < uc->own_prev[j])
-				i++;
-			else if (h[i] > uc->own_prev[j])
-				j++;
-			else {
-				n++;
-				i++;
-				j++;
-			}
-	free(uc->own_prev);
-	uc->own_prev = h;
-	uc->own_prev_n = uk.n;
-	uc->own_seen = 1;
-	pthread_mutex_unlock(&uc->own_mx);
-	__atomic_store_n(&uc->wt_owned, n, __ATOMIC_RELAXED);
-	upf_release(&uk);
-}
-
-/* one owned key to the writer's queue: 0 queued, 1 skipped (its type),
- * -2 gone meanwhile, -1 out of memory */
-static int upf_one(struct up_col *uc, const str *k, size_t *vlen)
-{
-	static const int k1[1] = { 1 };
-	str v = { NULL, 0 };
-	unsigned int exp = 0, now = get_ticks();
-	unsigned char fl = 0;
-	const char *av[6], *a2[3];
-	size_t al[6], l2[3];
-	char ms[24];
-	struct pc_upfw fw;
-	struct up_wjob *j;
-	int ac = 0, ml = 0;
-
-	if (upf_fetch(uc, k, &v, &exp, &fl) != 0)
-		return -2;
-	if (exp && exp <= now) {
-		free(v.s);
-		return -2;
-	}
-	if (fl & (PCACHE_F_HASH | PCACHE_F_RL | PCACHE_F_LOCK)) {
-		free(v.s);
-		return 1;
-	}
-	if (exp)
-		ml = snprintf(ms, sizeof ms, "%lld", (long long)(exp - now) * 1000);
-	memset(&fw, 0, sizeof fw);
-	if (fl & PCACHE_F_JSON) {
-		av[ac] = "JSON.SET"; al[ac++] = 8;
-		av[ac] = k->s; al[ac++] = (size_t)k->len;
-		av[ac] = "$"; al[ac++] = 1;
-		av[ac] = v.s; al[ac++] = (size_t)v.len;
-		av[ac] = "NX"; al[ac++] = 2;
-		if (ml > 0) {                  /* sent only if the NX applied */
-			a2[0] = "PEXPIRE"; l2[0] = 7;
-			a2[1] = k->s; l2[1] = (size_t)k->len;
-			a2[2] = ms; l2[2] = (size_t)ml;
-			fw.argc2 = 3;
-			fw.argv2 = a2;
-			fw.argl2 = l2;
-		}
-		fw.json = 1;
-		fw.guess = PC_UPFW_JSON;
-	} else {
-		av[ac] = "SET"; al[ac++] = 3;
-		av[ac] = k->s; al[ac++] = (size_t)k->len;
-		av[ac] = v.s; al[ac++] = (size_t)v.len;
-		av[ac] = "NX"; al[ac++] = 2;
-		if (ml > 0) {
-			av[ac] = "PX"; al[ac++] = 2;
-			av[ac] = ms; al[ac++] = (size_t)ml;
-		}
-		fw.guess = PC_UPFW_STRING;
-	}
-	fw.argc = ac;
-	fw.argv = av;
-	fw.argl = al;
-	fw.nk = 1;
-	fw.kidx = k1;
-	j = wt_job_new(&fw);
-	*vlen = (size_t)v.len;             /* what the byte rate counts */
-	free(v.s);
-	if (!j)
-		return -1;
-	j->upfill = 1;
-	j->upf_vi = (fl & PCACHE_F_JSON) ? 3 : 2;  /* SET k v / JSON.SET k $ v */
-	j->upf_exp = exp;
-	/* its read-back is applied on a registered worker (there is no worker 0) */
-	j->worker = inv_worker();
-	if (j->worker < 0) {
-		wt_job_free(j);
-		return -1;
-	}
-	j->id = __atomic_fetch_add(&next_id, 1, __ATOMIC_RELAXED);
-	if (!j->id)
-		j->id = __atomic_fetch_add(&next_id, 1, __ATOMIC_RELAXED);
-	pthread_mutex_lock(&uc->mx);
-	wt_queue(uc, j);
-	pthread_mutex_unlock(&uc->mx);
-	return 0;
-}
-
-/* `check`: one owned key read from the master on the sweep's own untracked RESP2 connection and
- * compared, nothing applied.  0 compared, 1 skipped (its type), -2 gone here, -1 the read failed */
-static int upf_check_one(struct up_col *uc, struct uconn *c, const str *k,
-		size_t *vlen)
-{
-	str v = { NULL, 0 };
-	unsigned int exp = 0, now = get_ticks();
-	unsigned char fl = 0;
-	struct up_rb rb;
-	long long dl;
-	int json, g;
-
-	if (upf_fetch(uc, k, &v, &exp, &fl) != 0)
-		return -2;
-	if (exp && exp <= now) {
-		free(v.s);
-		return -2;
-	}
-	if (fl & (PCACHE_F_HASH | PCACHE_F_RL | PCACHE_F_LOCK)) {
-		free(v.s);
-		return 1;
-	}
-	json = !!(fl & PCACHE_F_JSON);
-	g = json ? UPWG_JSON : UPWG_STRING;
-	*vlen = (size_t)v.len;
-	dl = now_ms() + uc->timeout_ms;
-	memset(&rb, 0, sizeof rb);
-	if ((c->fd < 0 && uc_connect(c, dl) != 0) ||
-	    rb_send(c, dl, k->s, (size_t)k->len, g) != 0 ||
-	    rb_read(c, dl, k->s, (size_t)k->len, g, &rb) != 0) {
-		uc_close(c);
-		free(rb.key);
-		free(rb.val);
-		free(v.s);
-		return -1;
-	}
-	if (rb.what != UPRB_GONE)
-		ST_ADD(uc->upf_kept, 1);
-	upf_judge(uc, k->s, (size_t)k->len, v.s, (size_t)v.len, json, exp, &rb);
-	free(rb.key);
-	free(rb.val);
-	free(v.s);
-	return 0;
-}
-
-static void *upf_main(void *arg)
-{
-	struct up_col *uc = arg;
-	struct upf_keys uk;
-	struct uconn c;
-	long long t0 = now_ms(), done = 0;
-	int i, m, q, have;
-
-	/* a check reads the writer's master itself */
-	memset(&c, 0, sizeof c);
-	c.uc = uc;
-	c.fd = -1;
-	c.notrack = 1;
-	c.wr = 1;
-	m = __atomic_load_n(&uc->w_master, __ATOMIC_RELAXED);
-	c.s = m >= 0 ? &uc->srv[m] : NULL;
-#ifdef __linux__
-	{
-		char tn[16];
-
-		snprintf(tn, sizeof tn, "pc-upf-%.8s", uc->name);
-		prctl(PR_SET_NAME, (unsigned long)tn, 0, 0, 0);
-	}
-#endif
-	pc_qs_attach();                    /* a line: the tables it reads are found in turns */
-	q = qs_in();
-	have = pc_store_find(uc->name, uc->nlen) && pc_store_find(uc->nf, uc->nflen);
-	qs_out(q);
-	if (have)
-		upf_gather(uc, &uk);
-	else
-		memset(&uk, 0, sizeof uk);
-	uc->upf_found = (unsigned long long)uk.n;
-	if (uc->upf_check)
-		LM_NOTICE("collection '%s': upfill check starts - %d key(s) the "
-			"fleet owned before write-through, each read from the "
-			"master and compared, nothing written (at most %d keys and "
-			"%d MB a second)\n", uc->name, uk.n, uc->drain_rate,
-			uc->drain_mb_rate);
-	else
-		LM_NOTICE("collection '%s': the upfill sweep starts - %d key(s) "
-			"the fleet owned before write-through, each written to the "
-			"master unless Redis has it (at most %d keys and %d MB a "
-			"second)\n", uc->name, uk.n, uc->drain_rate,
-			uc->drain_mb_rate);
-	for (i = 0; i < uk.n && !uc->upf_stop && !uc->stop; i++) {
-		int r;
-		size_t vl = 0;
-
-		if (uc->upf_check) {           /* counted as compared */
-			r = c.s ? upf_check_one(uc, &c, &uk.k[i], &vl) : -1;
-			if (r == 1)
-				ST_ADD(uc->upf_skipped, 1);
-			else if (r == -2)
-				ST_ADD(uc->upf_gone, 1);
-			else if (r == -1) {
-				ST_ADD(uc->upf_errors, 1);
-				nap_ms(250);       /* not once a key at a dead master */
-			}
-		} else {
-			/* half the write queue at most: the clients' writes keep room */
-			while (!uc->upf_stop && !uc->stop &&
-			       uc->wq_n + __atomic_load_n(&uc->w_inflight,
-			       __ATOMIC_RELAXED) >= (uc->wq_max + 1) / 2)
-				upf_nap(uc, 5);    /* comparisons go on */
-			if (uc->upf_stop || uc->stop)
-				break;
-			r = upf_one(uc, &uk.k[i], &vl);
-			ST_ADD(*(r == 0 ? &uc->upf_queued : r == 1 ?
-				&uc->upf_skipped : r == -2 ? &uc->upf_gone :
-				&uc->upf_errors), 1);
-			upf_drain_q(uc, 1);
-		}
-		done++;
-		if (r == 0)
-			__atomic_add_fetch(&uc->upf_bytes, (long long)vl,
-				__ATOMIC_RELAXED);
-		{
-			/* the caps, keys and bytes */
-			long long want = sweep_due(uc, t0, done,
-				__atomic_load_n(&uc->upf_bytes, __ATOMIC_RELAXED));
-
-			while (now_ms() < want && !uc->upf_stop && !uc->stop)
-				upf_nap(uc, (int)(want - now_ms() < 50 ?
-					want - now_ms() : 50));
-		}
-	}
-	upf_release(&uk);
-	uc_close(&c);
-	free(c.buf);
-	/* the writer finishes what was queued before the state is final, and every comparison it
-	 * handed over is made */
-	while (!uc->stop && ST_GET(uc->upf_answered) < ST_GET(uc->upf_queued))
-		upf_nap(uc, 10);
-	upf_drain_q(uc, !uc->stop);
-	up_json_release();                 /* this thread's walk buffer, after its last comparison */
-	/* the count before the state: "done" means fleet_owned already says what is left */
-	wt_count_owned(uc);
-	uc->upf_state = uc->upf_stop ? UPDR_STOPPED : UPDR_DONE;
-	uc->upf_t1 = (long long)time(NULL);
-	if (uc->upf_check)
-		LM_NOTICE("collection '%s': upfill check %s - %llu found: %llu "
-			"Redis lacks (a run writes them), %llu Redis holds the same, "
-			"%llu the same with another expiry, %llu differently (a run "
-			"replaces the fleet's with Redis's), %llu not compared; "
-			"%llu skipped (a hash, a rate-limit or a lock record), %llu "
-			"gone, %llu errors%s\n",
-			uc->name, updr_name[uc->upf_state], ST_GET(uc->upf_found),
-			ST_GET(uc->upf_missing), ST_GET(uc->upf_same),
-			ST_GET(uc->upf_retimed), ST_GET(uc->upf_differed),
-			ST_GET(uc->upf_uncompared),
-			ST_GET(uc->upf_skipped), ST_GET(uc->upf_gone),
-			ST_GET(uc->upf_errors), uc->upf_named > UPF_NAME_MAX ?
-			" - more keys differed than the log names" : "");
-	else
-		LM_NOTICE("collection '%s': the upfill sweep %s - %llu found, %llu "
-			"written to the master, %llu Redis had (%llu the same, %llu "
-			"the same with another expiry, %llu differently - Redis's "
-			"value replaced the fleet's on every member - and %llu not "
-			"compared), %llu skipped (a hash, a rate-limit or a lock "
-			"record), %llu gone, %llu errors%s\n", uc->name,
-			updr_name[uc->upf_state],
-			ST_GET(uc->upf_found), ST_GET(uc->upf_written),
-			ST_GET(uc->upf_kept), ST_GET(uc->upf_same),
-			ST_GET(uc->upf_retimed), ST_GET(uc->upf_differed),
-			ST_GET(uc->upf_uncompared),
-			ST_GET(uc->upf_skipped), ST_GET(uc->upf_gone),
-			ST_GET(uc->upf_errors), uc->upf_named > UPF_NAME_MAX ?
-			" - more keys differed than the log names" : "");
-	pc_qs_detach();
-	return NULL;
-}
-
-/* PERFCACHED_TEST_UPFILL_CTL_MS: a start waits this long between its checks and the start */
-static int upf_ctl_ms(void)
-{
-	static int v = -1;
-
-	if (v < 0) {
-		const char *e = getenv("PERFCACHED_TEST_UPFILL_CTL_MS");
-
-		v = e && atoi(e) > 0 ? atoi(e) : 0;
-	}
-	return v;
-}
-
-static int upfill_ctl(struct up_col *uc, int stop, int check, const char **msg);
-
-/* two privileged clients on two workers: one checks and starts at a time */
-static pthread_mutex_t upf_ctl_mx = PTHREAD_MUTEX_INITIALIZER;
-
-int pc_upstream_upfill_ctl(const char *col, size_t collen, int stop,
-		int check, const char **msg)
-{
-	struct up_col *uc = col_of(col, collen);
-	int rc;
-
-	pthread_mutex_lock(&upf_ctl_mx);
-	rc = upfill_ctl(uc, stop, check, msg);
-	pthread_mutex_unlock(&upf_ctl_mx);
-	return rc;
-}
-
-static int upfill_ctl(struct up_col *uc, int stop, int check, const char **msg)
-{
-	if (!uc) {
-		*msg = "this collection has no upstream";
-		return -1;
-	}
-	if (stop) {
-		if (uc->upf_state != UPDR_RUNNING) {
-			*msg = "no upfill sweep is running";
-			return -1;
-		}
-		uc->upf_stop = 1;
-		*msg = "stopping";
-		return 0;
-	}
-	if (!uc->through) {
-		*msg = "the upfill sweep writes to the upstream's master - the "
-			"collection needs upstream_writes = through";
-		return -1;
-	}
-	if (uc->upf_state == UPDR_RUNNING) {
-		*msg = "an upfill sweep is already running";
-		return -1;
-	}
-	if (check && __atomic_load_n(&uc->cluster, __ATOMIC_ACQUIRE)) {
-		*msg = "upfill check reads one master - not built for a Redis Cluster yet; "
-			"the upfill itself writes each key to its slot's master";
-		return -1;
-	}
-	if (check && __atomic_load_n(&uc->w_master, __ATOMIC_RELAXED) < 0) {
-		*msg = "upfill check reads the upstream's master - the writer has "
-			"none now (see upstream.write_through.state)";
-		return -1;
-	}
-	if (upf_ctl_ms())
-		nap_ms(upf_ctl_ms());
-	if (uc->upf_joinable) {
-		pthread_join(uc->upf_thr, NULL);
-		uc->upf_joinable = 0;
-	}
-	uc->upf_stop = 0;
-	uc->upf_check = check;
-	uc->upf_same = uc->upf_retimed = uc->upf_differed = uc->upf_missing = 0;
-	uc->upf_cmp_text = uc->upf_cmp_walked = uc->upf_uncompared = 0;
-	__atomic_store_n(&uc->upf_bytes, 0, __ATOMIC_RELAXED);
-	uc->upf_named = 0;
-	uc->upf_state = UPDR_RUNNING;
-	uc->upf_t0 = (long long)time(NULL);
-	uc->upf_t1 = 0;
-	uc->upf_found = uc->upf_queued = uc->upf_written = uc->upf_kept =
-		uc->upf_skipped = uc->upf_gone = uc->upf_errors =
-		uc->upf_answered = 0;
-	if (pthread_create(&uc->upf_thr, NULL, upf_main, uc) != 0) {
-		uc->upf_state = UPDR_FAILED;
-		*msg = "cannot start the upfill thread";
-		return -1;
-	}
-	uc->upf_joinable = 1;
-	*msg = check ? "checking" : "started";
-	return 0;
-}
-
-/* the refusal message when @col refuses writes, counted; NULL when it takes them.  Every mutation
- * path asks this, so a write the gate never classified (MSET, a CMD method) is refused too */
-const char *pc_upstream_write_refusal(const char *col, size_t collen)
-{
-	struct up_col *uc;
-
-	if (!ncols)
-		return NULL;
-	uc = col_of(col, collen);
-	if (!uc || !uc->refuse)
-		return NULL;
-	ST_ADD(uc->writes_refused, 1);
-	return uc->refuse_msg;
-}
-
-/* the same, not counted - for the cluster's config digest */
-int pc_upstream_refuses_writes(const char *col, size_t collen)
-{
-	struct up_col *uc = ncols ? col_of(col, collen) : NULL;
-
-	return uc && uc->refuse;
-}
-
-static int drain_ctl(struct up_col *uc, int stop, const char **msg);
-
-/* two privileged clients on two workers: one checks and starts at a time */
-static pthread_mutex_t drain_ctl_mx = PTHREAD_MUTEX_INITIALIZER;
-
-int pc_upstream_drain_ctl(const char *col, size_t collen, int stop,
-		const char **msg)
-{
-	struct up_col *uc = col_of(col, collen);
-	int rc;
-
-	pthread_mutex_lock(&drain_ctl_mx);
-	rc = drain_ctl(uc, stop, msg);
-	pthread_mutex_unlock(&drain_ctl_mx);
-	return rc;
-}
-
-static int drain_ctl(struct up_col *uc, int stop, const char **msg)
-{
-	if (!uc) {
-		*msg = "this collection has no upstream";
-		return -1;
-	}
-	if (stop) {
-		if (uc->drain_state != UPDR_RUNNING) {
-			*msg = "no drain sweep is running";
-			return -1;
-		}
-		uc->drain_stop = 1;
-		*msg = "stopping";
-		return 0;
-	}
-	if (uc->refuse) {
-		*msg = "a drain sweep takes the upstream's keys over - it writes "
-			"them - and this collection refuses writes (upstream_writes = "
-			"refuse)";
-		return -1;
-	}
-	if (uc->drain_state == UPDR_RUNNING) {
-		*msg = "a drain sweep is already running";
-		return -1;
-	}
-	if (__atomic_load_n(&uc->cluster, __ATOMIC_ACQUIRE)) {
-		int none;
-
-		pthread_mutex_lock(&uc->mx);
-		none = !uc->cmap;
-		pthread_mutex_unlock(&uc->mx);
-		if (none) {
-			*msg = "the Redis Cluster's slots are not mapped yet - try again in a few "
-				"seconds";
-			return -1;
-		}
-	}
-	if (uc->drain_joinable) {
-		pthread_join(uc->drain_thr, NULL);
-		uc->drain_joinable = 0;
-	}
-	uc->drain_stop = 0;
-	uc->drain_state = UPDR_RUNNING;
-	uc->drain_t0 = (long long)time(NULL);
-	uc->drain_t1 = 0;
-	uc->dr_scanned = uc->dr_pulled = uc->dr_owned = uc->dr_absent =
-		uc->dr_wrongtype = uc->dr_toobig = uc->dr_errors = 0;
-	uc->dr_elsewhere = 0;
-	__atomic_store_n(&uc->dr_bytes, 0, __ATOMIC_RELAXED);
-	if (pthread_create(&uc->drain_thr, NULL, drain_main, uc) != 0) {
-		uc->drain_state = UPDR_FAILED;
-		*msg = "cannot start the drain thread";
-		return -1;
-	}
-	uc->drain_joinable = 1;
-	*msg = "started";
-	return 0;
-}
-
 /* ---- init / shutdown --------------------------------------------------- */
 
 /* redis://[user@]host:port[/db], the host an IPv6 literal in brackets too ("redis://[::1]:6379");
  * rediss:// the same, over TLS */
 static int parse_url(struct up_srv *s, const char *url)
 {
-	const char *p = url + (strncmp(url, "rediss://", 9) ? 8 : 9), *at = strchr(p, '@'), *slash;
+	const char *p, *at, *slash;
 
 	if (strncmp(url, "redis://", 8) && strncmp(url, "rediss://", 9))
 		return -1;
+	p = url + (strncmp(url, "rediss://", 9) ? 8 : 9);
+	at = strchr(p, '@');
 	if (at) {
 		size_t ul = (size_t)(at - p);
 
@@ -7383,11 +2826,20 @@ int srv_add(struct up_col *uc, const char *host, int port, int origin)
 	}
 	pthread_cond_init(&s->cv, NULL);
 	pthread_mutex_init(&s->run_mx, NULL);
+	for (j = 0; j < uc->conns; j++)
+		if (pthread_create(&s->thr[s->nthr], NULL, conn_main, s) == 0)
+			s->nthr++;
+	if (!s->nthr) {
+		/* nothing would serve its queue: not published (the next add takes the slot) */
+		LM_ERR("collection '%s': cannot start a connection thread for %s - it is not "
+			"used\n", uc->name, s->addr);
+		pthread_cond_destroy(&s->cv);
+		pthread_mutex_destroy(&s->run_mx);
+		pthread_mutex_unlock(&uc->add_mx);
+		return -1;
+	}
 	if (uc->tracking && pthread_create(&s->inv_thr, NULL, inv_main, s) == 0)
 		s->has_inv = 1;
-	for (j = 0; j < uc->conns; j++)
-		if (pthread_create(&s->thr[j], NULL, conn_main, s) == 0)
-			s->nthr++;
 	pcache_ht_set_shadow(uc->srv[n - 1].shadow, s->shadow);
 	__atomic_store_n(&uc->nsrv, n + 1, __ATOMIC_RELEASE);
 	pthread_mutex_unlock(&uc->add_mx);
@@ -7766,175 +3218,14 @@ void pc_upstream_shutdown(void)
 				s->has_inv = 0;
 			}
 		}
-	}
-}
-
-/* ---- the names held across a clean restart: a clean stop writes the held copies' names, newest
- * first, to <state_dir>/upstream-rewarm-<col>; the start queues them and deletes it (one shot) ---- */
-struct rw_names {
-	str *k;
-	unsigned int *wt;
-	int n, cap;
-};
-
-static int rw_collect(const str *key, const str *val,
-		const struct pcache_rec_meta *mt, void *ctx)
-{
-	struct rw_names *r = ctx;
-
-	(void)val;
-	if (mt && (mt->rflags & PCACHE_F_UPMARK))
-		return 0;                      /* a marker, not a copy */
-	if (r->n == r->cap) {
-		int nc = r->cap ? r->cap * 2 : 1024;
-		str *nk = realloc(r->k, (size_t)nc * sizeof *nk);
-		unsigned int *nw = nk ? realloc(r->wt, (size_t)nc * sizeof *nw) : NULL;
-
-		if (nk)
-			r->k = nk;
-		if (nw)
-			r->wt = nw;
-		if (!nk || !nw)
-			return 1;                  /* out of memory: what we have */
-		r->cap = nc;
-	}
-	r->k[r->n].s = malloc((size_t)key->len ? (size_t)key->len : 1);
-	if (!r->k[r->n].s)
-		return 1;
-	memcpy(r->k[r->n].s, key->s, (size_t)key->len);
-	r->k[r->n].len = key->len;
-	r->wt[r->n] = mt ? mt->wtick : 0;
-	r->n++;
-	return 0;
-}
-
-static void rw_path(char *p, size_t n, const char *state_dir,
-		const struct up_col *uc)
-{
-	snprintf(p, n, "%.1024s/upstream-rewarm-%.*s", state_dir, (int)uc->nlen,
-		uc->name);
-}
-
-static void rewarm_save(struct up_col *uc, const char *state_dir)
-{
-	struct rw_names r = { NULL, NULL, 0, 0 };
-	unsigned int *order = NULL;
-	char path[1400], tmp[1420];
-	FILE *f;
-	int i, k, written = 0;
-
-	if (!state_dir || !*state_dir || !uc->through || uc->rewarm_max <= 0)
-		return;
-	for (k = 0; k < srv_n(uc); k++)
-		if (uc->srv[k].shadow)
-			pcache_ht_iter_meta(uc->srv[k].shadow, rw_collect, &r);
-	/* what the re-warm list still had: it was wanted, keep wanting it (copied under mx: the
-	 * invalidation threads' pacer still runs) */
-	pthread_mutex_lock(&uc->mx);
-	for (i = uc->rw_head; i < uc->rw_n; i++) {
-		struct pcache_rec_meta mt = { 0, 0, 0, 0 };
-
-		if (uc->rw[i].s)
-			rw_collect(&uc->rw[i], NULL, &mt, &r);
-	}
-	pthread_mutex_unlock(&uc->mx);
-	rw_path(path, sizeof path, state_dir, uc);
-	if (!r.n) {
-		unlink(path);
-		LM_NOTICE("collection '%s': nothing held to re-warm after the "
-			"restart\n", uc->name);
-		return;
-	}
-	order = malloc((size_t)r.n * 2 * sizeof *order);
-	if (order) {
-		for (i = 0; i < r.n; i++) {
-			order[2 * i] = r.wt[i];
-			order[2 * i + 1] = (unsigned int)i;
+		/* the topology threads, after every thread that may start them */
+		if (uc->sen_joinable) {
+			pthread_join(uc->sen_thr, NULL);
+			uc->sen_joinable = 0;
 		}
-		qsort(order, (size_t)r.n, 2 * sizeof *order, rw_cmp_desc);
-	}
-	snprintf(tmp, sizeof tmp, "%.1400s.tmp", path);
-	f = fopen(tmp, "wb");
-	if (!f)
-		LM_WARN("collection '%s': cannot write %s: %s - the restart "
-			"re-warms nothing\n", uc->name, tmp, strerror(errno));
-	if (f) {
-		for (i = 0; i < r.n && written < uc->rewarm_max; i++) {
-			int at = order ? (int)order[2 * i + 1] : i;
-			unsigned char len[4];
-			size_t l = (size_t)r.k[at].len;
-
-			len[0] = l & 255; len[1] = (l >> 8) & 255;
-			len[2] = (l >> 16) & 255; len[3] = (l >> 24) & 255;
-			if (fwrite(len, 1, 4, f) != 4 || fwrite(r.k[at].s, 1, l, f) != l)
-				break;
-			written++;
+		if (uc->cl_joinable) {
+			pthread_join(uc->cl_thr, NULL);
+			uc->cl_joinable = 0;
 		}
-		if (fclose(f) == 0 && rename(tmp, path) == 0)
-			LM_NOTICE("collection '%s': %d key name(s) held saved for the "
-				"re-warm after the restart\n", uc->name, written);
-		else
-			unlink(tmp);
-	}
-	for (i = 0; i < r.n; i++)
-		free(r.k[i].s);
-	free(r.k);
-	free(r.wt);
-	free(order);
-}
-
-static void rewarm_load(struct up_col *uc, const char *state_dir)
-{
-	char path[1400];
-	FILE *f;
-	int n = 0;
-
-	if (!state_dir || !*state_dir || !uc->through)
-		return;
-	rw_path(path, sizeof path, state_dir, uc);
-	f = fopen(path, "rb");
-	if (!f)
-		return;
-	unlink(path);                      /* one shot */
-	if (uc->rewarm_max <= 0) {
-		fclose(f);
-		return;
-	}
-	for (;;) {
-		unsigned char len[4];
-		size_t l;
-		str k;
-
-		if (fread(len, 1, 4, f) != 4)
-			break;
-		l = (size_t)len[0] | (size_t)len[1] << 8 | (size_t)len[2] << 16 |
-			(size_t)len[3] << 24;
-		if (l == 0 || l > 65536)
-			break;                     /* not ours */
-		k.s = malloc(l);
-		if (!k.s || fread(k.s, 1, l, f) != l) {
-			free(k.s);
-			break;
-		}
-		k.len = (int)l;
-		pthread_mutex_lock(&uc->mx);   /* the collection's threads run already */
-		if (uc->rw_n - uc->rw_head >= uc->rewarm_max || rw_room(uc) != 0) {
-			pthread_mutex_unlock(&uc->mx);
-			free(k.s);
-			break;
-		}
-		uc->rw[uc->rw_n++] = k;
-		pthread_mutex_unlock(&uc->mx);
-		n++;
-	}
-	fclose(f);
-	if (n) {
-		pthread_mutex_lock(&uc->mx);
-		uc->rw_runs++;
-		uc->rw_last_ms = now_ms();
-		pthread_mutex_unlock(&uc->mx);
-		LM_NOTICE("collection '%s': re-warming %d key(s) held before the "
-			"restart, in the background at %d keys/s\n", uc->name, n,
-			uc->drain_rate);
 	}
 }

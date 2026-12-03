@@ -1,0 +1,753 @@
+1	%d workers and the helper threads need more than the %d thread slots this build has\n
+2	%s
+1	%s %s cannot be created: %s - refusing to start\n
+1	%s %s is held by pid %d - waiting up to %d s for it to let go\n
+1	%s %s is in use by another perfcached (pid %d) - two daemons on one directory would write the same identity, log and snapshot.  Refusing to start: stop the other one, or give this one its own %s\n
+1	%s %s: cannot lock %s: %s - refusing to start\n
+1	%s %s: cannot open its lock file %s: %s - refusing to start\n
+1	%s %s: could not write the pid into %s\n
+1	%s %s: path too long for its lock file\n
+1	%s %s: the previous holder let go after %d ms\n
+1	%s exists and is not a socket - not removing it\n
+1	%s is accepting connections - another perfcached is running\n
+1	%s is world-readable and holds secrets - chmod 640 it\n
+1	%s offered a wrong enable secret (%llu failed so far)\n
+1	%s raised privilege with enable\n
+1	%s: %s appeared after %lld ms\n
+1	%s: %s did not appear on this host within %d s - is it this host's address? ([daemon] address_wait_s)\n
+1	%s: %s is not configured on this host (address_wait_s = 0, not waiting)\n
+1	%s: waiting up to %d s for %s to appear on this host - started before the network was up\n
+1	%s:%d is already in use by another process.  TCP listeners set SO_REUSEPORT so the workers can share the port, which means a second perfcached would NOT be refused - it would join the port and answer a share of the connections with its own data and its own cluster view.  Refusing to start.  Stop the other process, or give this one its own address or port.\n
+2	%s\n
+1	%u bytes exceeds the largest cell (%d)\n
+1	Argon2id PSK derivation failed (out of memory?)\n
+1	MADV_COLLAPSE: %s\n
+1	MADV_DONTNEED refused on the %s arena (%s) - free slots stay resident from now on\n
+1	Noise PSKs derived (%d client + %d cluster)\n
+1	RESP connection from %s refused: not in resp_allow%s\n
+1	RESP listener on %s:%d%s - %d allow-list entr%s, password %s, collections %s\n
+1	TEST HOOK - delete paused on '%.*s'\n
+1	TEST HOOK - resize copy paused on '%.*s'\n
+1	TEST HOOK - set paused on '%.*s'\n
+1	TLS: %s - not starting\n
+1	TLS: %s, certificate %s, TLS %s or later\n
+1	WAL replay: collection '%s' breaks the collection-name rule - kept as it is; rename it\n
+1	[cluster] discovery = unicast with no seeds - this node finds peers only when they find it\n
+1	[cluster] discovery = unicast: multicast = %s is ignored (its port is the cluster port unless port = is set)\n
+1	[cluster] without `collections`: modes are per-node and NOTHING checks that peers agree - two nodes can run the same collection in different modes and lose data silently.  Declare `mode` + `collections` in [cluster]%s\n
+1	[collection %s] %s - not starting\n
+1	[collection %s] upstream_tls_verify = no - the upstream's certificate is not checked, so anyone on the path can pose as it; a self-signed one can be named in upstream_tls_ca instead\n
+1	[mail] tls_verify = no: mail is encrypted, but the server's certificate and name are NOT checked - anyone on the path to %s can pose as it and read the alerts (and, with user =, the password)%s\n
+1	[memory] pin = no: the arena is not locked - the kernel may swap it, and idle groups go back to it (reclaim_*)\n
+1	[memory] pin = no: the arena is on reserved huge pages, which are never swapped or given back - huge_pages = off for an arena that gives memory back\n
+1	[memory] pin = require, but the arena is not locked: RLIMIT_MEMLOCK is %lu MB and the arena asks for %d MB. Raise it (systemd LimitMEMLOCK=infinity; in an unprivileged container the CONTAINER's limit is the one that refuses), or set pin = auto to run swappable.\n
+1	[memory] pin = require: the arena is locked (%lu MB) but the WAL buffers (%llu MB) could not be (%s) - RLIMIT_MEMLOCK is %lu MB.  The two are locked together or not at all: raise the limit (systemd LimitMEMLOCK=infinity; in an unprivileged container the CONTAINER's limit is the one that refuses), or set pin = auto to run swappable.\n
+1	[secrets] mail is set but [mail] has no user = - mail goes without AUTH and the password is unused\n
+1	[secrets] mail is set but there is no [mail] section - it is unused\n
+1	[wal] %s is set but [wal] has no dir - there is no WAL and no snapshot, and nothing written survives a restart\n
+1	[wal] save = off with [cluster] mode = eager is a DATA-LOSS configuration: an eager replica does not persist the copies it receives, so if every node goes down together each one replays only what it authored, the fleet answers truthfully that nobody else holds those keys, and they are deleted (measured: 600 of 900 lost).  A snapshot carries the copies and is the only thing that makes a whole-fleet outage recoverable - set [wal] save, e.g. save = 900 1 / 300 10 / 60 10000.\n
+1	a %zu MB arena does not fit a 32-bit address space\n
+1	a RESP listener off loopback has no password ([secrets] resp): any client resp_allow admits reads and writes\n
+1	a table of 2^%u buckets is past the %u-segment directory's ceiling of 2^%u\n
+1	alert %s on node %d (%s), relayed to this node: %s\n
+1	alert (info): %s\n
+1	alert cleared: %s\n
+1	alert%s: %s\n
+1	alert: %s\n
+1	alerts: PERFCACHED_ALERT_FAST=%d - hold and clear times divided by %d (a test setting)\n
+1	alerts: PERFCACHED_ALERT_NO_HOST_BUSY - the host's CPU and disk busy are not watched (a test setting)\n
+1	alerts: all %d alert keys are taken - '%s' is not watched (%lu more refused since this was last said)\n
+1	alerts: no mailer reachable - '%s' is kept in this node's ring only, as were %lu more since this was last said: no live, ready member has a [mail] section\n
+1	alerts: no mailer reachable - '%s' is kept in this node's ring only: no live, ready member has a [mail] section\n
+1	alerts: the mail '%s' could not be queued\n
+1	allow_create is ON and no [secrets] enable is set - DDL is refused from the client door entirely (fail-closed).  Set an enable secret to allow privileged connections, or turn allow_create off\n
+1	an HTTP listener off loopback has no token ([secrets] http): any client http_allow admits reads /stats\n
+1	an index of %lu KB does not fit under the arena's ceiling (%lu MB held, max %lu MB) - %lu refused so far.  A table that cannot get a segment stops growing; raise [memory] arena_mb, or arena_cap_mb to let it grow past the huge-page reservation.\n
+1	an index of %lu MB does not fit under the arena's ceiling (%lu MB held, max %lu MB) - %lu refused so far.  Raise [memory] arena_mb, or arena_cap_mb to let it grow past the huge-page reservation.\n
+1	arena at its configured ceiling (%lu MB held, max %lu MB) - %lu write(s) refused so far.  Raise [memory] arena_mb, or arena_cap_mb to let it grow past the huge-page reservation.\n
+1	arena init failed\n
+1	arena invariant: cell %p %s while it is %s - %s\n
+1	arena ready: %d classes, %u B to %u B cells, %lu KB slots\n
+1	arena ready: %s\n
+1	arena selftest FAILED: 
+1	arena selftest: PASS (%u chunks after reclaim of %lu, %lu bytes, %d classes)\n
+1	arena selftest: skipped (%s)\n
+1	arena_profile '%s' could not be attached\n
+2	async pool: %s\n
+1	async pool: seed %s:%d did not answer (%s)\n
+1	bulk migration: %u of %u record(s) unconfirmed\n
+1	busy poll: %d us%s on the workers (%s)\n
+1	busy_poll_us = %d, but this host refuses it - the workers run without busy polling: %s\n
+1	cannot bind listener %s:%d (%s)\n
+1	cannot bind unix listener %s (%s)\n
+2	cannot carry %s into %s: %s\n
+1	cannot carry %s into %s: larger than %zu bytes, not a state file\n
+1	cannot open config %s\n
+1	cannot probe unix socket %s (%s)\n
+1	cannot resolve listener %s:%d\n
+1	cannot tell whether %s is in use (%s) - not removing it\n
+1	carried %s from %s into state_dir %s\n
+2	cell %p carries invalid class %u - leaking it\n
+1	class %d: chunk %p, %u cells of %u\n
+1	client %s connected (%s, %s)\n
+1	client %s disconnected (%s) after %us, %llu requests%s\n
+1	client %s sent a RESP command to the native door on port %d, which speaks the native protocol (Noise) - the RESP door is %s\n
+1	client %s sent a request in the clear to the native door, which needs the Noise handshake first - the client was given no client secret\n
+1	client secret #%d is under 8 characters\n
+1	clients: %u more connection events in the last %u s not logged\n
+1	clients: below max_clients %d again\n
+1	clients: max_clients %d (%s%s), descriptor limit %ld, reserve %ld%s\n
+1	clients: max_clients %d reached - refusing new connections until one closes\n
+1	clients: memory above the floor again - %llu MB available (floor %llu MB, arena reserve %llu MB, %s); %llu connection(s) refused in %us\n
+1	clients: memory floor reached - %llu MB available, floor %llu MB, arena reserve %llu MB, %s: refusing new connections until %llu MB are free\n
+1	cluster: %s - %llu numbering space(s) floored at what the bootstrap's sources confirmed\n
+1	cluster: %s - dropped %llu record(s) %s; pulling the fleet's state now\n
+1	cluster: %s - ready, serving its records while the fleet rules on them\n
+1	cluster: %s as node %d (%d live peer(s))\n
+1	cluster: %s does not validate - refusing to start.  Restore it, or delete it AND %s/
+1	cluster: %s does not validate: %s - refusing to start.  Restore the file, or delete it to mint a NEW identity (this node then presents to the fleet as a new member)\n
+1	cluster: %s is in the legacy sixteen-byte form and could not be rewritten as text: %s - kept as is\n
+1	cluster: %s is unreadable - ignored, this node will join or found as if new\n
+1	cluster: %s is version %d, written by a NEWER build (this one reads version 1) - refusing to start rather than join or found a cluster as if new; run the newer build\n
+1	cluster: %s names wire epoch %d, an earlier release's; this build speaks %d..%d, so every node of the fleet must run it\n
+1	cluster: %s returns as node %d (reserved, matched by %s)\n
+1	cluster: %s says the fleet is committed to wire epoch %d, which this build does not speak (%d..%d) - it cannot join that fleet; it starts speaking %d\n
+1	cluster: %s speaks cluster header version %u and this build speaks %u - builds this far apart cannot talk; upgrade the older side (%llu such datagrams so far)\n
+1	cluster: %s/
+1	cluster: %s:%d asks for TCP - it hears none of this node's UDP; everything to it now goes over the lane\n
+1	cluster: %s:%d has sent no UDP for %lld s but answers on TCP - UDP is blocked or lost on this path; everything between the two now goes over the TCP lane\n
+1	cluster: %u numbering space(s) of runs that are over forgotten - held whole, confirmed by every member that reports them, no delete of them retained\n
+1	cluster: '%s' is not a multicast group\n
+1	cluster: ASSIGN part %d of %d - %d member(s)\n
+1	cluster: FLEET STOP - %d peer(s) did not go within %lld ms; they are still up and still serving\n
+1	cluster: FLEET STOP - %d peer(s) left without a goodbye; nothing says they stopped\n
+1	cluster: FLEET STOP - asking %d peer(s) to stop cleanly; this node follows once they have gone\n
+1	cluster: FLEET STOP requested by node %d - stopping cleanly: draining, then a snapshot, then goodbye\n
+1	cluster: IGNORING a fleet stop from node %d at term %u - the fleet's map is at term %u, so it is from a fleet that has since moved on\n
+1	cluster: ONLINE - every link to every member answered both ways (%lld ms CONNECTING)\n
+1	cluster: PERFCACHED_TEST_AUTOSCALE_DEAF - this member ignores the fleet's autoscale modes (a test flag)\n
+1	cluster: PERFCACHED_TEST_BOOT_DELAY_MS - this node's first bootstrap pull waits %d ms (a test flag)\n
+1	cluster: PERFCACHED_TEST_ENTRIES_BIAS=%u - this node CLAIMS that many more records to its peers (a test flag)\n
+1	cluster: PERFCACHED_TEST_EPOCH_MAX=%d - this build CLAIMS to speak wire epochs %d..%d (a test flag; the codecs are those of %d)\n
+1	cluster: PERFCACHED_TEST_FREEZE_MARKS - this member announces each space's first mark for ever (a test flag): the fleet keeps for it every delete since\n
+1	cluster: PERFCACHED_TEST_MIG_SCAN_RECS - a migration walk stops after %u records, as at its deadline (a test flag)\n
+1	cluster: PERFCACHED_TEST_NO_ACKS - this member announces no watermarks (a test flag): the fleet's origins forget nothing by marks while it is a member\n
+1	cluster: PERFCACHED_TEST_NO_AUTOSCALE - this member does not take the fleet's autoscale modes (a test flag): the fleet refuses the autoscale verb while it is a member\n
+1	cluster: PERFCACHED_TEST_NO_HOLDQ - this member does not answer hold-checks (a test flag): the fleet's reconcile asks with pulls while it is a member\n
+1	cluster: PERFCACHED_TEST_NO_PROMOTE - this member never takes mastership (a test flag)\n
+1	cluster: PERFCACHED_TEST_NO_RESPMAP - this member does not announce the runtime RESP map (a test flag): the fleet refuses map/unmap while it is a member\n
+1	cluster: PERFCACHED_TEST_RECONCILE - a restart's or a floor's records are ruled on one by one instead of taken whole from a survivor (a test flag)\n
+1	cluster: PERFCACHED_TEST_RECONCILE_WALK_WAIT_MS - a narrowed reconcile pass waits %d ms before it walks (a test flag)\n
+1	cluster: PERFCACHED_TEST_SURVIVOR_WAIT_MS - a rejoin's survivor is picked no sooner than %d ms after the first ask (a test flag)\n
+1	cluster: PERFCACHED_TEST_WALK_NOMEM_MS - the sweep and migration walks fail for the first %d ms (a test flag)\n
+1	cluster: REFUSING %s from %s - it speaks cluster wire epoch %d and we speak %d..%d.  The epoch changes only when a frame means something an older build would MIS-EXECUTE rather than ignore, so these two daemons cannot safely share a cluster: run one release on every node (one that also speaks the old epoch rolls, then commits the new; one that does not moves the whole fleet at once).  Neither node is harmed by this refusal.\n
+1	cluster: REFUSING join from %s - identity %s is held by a member that has kept heartbeating throughout.  A node that had died could not, so this daemon is a CLONE of it: its identity file was copied with the machine.  Delete node-identity in its state directory and restart it.\n
+1	cluster: REFUSING join from %s - the fleet is at its member limit (%d, this node included; [cluster] max_members)\n
+1	cluster: REFUSING node %d (%s) - it speaks wire epochs %d..%d and the fleet is committed to %d; upgrade it\n
+1	cluster: REFUSING peer %s - its interchange config differs from ours.  It runs mode=%s eager=%d (digest %016llx); we run mode=%s eager=%d placement=%s (digest %016llx).  A cluster is ONE mode over ONE collection set with ONE placement function - members that disagree would lose data silently, so this peer is not joined.  Fix [cluster] mode/collections to match, upgrade the peer if its build places keys differently, or run it on its own multicast group.%s%s\n
+1	cluster: REFUSING peer %s - our full interchange config: mode=%s eager=%d wal=%s replicas=%d placement=%s collections=%s.%s\n
+1	cluster: UDP to and from %s:%d works again - frames to it go by UDP, the TCP lane is the fallback again\n
+1	cluster: [cluster] cluster_id pins %s but this node's state directory holds cluster %s - it belongs to another cluster.  Refusing to start: delete %s/
+1	cluster: a SECOND cluster is on this network - %s:%d belongs to cluster %s, this node to %s.  Nothing is exchanged with it and the two never merge; if one fleet was meant, a node has another cluster's id in its state directory (or its pin differs)\n
+1	cluster: a bulk connection from %s, which is no member's host - closed\n
+1	cluster: a datagram from %s does not authenticate - a different cluster secret, or not a member (%llu such so far)\n
+1	cluster: a forwarded reply of %d bytes (jop %d) exceeds the %u-byte ack ceiling - refused\n
+1	cluster: admission held - %d of %d live member(s) heard since this mastership began, %d CONNECTING member(s) checked again; %d joiner(s) queued\n
+1	cluster: admission open - every live member heard since this mastership began\n
+1	cluster: admission stuck - node %d (%s) has been CONNECTING %lld s, %d of %d pair(s) not proved both ways: %s.  Held CONNECTING (re-probing); the queue moves on\n
+1	cluster: admitted as node %d (master is node %d, %d member(s), part %d of %d) - CONNECTING: proving every link before it serves\n
+1	cluster: admitting %s from the queue (%d in flight, %d queued behind)\n
+1	cluster: asked %d peer(s) for collection '%s' whole - its records written through went with the upstream tracking gap\n
+1	cluster: automatic membership - %s %s:%d, advertising %s:%d, pull timeout %dms, negative %dms, tombstone %dms\n
+1	cluster: backfilled node %d after its restart\n
+1	cluster: bad advertise address %s\n
+1	cluster: birth race on a key - node %d and node %d hold DIFFERENT versions; demoting %d in favour of %d\n
+1	cluster: bootstrapped from node %d - %u record(s) streamed, %u stored, %u already held at the same or a newer version, in %lld ms; %s\n
+1	cluster: bulk TCP listener unavailable (%s) - oversized migrations will drop\n
+1	cluster: cannot allocate %d parked-request slots\n
+1	cluster: cannot auto-detect the advertise address (%s) - set advertise = <ip>\n
+1	cluster: cannot bind %s:%d (%s)\n
+1	cluster: cannot bind multicast rx port %d (%s)\n
+1	cluster: cannot bind pub/sub relay port %s:%d (%s) - relays stay on the cluster socket\n
+1	cluster: cannot bind the frame lane on TCP %d (%s) - set [cluster] lane_port\n
+1	cluster: cannot join group %s (%s)\n
+2	cluster: cannot open %s: %s - refusing to start\n
+1	cluster: cannot read %s: %s - refusing to start\n
+1	cluster: cannot start the seed resolver\n
+1	cluster: cannot write %s: %s - this node's identity is EPHEMERAL\n
+1	cluster: cannot write %s: %s\n
+1	cluster: caught up - holding %u record(s) to a peer's %u, but %llu of the last %llu pull answers found nothing this node lacks; an eager miss here is final from now on\n
+1	cluster: caught up - holding %u record(s), as many as every live peer; an eager miss here is final from now on\n
+1	cluster: claimed mastership term %u\n
+1	cluster: cluster id %s (%s%s)\n
+1	cluster: could not persist a mastership term - serving as master WITHOUT publishing a cluster map until it can (check the state directory)\n
+1	cluster: could not persist mastership term %u (%s) - following it, but this node takes no mastership until it is on disk (check the state directory)\n
+1	cluster: could not persist the %s cluster id (%s) - retrying\n
+1	cluster: could not persist the pinned cluster id\n
+1	cluster: could not persist wire epoch %d to %s/node-epoch\n
+1	cluster: could not remove the given-up cluster id from %s (%s) - retrying\n
+1	cluster: diff sync with node %d done (%s) after %u round(s) - every slot matches\n
+1	cluster: diff sync with node %d stopped (%s) after %u round(s) - %u slot(s) still differ, newer there or deletes its reconcile rules on\n
+1	cluster: discovery = unicast and no seed resolved - cannot auto-detect the advertise address; set advertise = <ip>\n
+1	cluster: discovery = unicast with no seeds - this node finds peers only when they find it\n
+1	cluster: dropped a datagram from %s for %s on the multicast socket - another address on this host, not this node's\n
+1	cluster: dropped a frame from %s - %s\n
+1	cluster: every %s reports holding nothing - nothing to pull; ready\n
+1	cluster: founded cluster %s (provisional for %d s - a founder that hears another in that time yields to it)\n
+1	cluster: founding with %d live peer(s) while holding nothing - pulling a bootstrap before reporting ready\n
+1	cluster: frame lane to %s:%d (TCP %d) cannot connect (%s) - frames over the datagram limit to it are dropped until it can\n
+1	cluster: frame lane to %s:%d is up\n
+1	cluster: frames over %d bytes go by the TCP frame lane (port %d)\n
+1	cluster: handing mastership to node %d, the synced standby (term %u)\n
+1	cluster: heartbeat watchdog covering for a stalled peer thread (%llu total)\n
+1	cluster: holding map epoch (%u,%u), %u node(s), master %u\n
+1	cluster: identity %s uuid-v%d (%s), incarnation %u, proposed node id %d\n
+1	cluster: identity %s was not derived from this machine (minted at random, or under a salt this node no longer has) - a CLONE of this disk would carry it.  This machine offers %s: set [cluster] identity_source = %s to derive the identity from it (the node then joins as a NEW member)\n
+1	cluster: identity derived from %s (identity_source)\n
+1	cluster: identity derived from the platform (%s%s)\n
+1	cluster: identity derived from the platform (%s)\n
+1	cluster: identity_source = %s, but %s - refusing to start rather than fall back to an identity a clone would share\n
+1	cluster: identity_source = dmi inside a container (%s) - its DMI uuid is the HOST's, so every container on that host derives the same identity\n
+1	cluster: ignoring %s - it belongs to cluster %s, this node to cluster %s; clusters never merge, nothing is exchanged with it (foreign_seen %llu)\n
+1	cluster: ignoring a cluster map from %s - it is not a member this node admits (refused at the door: config or epoch), so its term does not bind this fleet\n
+1	cluster: ignoring node %d's beacon - term %u is implausible from our %u\n
+1	cluster: join from %s claims identity %s whose last home, %s, is itself re-joining - holding this one; the copy at a new address waits for the original\n
+1	cluster: join from %s claims identity %s, still held by a live member - holding it to see whether that member is actually gone\n
+1	cluster: joined as node %d (master is node %d, %d member(s)) - still copying the fleet's state\n
+1	cluster: joined as node %d (master is node %d, %d member(s)) holding %ld replayed record(s) - RECOVERING until it knows whether a peer up through its absence holds the fleet's state\n
+1	cluster: joined as node %d (master is node %d, %d member(s)) holding nothing - pulling a bootstrap before reporting ready\n
+1	cluster: joined as node %d (master is node %d, %d member(s))\n
+1	cluster: joined cluster %s\n
+1	cluster: master %d lost while this node was CONNECTING - joining again\n
+1	cluster: master %s now speaks for cluster %s - it yielded while ours was provisional; re-joining through it\n
+1	cluster: master node %d is silent here but node %d hears it - this node's path to the master is broken, not the master; holding the election (up to %d s)\n
+1	cluster: mastership term %u (%s)\n
+1	cluster: mastership term %u (NOT persisted - %s refused it: %s)\n
+1	cluster: mastership term %u persisted - this node may take mastership again\n
+1	cluster: max_pending %d clamped to %d - the slot index rides in the request id\n
+1	cluster: more settings than the keepalive carries (%d) - '%s' and any after it are not compared across the fleet\n
+1	cluster: more than %d seeds\n
+1	cluster: multicast TTL %d - the group may be routed beyond this segment; the unicast planes (cluster, relay, bulk ports to every advertise address) must route too\n
+1	cluster: no completion queue for worker %d (out of memory?) - its pulls and forwards are answered only by their deadline, counted in pend_cq_dropped\n
+1	cluster: no diff for node %d (%s) - it does not answer digests; it keeps what it recovered\n
+1	cluster: no diff for node %d (%s) - sweep_digests = no; it keeps what it recovered\n
+1	cluster: no memory for %d apply rings - applying on the receiver\n
+1	cluster: no node salt could be kept in %s - the identity is not derived this start\n
+1	cluster: no peer served a bootstrap in %d rounds - reporting ready and relying on the push backfill (the keyspace arrives over the next sweeps)\n
+1	cluster: no platform id (%s) - falling back to the identity file; a CLONE of this machine would carry its identity\n
+1	cluster: no ready peer to pull a bootstrap from - reporting ready and relying on the push backfill\n
+1	cluster: no state directory - the cluster id is not persisted, so a restart joins or founds as if new\n
+1	cluster: node %d %s - forgot %lu remembered holder(s): the next read of each asks every member\n
+1	cluster: node %d (%s) is ONLINE - all %d pair(s) with it held both ways, %lld ms%s\n
+1	cluster: node %d (%s) left CONNECTING without an ONLINE, now %s - its link check ends%s\n
+1	cluster: node %d (%s) said goodbye - its id is reserved for it for %lld s\n
+1	cluster: node %d (%s) was dropped (refused) - its id is reserved for it for %lld s\n
+1	cluster: node %d (%s) went silent %d s ago and was purged - its id is reserved for it for %lld s\n
+1	cluster: node %d (older build) restarted holding %u records - NOT backfilling (judged by its count: a recovered node needs a diff)\n
+1	cluster: node %d advertises pub/sub relay port %u but has not answered there in 10 s - relays to it stay on the cluster socket (a firewall between the nodes?)\n
+1	cluster: node %d asked for deletes this node no longer holds (up to %llu) - told to floor there%s\n
+1	cluster: node %d asked for the deletes made since its snapshot began (%u s ago) - replaying them\n
+1	cluster: node %d asked for the deletes made since its snapshot began (%u s ago) - this node cannot vouch for that window: %s\n
+1	cluster: node %d asks for collection '%s' whole (its upstream tracking had a gap) - sending every record held here, copies included\n
+1	cluster: node %d at %s, a higher address, has been live for %lld s without taking mastership - promoting instead\n
+1	cluster: node %d caught up - %llu delete(s) replayed\n
+1	cluster: node %d did not take the rebuild it was asked for 5 times - it may keep deletes it missed; restart it to make it reconcile\n
+1	cluster: node %d does not answer sweep digests (%d rounds) - it gets the full sweep for %lld s\n
+1	cluster: node %d forgotten by the operator - its id is free and it is no longer listed\n
+1	cluster: node %d hands mastership to this node, its standby\n
+1	cluster: node %d is back %s - its writes may not have reached this node, so a miss asks it for %lld s\n
+1	cluster: node %d is back after %lld s - this node no longer holds every delete made meanwhile (%s); asking it to rebuild: reconcile what it stored before then with the fleet\n
+1	cluster: node %d is back after %lld s of silence - re-placing what this node shares with it\n
+1	cluster: node %d is back after %u s of silence - replaying the deletes it may have missed (%llu retained)\n
+1	cluster: node %d is back after %u s, %s: a delete made while it was away may come back; re-issue deletes that matter\n
+1	cluster: node %d is claimed by %s and by %s - two members under one id: the halves of a split each admitted a joiner, or a forgery\n
+1	cluster: node %d is claimed by %s too - re-joining for an id of this node's own\n
+1	cluster: node %d is established - a backfill armed for it here was never this node's to send, dropped as stale (%s)\n
+1	cluster: node %d no longer has a pub/sub relay port - relays to it use the cluster socket\n
+1	cluster: node %d no longer holds deletes this node's marks were below - reconciling the records in question with the fleet\n
+1	cluster: node %d no longer holds deletes this node's marks were below - the reconcile under way now covers them\n
+1	cluster: node %d no longer holds its deletes up to %llu - this node's mark floored there (a rebuild follows if any was lost rather than taken over)\n
+1	cluster: node %d restarted holding %u records recovered from its WAL - diffing it (the slots that differ, copies included)\n
+1	cluster: node %d restarted holding %u recovered records - re-placing its share from every holder (its copies came from a snapshot and may be older)\n
+1	cluster: node %d says this node was away ~%u s - the reconcile under way now covers every record stored before then\n
+1	cluster: node %d says this node was away ~%u s, longer than what it kept of the deletes made meanwhile - reconciling every record stored before then with the fleet\n
+1	cluster: node %d started cold (%u records) - backfilling it%s\n
+1	cluster: node %d stopped answering on relay port %u - relays to it fall back to the cluster socket\n
+1	cluster: node %d stopped answering replication probes on relay port %u - replication to it falls back to the cluster socket\n
+1	cluster: node %d takes relays on port %u but not replication (an older build, or apply_threads) - replication to it stays on the cluster socket\n
+1	cluster: node %d took the rebuild asked of it\n
+1	cluster: node %d was skipped by writes while CONNECTING - re-placing the keys it now holds\n
+1	cluster: node %d's fast path - %u delete(s) made since its snapshot replayed to it\n
+1	cluster: node %d's fast path - %u delete(s) replayed, but the window did not stay whole (%s): it will walk\n
+1	cluster: node %d's fast path - this node cannot vouch for its window: %s\n
+1	cluster: node %d's marks reach what this node forgot - replaying the deletes made since its snapshot began\n
+1	cluster: node %u is placeable in the new map - re-placing the keys it now holds\n
+1	cluster: node id %d proposed but taken - assigning another\n
+1	cluster: node state %s -> %s%s%s\n
+1	cluster: not following node %d at %s - this member follows node %d at %s, and knows no node %d there\n
+1	cluster: not founding yet - %s (%d other joiner(s) heard, expect %d)\n
+1	cluster: not taking mastership - %s is a master of this cluster that this node refuses (interchange config differs): a second master would split the fleet; make the configs agree\n
+1	cluster: not taking mastership - term %u, which this node follows, is not persisted (%s); retrying it every beat\n
+1	cluster: origin %016llx's run %u is over and nobody resends its deletes %llu..%llu - this node's mark floored there; reconciling the records stored so far with the fleet\n
+1	cluster: origin %016llx's run %u is over and nobody resends its deletes %llu..%llu - this node's mark floored there\n
+1	cluster: parked-request table FULL (%d slots) - %llu request(s) refused so far.  A forward or pull that cannot park is refused, not queued: that is the backpressure.  A client that cannot route (any RESP client) forwards most keys and hits this under pipelining; a cluster-aware client computes the owner and parks nothing.  stats.cluster.pend_peak shows the high-water mark.\n
+1	cluster: peer %s sends no config digest (older build) - its collection config CANNOT be checked\n
+1	cluster: promoted holding the previous master's state - %u identities, map epoch (%u,%u)\n
+1	cluster: promoted with NO synced state - every returning node will look new until this master has seen it once\n
+1	cluster: pub/sub relay port %s:%d is taken - relays stay on the cluster socket (set [cluster] pubsub_port, or pubsub_rx_threads = 0 to silence this)\n
+1	cluster: pub/sub relays on %s:%d, %d receive thread(s)%s\n
+1	cluster: pub/sub relays to node %d now use its relay port %u\n
+1	cluster: pulling a bootstrap from node %d (%u record(s) reported)%s\n
+1	cluster: queued for admission (place %d) by the master, node %d at %s, term %u - waiting, not founding\n
+1	cluster: re-placed the keys node %d now holds (%s)\n
+1	cluster: receive buffer is %d KB, asked for %d KB - the kernel clamped it to net.core.rmem_max.  Bursts of large forwards WILL be dropped and their writes refused; raise net.core.rmem_max to at least %d or grant CAP_NET_ADMIN\n
+1	cluster: reconcile - asking node %d for every delete made since this node's snapshot began (%u s ago), instead of asking the fleet about %ld replayed record(s) one by one%s\n
+1	cluster: reconcile - node %d did not answer the digests; asking about every replayed key\n
+1	cluster: reconcile - node %d has been up since before this node went down (%lld s before), so it saw anything deleted meanwhile; asking the fleet about %ld replayed record(s)\n
+1	cluster: reconcile - node %d's digests differ in %llu slot(s); only the keys there are asked about\n
+1	cluster: reconcile SKIPPED - none of the %d live peer(s) was up and ready through this node's absence, so the fleet came back together and a \"no\" from any of them would only mean it lost its copy too.  Nothing is deleted.  A key deleted during the outage, if there was one, stays\n
+1	cluster: reconcile dropped %.*s/%.*s - recovered from the WAL but no node in the fleet still has it\n
+1	cluster: reconcile fast path not taken - %s; asking the fleet about the replayed records one by one\n
+1	cluster: reconcile finished by the fast path in %llu ms - node %d replayed %llu delete(s) made since this node's snapshot began, so the %ld replayed record(s) were not asked about one by one\n
+1	cluster: reconcile has had no witness for %llds - every live peer restarted after this node went down, so none can say what was deleted meanwhile; the pass waits and this node holds its replayed records until it can finish.  Restart THIS node: its peers have been up long enough to witness that\n
+1	cluster: reconcile pass finished asking - %llu key(s) probed; any that nobody still has are dropped as their answers arrive\n
+1	cluster: reconcile stops asking - %llu key(s) still have no verdict after %d more walks: a live peer stayed silent, or was not fit to answer.  They are kept, so one the fleet deleted stays readable here\n
+1	cluster: reconcile walks again (%d of %d) - %llu key(s) got no verdict\n
+1	cluster: refused a join from %s - its identity and incarnation are a live member's at another address\n
+1	cluster: refused a keepalive from %s as node %d - %s\n
+1	cluster: refused a master keepalive from %s - node %d counting %d member(s) is out of range\n
+1	cluster: refused a type %d frame from %s - not a sender this %s node takes it from\n
+1	cluster: refusing a cluster map (%s)\n
+1	cluster: refusing a cluster map at term %u - implausible from our term %u\n
+1	cluster: refusing a cluster map from %s - it names node %d its master, and the sender is node %d\n
+1	cluster: refusing a control-state sync (%s)\n
+1	cluster: refusing to announce collection '%.*s' with op %d - not a one-name op\n
+1	cluster: rejoin - %s: stopping without a snapshot to start again from this node's own files\n
+1	cluster: rejoin - node %d has been up since before %s (%lld s before), so it holds the fleet's state: dropping the %s and copying that state whole (%u record(s)); RECOVERING until it holds it\n
+1	cluster: rejoin - node %d holds more records (%u) but is short of deletes the fleet made; node %d (%u) is copied instead\n
+1	cluster: rejoin - node %d is still the survivor that served the copy; a pass asked during it rules before this node serves\n
+1	cluster: rejoin - node %d is still the survivor that served the copy; ready\n
+1	cluster: replica apply sharded over %d threads by key hash\n
+1	cluster: replicas = %d met again by %d live members\n
+1	cluster: replicas = %d with %d live member(s): every key has at most %d copies until the fleet grows\n
+1	cluster: replication to node %d now uses its relay port %u\n
+1	cluster: republishing a change the previous master committed but never broadcast (was %u,%u)\n
+1	cluster: resync - %s: dropping every record this node stored before its absence and pulling the fleet's state (node %d holds %u record(s)); RECOVERING until it holds it\n
+1	cluster: rewrote %s from the legacy sixteen-byte form to the text form\n
+1	cluster: seed '%.40s...' is too long\n
+1	cluster: seed '%s' - want host[:port]\n
+1	cluster: seed '%s' does not resolve (%s) - keeping its last %d address(es), retrying every %d s\n
+1	cluster: seed '%s' resolves again (%d address(es))\n
+1	cluster: sent collection '%s' whole to node %d, as it asked\n
+1	cluster: state_dir %s is not a directory - refusing to start\n
+1	cluster: state_dir %s is not writable: %s - refusing to start\n
+1	cluster: state_dir %s is on tmpfs - identity and mastership term survive a daemon restart but NOT a host restart; after a reboot this node presents as new\n
+1	cluster: state_dir %s is unusable: %s - refusing to start\n
+1	cluster: state_dir is not set - identity and mastership term are EPHEMERAL, so this node presents as NEW after every restart.  Set [daemon] state_dir (the prefix's var/ is the place)\n
+1	cluster: state_dir not set - using the WAL directory %s for identity and term (set [daemon] state_dir to keep them apart)\n
+1	cluster: statistics reset by node %d - the fleet's figures count from %lld\n
+1	cluster: stepping down - a map at term %u outranks our own term %u (master is node %u)\n
+1	cluster: stepping down - node %d holds term %u and we hold %u\n
+1	cluster: streamed a bootstrap of %u record(s) to node %d (no count back; %u outside its share skipped)\n
+1	cluster: streamed a bootstrap of %u record(s) to node %d, which stored %u (%u outside its share skipped)\n
+1	cluster: taking mastership while its bootstrap pull is out - RECOVERING until it settles\n
+1	cluster: telling this node's clients that node %d %s (%s:%d, %d member(s) now)\n
+1	cluster: the bootstrap pull from node %d failed after %u record(s): %s%s\n
+1	cluster: the cluster thread has made no progress for %lld ms (last seen %s) - this node reports STALLED: replication, pulls and the control plane are not being served here, and clients are steered to other members until it moves again\n
+1	cluster: the cluster thread is moving again - stalled for %lld ms, steady for %d ms since; this node reports %s\n
+1	cluster: the fleet at %s has no master - node %d of its %d member(s), term %u, says it is electing; waiting for the new master, not founding\n
+1	cluster: the handover to node %d did not happen in %d s - this node stays master\n
+1	cluster: the master (node %d) committed the fleet to wire epoch %d, which this build does not speak (%d..%d) - this node must be upgraded; it keeps speaking %d and the fleet will refuse it\n
+1	cluster: the master at %s REFUSED this node - its identity %s is already held by a live member, so this daemon is a clone of one.  Shutting down: two nodes sharing an identity corrupt membership.  Fix: delete node-identity in the state directory (a fresh one is generated on the next start).\n
+1	cluster: the master at %s REFUSED this node - the fleet is at its member limit ([cluster] max_members, or the build's 256 peers).  Shutting down rather than founding a second cluster beside it.  Raise max_members on the fleet, or point this node at another group.\n
+1	cluster: the master at %s is holding this join - an identity like ours is still counted live there.  Waiting for it to lapse, not founding; a refusal follows if it never does\n
+1	cluster: the master at %s refused this node (reason %d).  Shutting down.\n
+1	cluster: the member list for node %d (%s) goes in %d parts - %d member(s), %d a datagram\n
+1	cluster: the operator cancels the handover\n
+1	cluster: the operator hands mastership to node %d\n
+1	cluster: the spread holder set changed - re-placing the keys whose holders moved\n
+1	cluster: the standby (node %d) has not acknowledged a control-state sync in %d ms - passing it over for %d s\n
+1	cluster: the stored identity %s does not match the one derived from this platform - a clone, or a moved image.  Taking the derived one\n
+1	cluster: this node's own loop ran %lld ms late - holding purges and elections for %lld ms while its peers' beats catch up\n
+1	cluster: wire epoch %d -> %d committed by node %d\n
+1	cluster: wire epoch %d -> %d committed here (node %d), every live member speaks it; the keepalive carries it\n
+1	cluster: wire epoch %lld committed - by %s\n
+1	cluster: yielding mastership to node %d (the higher address; it says %d members, %d live here) - re-joining\n
+1	cluster: yielding to node %d - its cluster %s is established and ours was founded moments ago; re-joining\n
+1	collection '%.*s': updrain%s %s - by %s\n
+1	collection '%.*s': upfill%s %s - by %s\n
+1	collection '%s' %s by a peer refused: %s (%llu refused so far)\n
+1	collection '%s' %s, but the collections file could not be written to the state dir - a restart may not keep the change\n
+1	collection '%s' (autoscale = warn): %llu records in %u buckets (%llu%% of the slots%s) - auto would %s it to 2^%u.  Resize it (`perfcli resize %s %u`) or let it size itself (`perfcli autoscale %s auto`)\n
+1	collection '%s' announced by a peer could not be created here (%d)\n
+1	collection '%s' comes from the cluster and has no local block - created with default sizing (buckets_log2 = %d)\n
+1	collection '%s' created by a client: 2^%d buckets, %s mode\n
+1	collection '%s' created by the fleet: 2^%d buckets\n
+1	collection '%s' dropped by a client: %lld record(s) freed\n
+1	collection '%s' keeps: %s - a restart replays its WAL (fsync %s); copies: %s\n
+1	collection '%s' keeps: ephemeral (%s) - a restart starts it empty here; copies: %s\n
+1	collection '%s' renamed to '%s' by a client\n
+1	collection '%s' renamed to '%s' by the fleet\n
+1	collection '%s': %d key name(s) held saved for the re-warm after the restart\n
+1	collection '%s': %llu records in %u buckets (%llu%% of the slots, made at 2^%d): shrinking to 2^%u%s\n
+1	collection '%s': %s answers READONLY - it is no longer the master\n
+1	collection '%s': %s did not answer CLIENT TRACKING ON BCAST in time - the tracking connection is dialled again\n
+1	collection '%s': %s is no longer the master (%s) - looking again\n
+1	collection '%s': %s is no longer the master (ROLE) - looking again\n
+1	collection '%s': %s refused broadcast tracking (%.*s) - a change another Redis client makes to a key written through here is NOT seen until the key expires.  Allow CLIENT TRACKING for the upstream user (Redis 6+)\n
+1	collection '%s': %s was written for other upstreams - not used\n
+1	collection '%s': a connection to the upstream reached another server (run_id %.12s) than the tracking connection (%.12s) - a round-robin proxy?  Its fetches are not tracked: a copy lives at most upstream_negative_ms (%d ms).  Point upstream at one server, or a backend that keeps a client on one (balance source)\n
+1	collection '%s': a peer announced op %d, which this build does not know - ignored (%llu so far)\n
+1	collection '%s': a sentinel says %s%s - asking again\n
+1	collection '%s': a shard of the Redis Cluster serves its slots in more than %d ranges - %d range(s) not mapped, their keys refused until a rebalance joins them\n
+1	collection '%s': autoscale = %s, set by a client (was %s)\n
+1	collection '%s': autoscale = %s, set by the fleet (was %s)\n
+1	collection '%s': broadcast tracking on %s - %s\n
+1	collection '%s': cannot register it\n
+1	collection '%s': cannot start a connection thread for %s - it is not used\n
+1	collection '%s': cannot start the Redis Cluster's thread\n
+1	collection '%s': cannot start the sentinels' thread\n
+1	collection '%s': cannot write %s: %s - the restart re-warms nothing\n
+1	collection '%s': failed over from %s to %s - %s is %s\n
+1	collection '%s': mode = %s ignored - no [cluster] section, running as store\n
+1	collection '%s': no room in the arena for %s:%d's copies (a table of 2^%d buckets) - it and any after it are not used; raise arena_mb\n
+1	collection '%s': nothing held to re-warm after the restart\n
+1	collection '%s': primary %s is back - it takes over from %s (serving again for %lld s)\n
+1	collection '%s': pull = 1 ignored - no [cluster] section, no peers to pull from\n
+1	collection '%s': re-warming %d key(s) held before the restart, in the background at %d keys/s\n
+1	collection '%s': re-warming %d of them in the background at %d keys/s%s\n
+1	collection '%s': read-through from %s db %d%s, %d pattern(s), %d connection(s)%s, negative %d ms, timeout %d ms, on_error %s - %s\n
+1	collection '%s': resize complete at 2^%d buckets (%llu carried, %ld left behind in the old table)\n
+1	collection '%s': resize to 2^%d buckets started by a client\n
+1	collection '%s': resize: %lu record(s) not copied into the new table - no room in the arena; the old table keeps them and the resize waits for room\n
+1	collection '%s': resized to 2^%d buckets, %llu record(s) carried; draining what the swap left behind\n
+1	collection '%s': sentinel %s:%d holds every replica of '%s' down and no other sentinel agrees - they stay until one does\n
+1	collection '%s': table creation failed\n
+1	collection '%s': the Redis Cluster - %s\n
+1	collection '%s': the drain sweep %s - %llu read, %llu taken over, %llu the fleet already had, %llu gone, %llu of a type it cannot hold, %llu too big, %llu errors, %llu other nodes' to take\n
+1	collection '%s': the drain sweep gave up - the upstream failed ten times running\n
+1	collection '%s': the drain sweep has no server for shard %d of the Redis Cluster - its keys are not swept\n
+1	collection '%s': the drain sweep starts - every key the upstream holds under %d pattern(s), read and written here where the fleet has not taken it over (at most %d keys and %d MB a second)\n
+1	collection '%s': the fleet's resize to 2^%d is held until the one running here finishes\n
+1	collection '%s': the fleet's resize to 2^%d, held while this one ran, %s (%d)\n
+1	collection '%s': the last topology - %d server(s), %d sentinel(s) - tried at the start\n
+2	collection '%s': the master %s has RedisJSON now - JSON writes are forwarded\n
+1	collection '%s': the master %s has no RedisJSON (COMMAND INFO JSON.SET) - JSON writes are refused, not forwarded; asked again every %d s\n
+1	collection '%s': the master %s refused a JSON command as unknown - JSON writes are refused until it has RedisJSON\n
+1	collection '%s': the re-warm is done - %llu fetched again, %llu already back by a read\n
+1	collection '%s': the topology names more upstreams than the %d this node holds - %s:%d and any after it are not used\n
+1	collection '%s': the tracking connection to %s was lost - the copies fetched from it are dropped\n
+1	collection '%s': the tracking had a gap - %d record(s) written through are dropped here and fetched again from the upstream when read\n
+1	collection '%s': the tracking of %s changed - its %d copy(ies) are dropped and %d re-warmed in the background\n
+1	collection '%s': the upfill sweep %s - %llu found, %llu written to the master, %llu Redis had (%llu the same, %llu the same with another expiry, %llu differently - Redis's value replaced the fleet's on every member - and %llu not compared), %llu skipped (a hash, a rate-limit or a lock record), %llu gone, %llu errors%s\n
+1	collection '%s': the upfill sweep starts - %d key(s) the fleet owned before write-through, each written to the master unless Redis has it (at most %d keys and %d MB a second)\n
+1	collection '%s': the upstream does not answer CLIENT ID - no tracking\n
+1	collection '%s': the upstream does not say which server it is (INFO server refused, or no run_id) - tracking stays off, because perfcached cannot confirm its connections reach one server: a fetched copy lives at most upstream_negative_ms (%d ms).  Allow +info for the upstream user and restart\n
+1	collection '%s': the upstream has no RESP3 - no tracking: a fetched copy lives at most upstream_negative_ms (%d ms)\n
+1	collection '%s': tracking on - %s's invalidations reach connection %lld on server %.12s\n
+1	collection '%s': upfill check %s - %llu found: %llu Redis lacks (a run writes them), %llu Redis holds the same, %llu the same with another expiry, %llu differently (a run replaces the fleet's with Redis's), %llu not compared; %llu skipped (a hash, a rate-limit or a lock record), %llu gone, %llu errors%s\n
+1	collection '%s': upfill check starts - %d key(s) the fleet owned before write-through, each read from the master and compared, nothing written (at most %d keys and %d MB a second)\n
+1	collection '%s': upfill%s: Redis %s '%s' - %s\n
+1	collection '%s': upfill%s: Redis holds '%s' with another value - %s (the fleet: %s, %zu bytes, expires %s; Redis: %s, %zu bytes, expires %s)\n
+1	collection '%s': upstream %s - %s: %s\n
+1	collection '%s': upstream %s added - %s - in the slot of %s, gone from the topology %lld s ago (%s)\n
+1	collection '%s': upstream %s added - %s\n
+1	collection '%s': upstream %s answers from another address - a proxy - so the %d replica(s) its ROLE names are shown, not used (upstream_discover = auto)\n
+1	collection '%s': upstream %s does not say it is a replica (ROLE) - not used (upstream_role = replica)\n
+1	collection '%s': upstream %s has lost its link to its master - skipped until it is back\n
+1	collection '%s': upstream %s is %s again - taken back\n
+1	collection '%s': upstream %s is a Redis Cluster node - its nodes and slots are read from it, and each key goes to its slot's shard\n
+1	collection '%s': upstream %s is a master - not used (upstream_role = replica)\n
+1	collection '%s': upstream %s is a perfcached node - not used: read-through from perfcached is off (upstream_allow_perfcached = no), as a ring of them is a fetch storm\n
+1	collection '%s': upstream %s is a sentinel - the servers it names are the collection's upstreams\n
+1	collection '%s': upstream %s is back in the topology\n
+1	collection '%s': upstream %s last heard from its master %lld ms ago, more than upstream_max_lag_ms (%d) - skipped until it catches up\n
+1	collection '%s': upstream %s left the topology - not used, its copies dropped\n
+1	collection '%s': upstream %s names %d replica(s) - shown, not used: a write-through collection reads only the upstreams its config names (upstream_discover = yes uses them)\n
+1	collection '%s': write-through has no target - %s; writes are refused until one is found\n
+1	collection '%s': write-through to the master %s\n
+1	collections file %s does not start with '%s' - refusing to guess at it\n
+1	collections file: '%s' (2^%d buckets) could not be created\n
+1	collections file: '%s' breaks the collection-name rule (%s) - kept as it is; rename it\n
+1	collections: %d created at runtime and carried across the restart from %s\n
+1	config: apply_stall_ms = %d - use 0 (off) or 1000 and up\n
+1	configuration is invalid - not starting\n
+1	could not start the %s thread: %s - refusing to start\n
+1	eager sweep: %u of %u oversized copy(ies) unconfirmed - the next sweep offers them again\n
+1	enable secret #%d is under 8 characters\n
+1	enable: %s offered %d wrong secrets within %d s - its enable is refused for %d s (%llu lockouts so far)\n
+1	event=%s col=%s suppressed=%u - over log_events_rate (%d/s) in the last tick\n
+1	event=expired col=%s key=%s door=sweep peer=-\n
+1	event=miss cause=%s col=%s key=%s door=%s peer=%s\n
+1	event=remove col=%s key=%s door=%s peer=%s\n
+1	event=store col=%s key=%s bytes=%u ttl=%u door=%s peer=%s\n
+1	failed to init the arena lock\n
+1	foreground is the only mode in this build (-D implied); run under systemd or a supervisor\n
+1	get_buf called with buf=%p buflen=%u vlen=%p\n
+1	grow_floor_pct %d is not above shrink_at_pct %d: a table widened for its leg would be shrunk again, so the leg will not widen one\n
+1	grow_floor_pct %d is not below grow_at_pct %d: the overflow leg will not widen a table\n
+1	handshake: authentication failed (principal %u)\n
+1	handshake: cluster principal refused - no cluster secret configured\n
+1	handshake: plaintext switch refused - %s\n
+1	handshake: unknown principal %u\n
+1	handshake: unsupported client version\n
+1	heap: %llu MB of connection memory freed since the last trim - malloc_trim gave back %lld MB (RSS %llu -> %llu MB)\n
+1	htable selftest FAILED: 
+1	htable selftest: %u of 200 keys in chains\n
+1	htable selftest: PASS (16 buckets, overflow exercised, versionless bump verified)\n
+1	htable selftest: growth %u->%u buckets (%u splits), all 1000 keys intact\n
+1	http connection from %s refused: not in http_allow%s\n
+1	http listener on %s:%d - %d allow-list entr%s, token %s (/stats, /members, /clients, /metrics, /health)\n
+1	http: %s asks more than http_rate = %d a second - answered 429 (%llu so far; at most one line in 10 s)\n
+1	huge-page arena reservation of %lu MB failed; falling back to shm_malloc (4K)\n
+1	huge-page arena: %lu MB reserved on %s, %lu MB committed (%lu MB pinned from swapping); the rest commits by 2 MB group as records arrive\n
+1	huge_pages = off: the kernel refused PR_SET_THP_DISABLE (%s) - the arena asks for no huge pages, but THP may still fold it\n
+1	hugetlb pool empty: a punched-out 2 MB group cannot be re-committed (%lu refused so far).  The write goes to the 4K overflow or is refused at the ceiling - it is NOT faulted blind, that would be a SIGBUS.  Raise vm.nr_hugepages or stop the pool's other consumer.\n
+1	io = io_uring, but this host cannot run it - the workers use epoll: %s\n
+1	io: epoll (io = epoll) - io_uring is not usable on this host either: %s\n
+1	io: epoll (io = epoll) - io_uring is usable on this host (%s)\n
+1	io: epoll - io_uring (the default) is not usable here: %s\n
+1	io: io_uring (%s; %u KB of receive buffers a worker; ring flags 0x%x)\n
+1	io: this kernel counts the workers' waits for the network as iowait (no opt-out before 6.15) - iowait and PSI io pressure read high; it is not disk I/O\n
+1	link: %s has %d receive queue(s) for %d workers - what this host receives is handled on that many CPUs; give it one a core (ethtool -L %s combined <N>, or the VM NIC's multiqueue), PRODUCTION.md section 7\n
+1	link: %s, %d Mb/s\n
+1	link: %s, speed unknown - its traffic is counted, not judged ([daemon] link_speed_mbps sets it)\n
+1	link: all %d interrupts of %s land on one CPU - run irqbalance or spread them, PRODUCTION.md section 7\n
+1	link: not watched - %s\n
+1	link: now %s, %d Mb/s\n
+1	log limit: %llu more '%s' line(s) about %s held back since the last one\n
+1	log limit: %llu network-driven line(s) held back - more than %d a minute\n
+1	mail: %s\n
+1	mail: '%s' not sent - %s\n
+1	mail: alerts go to %d recipient(s) through %s%s%s\n
+1	mail: cannot start the sender thread\n
+1	mail: libcurl would not initialise\n
+1	max_clients %d is more idle connections than this node's memory holds (~%ld): the memory guard (memory_floor) will refuse before the limit is reached\n
+1	max_clients %d needs %ld descriptors and the limit is %ld: running with max_clients %ld\n
+1	memory backing IN USE: OpenSIPS shared memory (shm_malloc), cachedb_perf's own slot allocator with reclaim (keep %d drained chunks per class, pages back to shm after %d s quiet / %d s cool-off%s) - NOT a separate reservation; counted in core's own shmem: stats. Set arena_hugepage_mb to reserve a dedicated arena.\n
+1	memory backing IN USE: a dedicated arena managed by HG_MALLOC - %lu MB committed, can grow to %lu MB%s; see hg_stats 'cachedb_perf'\n
+1	memory backing IN USE: a separate %d MB reservation, OUTSIDE OpenSIPS shared memory (arena_hugepage_mb), cachedb_perf's own slot allocator with reclaim (keep %d drained chunks per class, give back after %d s quiet / %d s cool-off%s)\n
+1	memory backing IN USE: the core HG_MALLOC shm arena - every cache cell is an HG slab cell (classes, per-process caches, GC and re-typing, growth and maintenance are HG's); counted in core's shmem: stats%s\n
+1	memory: %lu MB of the arena locked in RAM (pin = require)\n
+1	memory: TEST HOOK - /proc/meminfo read from %s\n
+1	memory: TEST HOOK - /proc/self/cgroup read from %s\n
+1	memory: TEST HOOK - arena taken as %s, %lu MB reserved, %lu MB committed, overcommit %ld\n
+1	memory: TEST HOOK - cgroup root is %s\n
+1	memory: a %llu MB hugetlb pool (%llu MB free) is outside that limit; the arena %s\n
+1	memory: limit %llu MB (%s) - the client guard is OFF (memory_floor = off): nothing refuses a connection before memory runs out\n
+1	memory: limit %llu MB (%s), %llu MB available; new connections are refused once less than the floor %llu MB (memory_floor %s) stays free beyond the arena's uncommitted %llu MB - room now for ~%lld connections\n
+1	memory: no memory limit could be read (no %s, no limited cgroup) - the client guard is off and max_clients counts descriptors only\n
+1	memory: probed tier = %s (hugetlb %lukB, thp %lukB)\n
+1	memory: the %s limit of %llu MB cannot hold this node - the floor %llu MB, the arena %llu MB and the process base %llu MB need %llu MB: refusing to start (lower [memory] arena_mb or memory_floor, or raise the limit)\n
+1	memory: the %s limit of %llu MB leaves room for ~%ld idle connections beyond the floor, the arena and the process base - the guard will refuse clients early\n
+1	memory: the WAL buffers (%llu MB) are locked with the arena\n
+1	memory: the WAL buffers (%llu MB) could not be locked (%s; RLIMIT_MEMLOCK %lu MB) and the arena is on hugetlb pages, which cannot be unlocked: the arena is unswappable and the WAL buffers are not.  Raise the limit, or set pin = require to refuse instead.\n
+1	memory: the WAL buffers (%llu MB) could not be locked (%s; RLIMIT_MEMLOCK %lu MB), so the arena is unlocked too - the node runs swappable as a whole rather than half pinned.  Raise the limit to lock both, or set pin = require to refuse instead.\n
+1	memory: the limit %llu MB leaves nothing for clients after the floor %llu MB, the arena ceiling %llu MB and the process base %llu MB - lower [memory] arena_mb or memory_floor\n
+1	memory_backing '%s' is not auto|core|own-hg|own\n
+1	memory_backing=core: the shm allocator is not HG_MALLOC\n
+1	memory_backing=own-hg: no HG_MALLOC arena available (not an HG_MALLOC build, or the reservation failed)\n
+1	metrics connection idle %us without a complete request - closing\n
+1	mlock of a 2 MB arena group failed (%s): the groups committed from now on are unpinned\n
+1	mlock of the %zu MB arena failed (%s): continuing unpinned (swappable). If running under systemd, add LimitMEMLOCK=infinity to the unit.\n
+1	native door %s: authenticated, not encrypted ([listen] encrypt = yes encrypts it)\n
+1	native door %s:%d: authenticated, not encrypted - its traffic can be read and altered on the network ([listen] encrypt = yes encrypts it)\n
+1	net: IPv6 is not usable on this host - %s: the listeners and every name resolved are IPv4 only (no AAAA query goes out)\n
+1	no memory for the watermarks\n
+1	no more arena memory for a %lu byte region\n
+1	no more memory for a chunk (class %d) - %lu allocation(s) refused so far\n
+1	no more pkg memory for a %u byte value\n
+1	no more pkg memory for the copy-out scratch\n
+1	no more pkg memory for the scan buffers\n
+2	no more pkg memory for the walk buffers\n
+2	no more pkg memory\n
+1	no more shm memory for a %lu byte page\n
+1	no more shm memory for a %lu byte region\n
+1	no more shm memory for a page descriptor\n
+1	no more shm memory for the commit map\n
+1	no more shm memory for the region maps\n
+1	no more shm memory for the slot bitmaps\n
+1	no more shm memory\n
+1	node state -> FAILED: %s - still answering reads, refusing writes until the storage or the [wal] sizing is fixed and the node is restarted\n
+1	noise selftest: Argon2id not deterministic\n
+1	noise selftest: RFC5869 PRK mismatch\n
+1	noise selftest: c->s transport\n
+1	noise selftest: msg1 failed\n
+1	noise selftest: msg1 write failed\n
+1	noise selftest: msg2 failed\n
+1	noise selftest: msg2 write failed\n
+1	noise selftest: s->c transport\n
+1	noise selftest: second derivation failed\n
+1	noise selftest: tamper leg could not write msg1\n
+1	noise selftest: tampered msg1 accepted\n
+1	noise selftest: wrong PSK accepted\n
+1	noise selftest: wrong-PSK leg could not write msg1\n
+1	observability init failed\n
+1	only %d of %d workers have opened their listeners after %d ms - going on\n
+1	out of memory for the reloadable settings\n
+1	out of memory\n
+1	perfcached ready: %d workers, %d collections, %d listeners, arena %s\n
+1	perfcached: clean shutdown\n
+1	perfcached: stopped because a worker left its loop (exit 1: a supervisor restarts it)\n
+1	perfcached: stopped to start again from its own files (exit 75: a supervisor restarts it)\n
+1	perfcached: stopping - taking the shutdown snapshot\n
+1	perfcached: stopping WITHOUT the shutdown snapshot - a copy of the fleet's state did not finish, so the files keep what this node held before it\n
+1	perfcached: the shutdown snapshot FAILED - the WAL still holds everything this node wrote, but it will come back without the copies it held for its peers\n
+1	perfd url: seed %s answers again\n
+1	perfd url: seed %s failed: %s\n
+1	pub/sub: UDP pushes leave from %s:%d/udp\n
+1	pub/sub: UDP pushes to %s pruned (%s) - the connection's subscriptions are dropped\n
+1	pub/sub: cannot bind %s:%d/udp (%s) - no UDP pushes from this door\n
+1	pub/sub: out of memory for its tables\n
+1	pubsub_udp: the stream key travels on a plaintext connection - open the handle with encrypt = 1 to keep the datagrams private\n
+1	query: %s %s %s%s %s%s %s %llu us%s\n
+1	query: %u line(s) suppressed this second (cap %d/s - use sampled:N)\n
+1	query_log is on but log_level is below info: the lines go through LM_INFO and will not appear - set log_level = info while it is on\n
+1	rdb: %s exists - a dead snapshot's temp under this pid; removing it\n
+1	rdb: cannot create %s (%s)\n
+1	rdb: cannot remove the dead snapshot temp %s (%s)\n
+1	rdb: checkpoint engine failed to init - refusing to run with the durability the config promised silently absent\n
+1	rdb: close failed (%s)\n
+1	rdb: enabled - %d trigger rule(s), writer budget %.0f MB/s\n
+1	rdb: removed %d temp file(s) left by snapshot(s) that did not finish\n
+1	rdb: rename failed (%s)\n
+1	rdb: snapshot %ld records, %llu bytes, %lld ms, wal marker %llu\n
+1	rdb: the snapshot was written but its directory entry could not be made durable (%s %s: %s) - NOT published: the WAL keeps every segment past marker %llu\n
+1	rdb: the watermarks for marker %llu could not be written beside the snapshot (%s) - a restart counts its deletes from the WAL alone\n
+1	rdb: write failed (%s)\n
+1	rebalancer: %s, %u oversized record(s) dropped to misses\n
+1	rebalancer: %u record(s) unconfirmed across %u datagram(s) after re-sending each up to %d times (receiver slow or unreachable) - stubs stand, the keys read as misses\n
+1	reclaim_keep / reclaim_quiet_s / reclaim_cooloff_s must not be negative\n
+1	recover: %ld WAL record(s) of a type this build does not know (first: %d) lie under the snapshot's marker - the snapshot holds what they did\n
+1	recover: %ld WAL record(s) of type %d, unknown to this build, were SKIPPED ([wal] unknown_records = skip)\n
+1	recover: %ld snapshot and %ld WAL record(s) of cache collections (durable = no) not loaded - they start empty\n
+1	recover: %s/
+1	recover: could not keep the unreadable snapshot aside (%s)\n
+1	recover: rdb %s (%ld records, %ld expired, %ld orphaned), wal replay %ld applied / %ld below marker / %ld skipped / %ld older than what they met (stop: %s), lamport resumed at %llu\n
+1	recover: the WAL in %s holds %ld record(s) of type %d, which this build does not know - written by a NEWER build.  Refusing to start rather than drop them: run the newer build, or set [wal] unknown_records = skip to start without them\n
+1	recover: the snapshot in %s is format %u - written by a NEWER build (this one reads formats 1 to %u).  Refusing to start: from the WAL alone this node would lose every replica the snapshot holds.  Run the newer build, or move the snapshot aside if losing them is meant\n
+1	recover: the snapshot in %s is missing pieces or corrupt - starting from the WAL alone\n
+1	recover: the unreadable snapshot is kept as %s\n
+1	recover: watermarks - %d numbering space(s) restored from the snapshot's, %ld numbered delete(s) counted from the WAL\n
+1	recovery failed\n
+1	resp: %d DB index(es) mapped at runtime override resp_collections - perfcli maps lists them\n
+1	resp: %d map changes inside one worker turn - an old map string is kept, not freed\n
+1	resp: DB index %ld mapped to collection '%s' by the fleet (was '%s')\n
+1	resp: DB index %ld unmapped by the fleet (was '%s'): it answers as resp_collections maps it\n
+1	resp: DB index %lld mapped to collection '%s' by %s (was '%s')\n
+1	resp: DB index %lld unmapped by %s (was '%s'): it answers as resp_collections maps it\n
+1	resp: out of memory building the RESP collection map\n
+1	resp: the runtime map could not be written to the state dir - it holds until a restart\n
+1	respmap file %s cannot be read: %s\n
+1	respmap file %s does not start with '%s' - refusing to guess at it\n
+1	shrink_at_pct %d is not below grow_at_pct %d: shrinking at half of it instead\n
+1	statistics reset: the %d-day schedule - /stats and the page count from here (/metrics is never reset)\n
+1	statistics reset; %lu entries live\n
+1	stats reset%s by %s\n
+1	storage identity: %s does not resolve\n
+1	store: PERFCACHED_TEST_HOT_HALF_S=%d - the hot-key counts halve every %d s, not %d (a test setting)\n
+1	table ready: %u buckets in %u segments\n
+1	test: start-up holds %lu ms before the threads (PERFCACHED_TEST_START_HOLD_MS)\n
+1	test: the door counters start at %s (PERFCACHED_TEST_DOOR_START)\n
+1	the HTTP token travels in the clear on a plaintext listener off loopback - give that listener tls (http = <addr:port> tls)\n
+1	the RESP AUTH password travels in the clear on a plaintext listener off loopback - give that listener tls (resp = <addr:port> tls)\n
+1	the cluster secret is under 8 characters\n
+1	the huge-page pool reported the %zu MB initial commit as populated but the pages are not resident - the tier is refused rather than trusted, because the first write to an unbacked huge page is a SIGBUS, not an error return\n
+1	the post-recovery checkpoint failed - refusing to risk the replay window\n
+1	the resp password is under 8 characters and crosses the wire in the clear\n
+1	throttling client %s: %u MB of replies unread - its further requests wait until they drain\n
+1	unix socket path too long\n
+1	unknown command '%s' (%s) from %s%s%s%s - first sighting on this node\n
+1	unknown commands: %d distinct names logged, further first sightings are counted in /stats but not logged\n
+1	upgrade: a member's build %s (%s) not staged here: %s\n
+1	upgrade: a member's build %s refused here: %s\n
+1	upgrade: a member's build %s: %s\n
+1	upgrade: an upload of %s did not match its sha256 - refused\n
+1	upgrade: an upload of %s is signed by %s - refused\n
+1	upgrade: asked the helper to install %s (%s), request %s%s\n
+1	upgrade: asked the helper to revert to %s, request %s%s\n
+1	upgrade: cannot create %s (%s) - no node file, so no upgrade helper can drive this node\n
+1	upgrade: cannot write %s (%s) - an upgrade helper will not see this node ready\n
+1	upgrade: member %s asked this node to install %s - refused: %s\n
+1	upgrade: member %s staged the build\n
+1	upgrade: member %s: %s\n
+1	upgrade: node %d asks this node to install a staged build\n
+1	upgrade: revert to %s requested (%s) by %s\n
+1	upgrade: staged %s as %s, signed by %s\n
+1	upgrade: staged %s no longer verifies - not requested\n
+1	upgrade: staging %s (%lld bytes, %s) as upload %s\n
+1	upstream %s: AUTH refused by %s%s\n
+1	upstream %s: SELECT %d refused by %s%s\n
+1	upstream: PERFCACHED_TEST_BARE_GAP_US=%d - a read waits %d us between a missed record and its mark (a test setting)\n
+1	upstream: PERFCACHED_TEST_GATE_DELAY_US=%d - every read the gate lets through waits %d us before it reads (a test setting)\n
+1	upstream: PERFCACHED_TEST_INV_GAP_US=%d - an invalidation waits %d us between a mark and its record (a test setting)\n
+1	upstream: PERFCACHED_TEST_LOST_OFF - a read that lost its key answers what it read (a test setting)\n
+1	upstream: [collection %s] %s\n
+1	upstream: [collection %s] read-through needs a store, eager, shard or spread collection (not proxy)\n
+1	upstream: [collection %s] upstream = %s: not 
+1	upstream: [collection %s] upstream_prefixes: empty, or more than %d patterns\n
+1	upstream: cannot start a connection thread for '%s'\n
+1	upstream: cannot start the pass reader for '%s'\n
+1	upstream: cannot start the tracking thread for '%s'\n
+1	upstream: cannot start the writer for '%s'\n
+1	upstream: cannot wake worker %d: %s\n
+1	upstream: collection '%s' does not exist\n
+1	upstream: more than %d read-through collections\n
+1	upstream: no memory for '%s''s shadow table\n
+1	upstream: no memory to hold a connection\n
+1	upstream: no memory to post a completion - a client connection stays held\n
+1	upstream: the companion '%s' does not exist\n
+1	wal dir %s is unusable\n
+1	wal init failed: no memory for the ring table\n
+1	wal init failed\n
+1	wal probe: I/O failed on %s (%s)\n
+1	wal probe: cannot create a file in %s (%s)\n
+1	wal: %d heals in the last %d minutes - healing has become routine: the write rate outruns this node's log (largest ring %u KB, fsync %s), and every heal costs a full snapshot and a spell of refused writes.  Raise [wal] ring_kb, give the log a faster disk, or spread the writes over more nodes\n
+1	wal: %d ring(s) of %d KB for the threads that write, %d of %d KB for the rest\n
+1	wal: %d segment span(s) left open by a stop without a shutdown - closed at seq %llu, the last the replay read\n
+1	wal: %s failed (%s) - marking this node FAILED.  The durable watermark stays at seq %llu: %llu record(s) after it were acknowledged and may not be on the device.  The sync is NOT retried - after a refusal the kernel drops the dirty pages, so a retry that succeeds proves nothing.  The node stays a member and goes on answering reads, refuses writes, and stays FAILED until the storage is fixed and it is restarted.\n
+1	wal: %s has %lld MB free but this configuration needs %lld MB (%d x %d MB of segments to provision, plus 10%% for the snapshot beside them).  Refusing to start rather than filling the filesystem: lower [wal] segments or segment_mb, or give the WAL its own volume.\n
+1	wal: CONTROL is torn - treating every segment as un-snapshotted (the safe direction)\n
+1	wal: CONTROL sync failed (%s) - the recycling rule may not be enforced after the next restart; the next rotation writes it again\n
+1	wal: CONTROL write failed (%s) - the recycling rule will not be enforced after the next restart\n
+1	wal: DROPPED %llu acknowledged write(s) (%llu total) - the ring filled faster than it could be drained, so these records were answered OK to the client and are NOT in the WAL.  They will be missing after a restart.  Raise [wal] ring_kb, or move to fsync = everysec.\n
+1	wal: FULL - no free segment: overwriting segment %d (seqs %llu..%llu, NEWER than the last completed snapshot marker %llu); those records are no longer replayable, so this node %s.  Increase segments/segment_mb, or snapshot more often (a snapshot was just requested)\n
+1	wal: FULL at startup - segment %d still holds seqs %llu..%llu, NEWER than the last completed snapshot marker %llu; activating it makes them unreplayable.  Increase segments/segment_mb, or snapshot more often\n
+1	wal: a snapshot freed a segment - writes flow again after %lld ms of waiting\n
+1	wal: acknowledged writes were lost from the log (%llu so far) - HEALING: refusing writes, serving reads, and taking a snapshot that makes them durable again; the node returns to service by itself when it lands\n
+1	wal: active in %s - %d x %d MB segments, generation %u, fsync %s; the ring follows the load from %d to %d segment(s)\n
+1	wal: an fsync has been stuck for %llds - storage is stalled\n
+1	wal: cannot activate a segment\n
+1	wal: cannot move %s onto %s (%s) - the log keeps its %d segments\n
+1	wal: cannot open %s (%s) - the recycling rule will not survive a restart\n
+1	wal: cannot provision %s (%s)\n
+1	wal: cannot retire %s (%s)\n
+1	wal: cannot sync %s after retiring a segment (%s)\n
+1	wal: close to FULL - only %d of %d segments are free (records above snapshot marker %llu are not reclaimable); requesting a snapshot now\n
+1	wal: could not add segment %d (%s) - the log stays at %d segment(s); trying again in a minute\n
+1	wal: crc32c %s\n
+1	wal: dropped %llu acknowledged write(s) - marking this node FAILED.  It stays a member and goes on answering reads, but refuses writes and no client will select it for new work, and it stays FAILED until restarted.  Raise [wal] ring_kb, or move to fsync = everysec.\n
+1	wal: filling faster than a snapshot can keep up - %d free segment(s) last about %.1f s at the current rate, and the last snapshot took %.1f s; requesting one now, and again at every rotation while this holds\n
+1	wal: fsync = always but this device measures %s-class (%s).  Every drained batch pays an fdatasync; sustained writes above ~%lld/s will outrun it.\n
+1	wal: fsync = always on %lldus-p99 storage - ring %d -> %d KB per writer so the pump's fsync window cannot overflow it (set [wal] ring_kb to override)\n
+1	wal: fsync = always with no probe - the ring depth CANNOT be sized for this device.  If fdatasync here takes milliseconds the ring will overflow under load and dropped records are acknowledged writes that will be missing after a restart.  Set [wal] probe = auto, or raise ring_kb.\n
+1	wal: fsync is costing %lluus recently over %llu calls (worst %lluus), but the startup probe measured p50 %lldus - it sampled a burst that a write-back cache absorbed, so any fsync policy chosen from it is optimistic by ~%llux.  Re-check with fio, or set the disk cache mode to none.\n
+1	wal: fsync=%s configured but the probe recommends %s on this device\n
+1	wal: grew to %d segments of %lld MB (%lld MB) - %d were free; the cap is %d\n
+1	wal: healed after %lld ms - the snapshot that began after the last loss is published, every acknowledged write is durable again; back in service (%llu heal(s) so far)\n
+1	wal: no free segment - every one holds records no snapshot has covered yet, so writes wait for the snapshot now being taken instead of overwriting (on_full = wait).  Increase segments/segment_mb if this repeats\n
+1	wal: provisioning segment %d (%d MB, zero-write)\n
+1	wal: recycling segment %d for generation %u (wal-only mode: the replay window IS the ring)\n
+1	wal: removed %s - a segment whose provisioning was cut short\n
+1	wal: retired a segment - the log is back to %d segment(s) (the floor is %d) after a quiet spell\n
+1	wal: ring_kb = %d holds %ld KB, less than one maximum record (%ld KB) - a write larger than about %ld KB is acknowledged and then dropped from the log\n
+1	wal: shutdown - %llu records, %llu bytes, %llu dropped, %llu late\n
+1	wal: snapshots cannot keep ahead of the WAL - the last took %.1f s, and the whole ring (%d segments) fills in %.1f s at the current rate, so the ring fills before any snapshot can land: %s until the WAL holds more ([wal] segments or segment_mb), snapshots write faster (rdb_mb_s), or the offered write load falls\n
+1	wal: the heal's snapshot failed - the lost writes cannot be made durable; the node goes FAILED\n
+1	wal: the log is running short (%d of %d segments free) but %s has %lld MB free - not growing it; free space, or raise segments, segment_mb or the snapshot rate\n
+1	wal: the rename of '%s' to '%s' is not synced - a crash before it is may lose what the last snapshot holds under '%s'\n
+1	wal: the shutdown sync failed - records after seq %llu may not be on the device\n
+1	wal: waited %d s for a snapshot to free a segment and none did - overwriting, as on_full = heal would\n
+1	worker %d: epoll_wait: %s - the worker stops, and the daemon with it\n
+1	worker %d: io_uring_enter: %s - the worker stops, and the daemon with it\n
+1	worker %d: its io_uring ring did not come up (%s) - this worker uses epoll\n

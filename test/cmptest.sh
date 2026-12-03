@@ -268,8 +268,8 @@ if [ -z "$OLD" ]; then
 	mkdir -p "$D/t"
 	tar -cf - --exclude=./.git --exclude='*.o' --exclude='*.a' . 2>/dev/null |
 		(cd "$D/t" && tar -xf -) || { bad "cannot copy the tree"; exit 1; }
-	sed -i 's/} else if (op >= 6 \&\& op <= 9) {/} else if (0) {/' "$D/t/src/cluster.c"
-	grep -q '} else if (0) {' "$D/t/src/cluster.c" || { bad "the variant still has the owner's branch"; exit 1; }
+	sed -i 's/} else if (op >= 6 \&\& op <= 9) {/} else if (0) {/' "$D/t/src/clfwdh.c"
+	grep -q '} else if (0) {' "$D/t/src/clfwdh.c" || { bad "the variant still has the owner's branch"; exit 1; }
 	if make -C "$D/t" -j"$(nproc 2>/dev/null || echo 4)" perfcached > "$D/build.old.log" 2>&1; then
 		OLD="$D/t/perfcached"
 	else

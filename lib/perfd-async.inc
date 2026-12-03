@@ -249,6 +249,14 @@ static int call_add(perfd_t *p, unsigned long long id, perfd_reply_cb cb,
 	return 0;
 }
 
+/* the outermost library call that ran callbacks frees a handle perfd_free was called on meanwhile */
+static int disp_leave(perfd_t *p, int rc)
+{
+	if (--p->disp == 0 && p->free_req)
+		free_now(p);
+	return rc;
+}
+
 /* arrival order, not request order: a slow KEYS must not hold up the gets behind it.
  * A perfd_submit() caller (render) gets the reply tree as NUL-terminated JSON. */
 static void call_fire(perfd_t *p, unsigned long long id, char *result,
@@ -288,7 +296,7 @@ static void call_fire(perfd_t *p, unsigned long long id, char *result,
  * never silently loses a request it issued */
 static void call_fail_all(perfd_t *p, const char *why)
 {
-	while (p->ncalls) {
+	while (p->ncalls && !p->free_req) {
 		struct pd_call c = p->calls[--p->ncalls];
 
 		if (c.cb)
@@ -305,11 +313,11 @@ static int hs_build_msg1(perfd_t *p)
 	size_t mlen = 0;
 
 	if (psk_for(p->sec[p->hs_sec], psk) != 0)
-		return errk(p, PERFD_E_AUTH, "key derivation failed");
+		return errk(p, PERFD_E_NOMEM, "key derivation failed");
 	pc_hs_init_initiator(&p->hs, prologue, 1);
 	if (pc_hs_write_msg1(&p->hs, psk, ver, p->want_enc ? 1 : 2, msg + 3, &mlen) != 0) {
 		sodium_memzero(psk, sizeof psk);
-		return errk(p, PERFD_E_AUTH, "handshake build failed");
+		return errk(p, PERFD_E_NOMEM, "handshake build failed");
 	}
 	sodium_memzero(psk, sizeof psk);
 	msg[0] = (uint8_t)(1 + mlen);
@@ -334,6 +342,16 @@ static int hs_take_msg2(perfd_t *p)
 
 	if (p->cinlen < 2)
 		return 0;
+	if (p->cin[0] == '-' && p->cin[1] == 'E') {
+		char why[128];
+
+		if (!memchr(p->cin, '\n', p->cinlen) && p->cinlen < sizeof why)
+			return 0;              /* the rest of the line, or the close */
+		if (hs_refusal((const uint8_t *)p->cin, p->cinlen, why, sizeof why)) {
+			p->poisoned = 1;
+			return errk(p, PERFD_E_REFUSED, "refused by the node: %s", why);
+		}
+	}
 	cl = (size_t)(unsigned char)p->cin[0] |
 		((size_t)(unsigned char)p->cin[1] << 8);
 	if (cl == 0 || cl > sizeof m2) {
@@ -472,9 +490,10 @@ static int submit_framed(perfd_t *p, perfd_reply_cb cb, void *ctx,
 		return 0;              /* batched; goes out on write-readiness */
 	if (wbuf_push(p) < 0) {
 		p->ncalls--;
-		call_fail_all(p, p->err);
 		p->st = PERFD_ST_FAILED;
-		return -1;
+		p->disp++;
+		call_fail_all(p, p->err);
+		return disp_leave(p, -1);
 	}
 	return 0;
 }
@@ -531,7 +550,7 @@ int perfd_submit_kv(perfd_t *p, int verb, const char *col, const char *key,
 
 /* NOT perfd_flush, which is the SYNC path's (p->q, send_bytes); this
  * pushes the async write buffer */
-int perfd_push(perfd_t *p)
+static int perfd_push_in(perfd_t *p)
 {
 	if (!p->async)
 		return errk(p, PERFD_E_STATE, "not an async handle");
@@ -550,7 +569,7 @@ int perfd_push(perfd_t *p)
 	return 0;
 }
 
-int perfd_write_ready(perfd_t *p)
+static int perfd_write_ready_in(perfd_t *p)
 {
 	if (!p->async)
 		return errk(p, PERFD_E_STATE, "not an async handle");
@@ -593,7 +612,7 @@ int perfd_write_ready(perfd_t *p)
 	return 0;
 }
 
-int perfd_read_ready(perfd_t *p)
+static int perfd_read_ready_in(perfd_t *p)
 {
 	int rc;
 
@@ -606,7 +625,12 @@ int perfd_read_ready(perfd_t *p)
 	}
 	if (cin_pull(p) < 0) {
 		/* a node drops a msg1 its secrets cannot open, as the blocking dial reads it too */
-		if (p->hs_stage == PD_HS_WAIT && p->err_kind == PERFD_E_TRANSPORT)
+		char why[128];
+
+		if (p->hs_stage == PD_HS_WAIT && p->err_kind == PERFD_E_TRANSPORT &&
+		    hs_refusal((const uint8_t *)p->cin, p->cinlen, why, sizeof why))
+			errk(p, PERFD_E_REFUSED, "refused by the node: %s", why);
+		else if (p->hs_stage == PD_HS_WAIT && p->err_kind == PERFD_E_TRANSPORT)
 			errk(p, PERFD_E_AUTH, "handshake refused with secrets[%d] (wrong or retired?) - "
 				"dial again from the next", p->hs_sec);
 		p->st = PERFD_ST_FAILED;
@@ -626,6 +650,8 @@ int perfd_read_ready(perfd_t *p)
 	if (p->hs_stage != PD_HS_DONE)
 		return 0;
 	if (cin_drain(p) != 0) {
+		if (p->free_req)
+			return 0;
 		p->st = PERFD_ST_FAILED;
 		call_fail_all(p, p->err);
 		return -1;
@@ -652,7 +678,27 @@ int perfd_read_ready(perfd_t *p)
 			return -1;
 		}
 		call_fire(p, got, result, rlen, result ? NULL : ebuf);
+		if (p->free_req)
+			return 0;
 	}
 	learn_members_async(p);        /* due at refresh_ms, or now after a push counted another fleet */
 	return 0;
+}
+
+int perfd_push(perfd_t *p)
+{
+	p->disp++;
+	return disp_leave(p, perfd_push_in(p));
+}
+
+int perfd_write_ready(perfd_t *p)
+{
+	p->disp++;
+	return disp_leave(p, perfd_write_ready_in(p));
+}
+
+int perfd_read_ready(perfd_t *p)
+{
+	p->disp++;
+	return disp_leave(p, perfd_read_ready_in(p));
 }

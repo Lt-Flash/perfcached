@@ -388,7 +388,7 @@ const char pc_status_page[] =
 	"<div id=fleet class=\"fleet cf\"></div>\n"
 	/* under the dashboard tool, the fleet in one table: each member's version, install
 	 * mode, staged builds and its collections' entries (the tool's /fleet) */
-	"<div id=fleetwrap hidden><div class=scroll><table class=coltab id=fleettab></table></div></div>\n"
+	"<div id=fleetwrap hidden><div id=fleetsplit></div><div class=scroll><table class=coltab id=fleettab></table></div></div>\n"
 	/* a build staged on the selected member from the page -
 	 * the file is posted whole, the daemon verifies and keeps it */
 	"<div id=stagewrap class=upw hidden><span class=uk>stage a build</span> on <b id=stagenode></b>: <input type=file id=stagefile> version <input id=stagever size=12 placeholder=\"0.7.0\"> signature <input id=stagesig size=22 placeholder=\"128 hex, optional\"> <button id=stagebtn class=btn>stage</button> <span id=stagemsg class=upn></span></div>\n"
@@ -466,7 +466,10 @@ const char pc_status_page[] =
 	"var CMDSORT='slow',CMDROWS=null,SLN=0,ALN=0,HKN=0;\n"
 	/* the dashboard's /fleet: every member's collections (FLM), the merged sketches' distinct keys
 	 * (FLD), this node's fleet figure and basis per collection (COLF, COLB), open rows (COLOPEN) */
-	"var FLM=null,FLD=null,COLF={},COLB={},COLOPEN={};\n"
+	"var FLM=null,FLD=null,COLF={},COLB={},COLOPEN={},SELFTAG=null;\n"
+	/* a member card's build tag: its own /stats for this node, the dashboard's fleet list for the rest
+	 * (the membership wire carries version and rev only) */
+	"function ntag(d){if(d.self)return SELFTAG;for(var i=0;FLM&&i<FLM.length;i++)if(FLM[i].node===d.node)return FLM[i].build_tag||null;return null;}\n"
 	/* the plane's order is decided once and kept until the SET of cells or the plane's width
 	 * changes, so a card crossing a height step does not move.  Pure, for the page rig. */
 	"var PORD=null,PW=-1;\n"
@@ -495,6 +498,9 @@ const char pc_status_page[] =
 	 * so a value is safe in either attribute quoting (xsstest stores hostile keys) */
 	"function esc(s){return String(s).replace(/[&<>\"']/g,function(c){\n"
 	"return {\"&\":\"&amp;\",\"<\":\"&lt;\",\">\":\"&gt;\",\"\\\"\":\"&quot;\",\"'\":\"&#39;\"}[c];});}\n"
+	/* the build as the operator names it: its tag whole (0.7.5.2-rc18, a fix build's suffix), else the version */
+	"function vtag(v,t){if(!t)return v||\"\";t=String(t);if(t.charAt(0)===\"v\"&&/^v[0-9]/.test(t))t=t.substring(1);\n"
+	"return v&&t.indexOf(v)!==0?v+\" (\"+t+\")\":t;}\n"
 	/* numbers grouped the SI way (a narrow no-break space, from five digits), never by locale:
 	 * "10,134" or "10.134" both read as ten point something */
 	/* RED when the mode blocks growth and the table has too many keys (past grow_at_pct, or
@@ -817,7 +823,7 @@ const char pc_status_page[] =
 	"'<span class=\"st '+(st===\"ready\"?\"ready\":st===\"failed\"?\"failed\":st===\"gone\"?(gr===\"silent\"?\"lost\":\"goner\"):\"attn\")+'\">'+(st===\"gone\"?(gr===\"silent\"?\"silent\":gr===\"forgotten\"?\"dropped\":\"left\"):esc(st))+\n"
 	"'</span><span class=\"role '+role+'\">'+role+'</span></span></div>'+\n"
 	/* the build it runs, beside its address (absent from older builds) */
-	"(d.version?'<div class=addr>v'+esc(d.version)+(d.rev?' ('+esc(d.rev)+')':'')+(d.wire_epochs?' \u00b7 wire '+esc(d.wire_epochs[1]):'')+'</div>':'')+\n"
+	"(d.version?'<div class=addr>v'+esc(vtag(d.version,ntag(d)))+(d.rev?' ('+esc(d.rev)+')':'')+(d.wire_epochs?' \u00b7 wire '+esc(d.wire_epochs[1]):'')+'</div>':'')+\n"
 	"'<div class=addr>'+esc(d.addr)+'</div>'+\n"
 	"'<div class=addr>'+(d.gone_s>=0?'left '+dur(d.gone_s)+' ago':'up '+(d.uptime_s>=0?dur(d.uptime_s):\"\\u2014\"))+'</div>'+\n"
 	"'<div class=hl><span>headroom</span><span class=pct>'+(hp===null?\"-\":hp+\"%\")+'</span></div>'+\n"
@@ -835,7 +841,7 @@ const char pc_status_page[] =
 	"(old?'<div class=why style=\"color:var(--warn)\">runs v'+esc(d.version)+' - the newest in the fleet is v'+esc(vmax)+'</div>':\"\")+\n"
 	"(d.self?'<span class=you>this node</span></div>':\"</a>\");}\n"
 	"el.innerHTML=o;drawHal(m);}\n"
-	"function drawStats(s){\n"
+	"function drawStats(s){SELFTAG=s.build_tag||null;\n"
 	"var c=s.cluster||{},m=s.memory||{},r=s.resp||{},pr=s.process||{},nt=s.native||{},\n"
 	/* the door cards lead with what is open NOW; the totals say
 	 * what they count from - the start, or the last reset */
@@ -885,7 +891,7 @@ const char pc_status_page[] =
 	 * its UUID version 8 platform-derived, 7 randomly minted */
 	"(c.identity_uuid?\"<span title='\"+(c.identity_ver===8?\"derived from the platform - a clone of this machine gets a different one\":c.identity_ver===7?\"randomly minted - a CLONE OF THIS DISK WOULD CARRY IT\":\"unknown provenance\")+\"'>identity <b>\"+esc(c.identity_uuid.slice(0,8))+\"</b><span class=s> v\"+esc(c.identity_ver)+\"</span></span>\":\"\")+\n"
 	"\"<span>role <b>\"+esc(c.role||\"standalone\")+\"</b></span>\"+\n"
-	"\"<span>\"+esc(s.version||\"\")+\" <b>\"+esc(s.rev||\"\")+\"</b></span>\"+\n"
+	"\"<span>\"+esc(vtag(s.version,s.build_tag))+\" <b>\"+esc(s.rev||\"\")+\"</b></span>\"+\n"
 	/* the build flavor, only when it is not a release build */
 	"(pr.build&&pr.build!==\"release\"?\"<span class=\\\"bflav\\\" title=\\\"not a release build - slower, for finding faults; replace it with a release build when done\\\">build <b>\"+esc(pr.build)+\"</b></span>\":\"\")+\n"
 	/* where this node's alerts go by mail - its own [mail], "via
@@ -1367,11 +1373,19 @@ const char pc_status_page[] =
 	"FLM=ms;FLD=dist||null;\n"
 	"var h='<thead><tr><th>node</th><th>member</th><th>version</th><th>install</th><th>staged</th><th class=n title=\"the records this member holds, over all its collections\">records</th><th class=n title=\"the read-through copies of Redis values this member holds\">Redis copies</th></tr></thead><tbody>';\n"
 	"ms.slice().sort(function(a,b){return a.node-b.node;}).forEach(function(m){var e=0,cp=0,hc=false;(m.collections||[]).forEach(function(c){seen[c.name]=1;e+=c.entries>0?c.entries:0;if(c.copies!==undefined){hc=true;cp+=c.copies;cps[c.name]=(cps[c.name]||0)+c.copies;}});fc+=cp;fhc=fhc||hc;\n"
-	"h+='<tr><td>'+esc(m.node)+'</td><td><span class=nm>'+esc(m.addr)+':'+esc(m.port)+'</span>'+(m.state!=='connected'?' <span style=\"color:var(--bad)\">'+esc(m.state)+'</span>':'')+'</td><td>'+esc(m.version||'?')+(m.rev?' <span class=sm>'+esc(m.rev)+'</span>':'')+'</td><td>'+esc(m.install_mode||'?')+'</td><td>'+esc(m.staged||'-')+'</td><td class=n>'+nf(e)+'</td><td class=n>'+(hc?nf(cp):'\\u2014')+'</td></tr>';});\n"
+	"h+='<tr><td>'+esc(m.node)+'</td><td><span class=nm>'+esc(m.addr)+':'+esc(m.port)+'</span>'+(m.state!=='connected'?' <span style=\"color:var(--bad)\">'+esc(m.state)+'</span>':'')+'</td><td>'+esc(vtag(m.version,m.build_tag)||'?')+(m.rev?' <span class=sm>'+esc(m.rev)+'</span>':'')+'</td><td>'+esc(m.install_mode||'?')+'</td><td>'+esc(m.staged||'-')+'</td><td class=n>'+nf(e)+'</td><td class=n>'+(hc?nf(cp):'\\u2014')+'</td></tr>';});\n"
 	"Object.keys(seen).forEach(function(n){var d=dfull(n);\n"
 	"if(COLB[n]==='at_least'&&d){fe+=d.estimate;if(mark!=='\\u2265 ')mark='\\u2248 ';}else{fe+=COLF[n]||0;if(COLB[n]==='at_least')mark='\\u2265 ';}});\n"
 	"h+='<tr class=tot><td></td><td><span class=nm>fleet</span></td><td colspan=3 class=sm>'+ms.length+' members</td><td class=n title=\"each collection by its mode\\'s rule, as the collections table counts it\"><b>'+mark+nf(Math.round(fe))+'</b></td><td class=n><b>'+(fhc?nf(fc):'\\u2014')+'</b></td></tr>';\n"
-	"FLCOPIES={n:ms.length,c:cps};t.innerHTML=h+'</tbody>';w.hidden=false;}\n"
+	"FLCOPIES={n:ms.length,c:cps};t.innerHTML=h+'</tbody>';w.hidden=false;fleetSplit(ms);if(MEM)drawFleet(MEM);}\n"
+	/* the members' own views compared - over HTTP, so a fleet on unicast or in a cloud is judged
+	 * as one on multicast: two masters, members following different ones, a refused master */
+	"function fleetSplit(ms){var c=ms.filter(function(m){return m.state==='connected'&&m.role;}),bad=[],warn=[],mas=c.filter(function(m){return m.role==='master';}),fol={};\n"
+	"c.forEach(function(m){if(m.master)fol[m.master]=(fol[m.master]||[]).concat(m.node);if(m.refused_master)bad.push('node '+m.node+' refuses a master of this cluster');else if(m.refused)warn.push('node '+m.node+' refuses '+m.refused+' peer(s)');\n"
+	"if(m.peers_up!=null&&m.peers_up<c.length-1)warn.push('node '+m.node+' sees '+m.peers_up+' of its '+(c.length-1)+' peers');});\n"
+	"if(mas.length>1)bad.unshift(mas.length+' masters: nodes '+mas.map(function(m){return m.node;}).join(', '));\n"
+	"else if(Object.keys(fol).length>1)bad.unshift('members follow different masters: '+Object.keys(fol).map(function(k){return 'node '+k+' by '+fol[k].join(', ');}).join('; '));\n"
+	"var e=document.getElementById('fleetsplit');e.innerHTML=bad.length?'<p class=err>FLEET SPLIT - '+esc(bad.join('; '))+'</p>':warn.length?'<p style=\"color:var(--warn)\">'+esc(warn.join('; '))+'</p>':'';}\n"
 	"document.getElementById('metrics').addEventListener('click',function(e){var t=e.target;while(t&&t.id!=='clmetric')t=t.parentNode;if(!t)return;\n"
 	"CLOPEN=!CLOPEN;document.getElementById('clpanel').hidden=!CLOPEN;if(CLOPEN)loadClients();});\n"
 	"document.getElementById('clfilter').oninput=function(){drawClients();};\n"

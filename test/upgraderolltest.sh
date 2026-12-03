@@ -56,10 +56,12 @@ C
 	chmod 600 "$D/n$n.conf"
 }
 start() { # start <n>: the daemon, its pid in $D/pid<n>; waits for ready
+	# only this start's lines: the log is appended to, and a last run's ready line is no answer
+	o=$(($(wc -c < "$D/n$1.log" 2>/dev/null || echo 0) + 1))
 	"$BIN" -f "$D/n$1.conf" >> "$D/n$1.log" 2>&1 &
 	echo $! > "$D/pid$1"
-	i=0; while [ $i -lt 150 ] && ! tail -50 "$D/n$1.log" | grep -q "perfcached ready"; do sleep 0.1; i=$((i+1)); done
-	tail -50 "$D/n$1.log" | grep -q "perfcached ready" || { echo "node $1 did not start"; tail -5 "$D/n$1.log"; exit 1; }
+	i=0; while [ $i -lt 150 ] && ! tail -c +$o "$D/n$1.log" | grep -q "perfcached ready"; do sleep 0.1; i=$((i+1)); done
+	tail -c +$o "$D/n$1.log" | grep -q "perfcached ready" || { echo "node $1 did not start"; tail -5 "$D/n$1.log"; exit 1; }
 }
 # the hook: the driver's switch and revert, as the root helper would do them
 cat > "$D/hook.sh" <<EOF2

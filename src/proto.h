@@ -134,6 +134,11 @@ int pc_conn_out_paused_open(void);
 int pc_conn_wal_paused_open(void);
 void pc_conn_resume_wal(void);
 void pc_conn_wal_pause_stats(unsigned long long *now, unsigned long long *pauses);
+/* fsync = sync: replies held until their writes are synced, released once a turn */
+int pc_conn_sync_held_open(void);
+void pc_conn_resume_sync(void);
+void pc_conn_sync_stats(unsigned long long *now, unsigned long long *holds,
+		unsigned long long *hold_ms);
 struct pc_out_pause_stats { unsigned long long paused_now, pauses, stall_kills; };
 void pc_conn_out_pause_stats(struct pc_out_pause_stats *s);
 extern int pc_output_stall_s;               /* [daemon] output_stall_s: stalled that long, closed */
@@ -217,6 +222,11 @@ void pc_conn_upstream_hold(void *conn, unsigned int req);
  * verdict a re-run carries (PC_UPV_NONE on a first run) */
 void pc_conn_upstream_park_frame(unsigned int req);
 int pc_conn_upstream_frame_verdict(void);
+/* the removal count a parking read took (pc_upstream_rm_mark), carried to its re-run */
+void pc_conn_upstream_park_frame_mark(unsigned long long m);
+unsigned long long pc_conn_upstream_frame_mark(void);
+/* a re-run read lost its key: gate it again with the verdict cleared, so it fetches */
+void pc_conn_upstream_frame_regate(void);
 /* the connection named itself perfcached-readthrough */
 void pc_conn_set_rt_fetcher(void *conn);
 int pc_conn_rt_fetcher(void *conn);

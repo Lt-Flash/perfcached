@@ -295,8 +295,8 @@ if [ -z "$OLD" ]; then
 		(cd "$D/t" && tar -xf -) || { bad "cannot copy the tree"; exit 1; }
 	# self_features() ends "... | CLMEMB_FEAT_SLOCK | CLMEMB_FEAT_STAGE;": the lock bit goes, the rest
 	# of the line stays
-	sed -i 's/CLMEMB_FEAT_SLOCK | CLMEMB_FEAT_STAGE;/CLMEMB_FEAT_STAGE;/' "$D/t/src/cluster.c"
-	grep -q 'CLMEMB_FEAT_HREAD |' "$D/t/src/cluster.c" && ! grep -q 'CLMEMB_FEAT_SLOCK |' "$D/t/src/cluster.c" \
+	sed -i 's/CLMEMB_FEAT_SLOCK | CLMEMB_FEAT_STAGE;/CLMEMB_FEAT_STAGE;/' "$D/t/src/clalive.c"
+	grep -q 'CLMEMB_FEAT_HREAD |' "$D/t/src/clalive.c" && ! grep -q 'CLMEMB_FEAT_SLOCK |' "$D/t/src/clalive.c" \
 		|| { bad "the variant still advertises the lock feature"; exit 1; }
 	if make -C "$D/t" -j"$(nproc 2>/dev/null || echo 4)" perfcached > "$D/build.old.log" 2>&1; then
 		OLD="$D/t/perfcached"

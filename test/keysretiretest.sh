@@ -49,7 +49,7 @@ done
 grep -q "perfcached ready" "$D/n.log" || { echo "daemon did not start"; cat "$D/n.log"; exit 1; }
 
 python3 - "$CLI" <<'EOF'
-import json, pcnative, random, socket, subprocess, sys, threading, time
+import json, pcnative, socket, subprocess, sys, threading, time
 
 CLI = sys.argv[1]
 RESP, NATIVE = 17592, 17591
@@ -148,20 +148,21 @@ spans = [[] for _ in range(NW)]
 def walker(ix):
     try:
         c = conn(); rd = Resp(c)
-        # staggered: walkers sent together stay in lockstep and a swap between two walks
-        # misses all of them; an offset each and a jitter after every walk keep them spread
-        time.sleep(ix * 0.008)
-        while not stop:
-            t0 = time.time()
-            c.sendall(cmd([b"KEYS", b"zzz*"]))
+        # two KEYS queued on each connection: the daemon starts the next walk in the turn the
+        # last one ends, so a walk is always in flight and the swap cannot fall between two
+        sent = []
+        for _ in range(2):
+            sent.append(time.time()); c.sendall(cmd([b"KEYS", b"zzz*"]))
+        while sent:
             st, v = rd.keys()
-            spans[ix].append((t0, time.time()))
+            spans[ix].append((sent.pop(0), time.time()))
             with lock:
                 if st == "ok" and v == 0:
                     stats["walks"] += 1
                 else:
                     stats["bad"] += 1; stats["err"] = repr(v)[:60]
-            time.sleep(random.random() * 0.012)
+            if not stop:
+                sent.append(time.time()); c.sendall(cmd([b"KEYS", b"zzz*"]))
         c.close()
     except Exception as e:
         with lock:

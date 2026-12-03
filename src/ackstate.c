@@ -123,9 +123,10 @@ int pc_ack_save(const char *dir, uint64_t marker)
 	snprintf(fin, sizeof fin, "%s/" PC_ACK_FILE, dir);
 	fd = open(tmp, O_CREAT | O_TRUNC | O_WRONLY, 0600);
 	if (fd >= 0) {
-		if (write(fd, buf, len) == (ssize_t)len && fdatasync(fd) == 0 &&
-		    close(fd) == 0) {
-			fd = -1;
+		int ok = write(fd, buf, len) == (ssize_t)len && fdatasync(fd) == 0;
+
+		/* a failed close has still released the number: never close it twice */
+		if (close(fd) == 0 && ok) {
 			if (rename(tmp, fin) == 0) {
 				dfd = open(dir, O_RDONLY | O_DIRECTORY);
 				if (dfd >= 0 && fsync(dfd) == 0)
@@ -134,8 +135,6 @@ int pc_ack_save(const char *dir, uint64_t marker)
 					close(dfd);
 			}
 		}
-		if (fd >= 0)
-			close(fd);
 		if (rc)
 			unlink(tmp);
 	}
@@ -376,7 +375,7 @@ uint64_t pc_ack_fleet_max(uint64_t oid, uint32_t sincarn,
 
 int pc_ack_fleet_stuck(uint64_t oid, uint32_t sincarn, const uint64_t *members,
 		int n, uint64_t head, long long also, long long now,
-		long long still_ms, struct clackf_stuck *out, int max)
+		long long still_ms, long long grace_ms, struct clackf_stuck *out, int max)
 {
 	int k;
 
@@ -384,7 +383,7 @@ int pc_ack_fleet_stuck(uint64_t oid, uint32_t sincarn, const uint64_t *members,
 		return 0;
 	pthread_mutex_lock(&A_mx);
 	k = clackf_stuck(F, oid, sincarn, members, n, head, also, now,
-		still_ms, out, max);
+		still_ms, grace_ms, out, max);
 	pthread_mutex_unlock(&A_mx);
 	return k;
 }
@@ -564,5 +563,14 @@ void pc_ack_get_stats(struct clack_stats *st)
 		return;
 	pthread_mutex_lock(&A_mx);
 	clack_get_stats(A, st);
+	pthread_mutex_unlock(&A_mx);
+}
+
+void pc_ack_drop(uint64_t oid, uint32_t incarn)
+{
+	if (!A)
+		return;
+	pthread_mutex_lock(&A_mx);
+	clack_drop(A, oid, incarn);
 	pthread_mutex_unlock(&A_mx);
 }

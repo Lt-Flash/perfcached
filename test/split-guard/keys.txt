@@ -1,0 +1,1051 @@
+1	pc_tw_ctr clients.buffers.freed_bytes freed_bytes
+1	pc_tw_ctr clients.buffers.idle_released idle_released
+1	pc_tw_ctr clients.buffers.trims trims
+1	pc_tw_ctr clients.handshakes.deferred deferred
+1	pc_tw_ctr clients.memory.engaged engaged
+1	pc_tw_ctr clients.memory.refused refused
+1	pc_tw_ctr clients.output.pauses pauses
+1	pc_tw_ctr clients.output.stall_kills stall_kills
+1	pc_tw_ctr clients.refused refused
+1	pc_tw_ctr cluster.bad_auth bad_auth
+1	pc_tw_ctr cluster.fwd_no_route fwd_no_route
+1	pc_tw_ctr cluster.fwd_send_fail fwd_send_fail
+1	pc_tw_ctr cluster.fwd_sent fwd_sent
+1	pc_tw_ctr cluster.fwd_served fwd_served
+1	pc_tw_ctr cluster.fwd_through fwd_through
+1	pc_tw_ctr cluster.fwd_through_acked fwd_through_acked
+1	pc_tw_ctr cluster.lamport_rejected lamport_rejected
+1	pc_tw_ctr cluster.map.refused refused
+1	pc_tw_ctr cluster.mget_fanout mget_fanout
+1	pc_tw_ctr cluster.mget_refused mget_refused
+1	pc_tw_ctr cluster.mget_unanswered mget_unanswered
+1	pc_tw_ctr cluster.migrate_lost migrate_lost
+1	pc_tw_ctr cluster.migrated_in migrated_in
+1	pc_tw_ctr cluster.migrated_out migrated_out
+1	pc_tw_ctr cluster.neg_hits neg_hits
+1	pc_tw_ctr cluster.pend_cq_dropped pend_cq_dropped
+1	pc_tw_ctr cluster.pend_exhausted pend_exhausted
+1	pc_tw_ctr cluster.pull_fetched pull_fetched
+1	pc_tw_ctr cluster.pull_fetching pull_fetching
+1	pc_tw_ctr cluster.pull_hits pull_hits
+1	pc_tw_ctr cluster.pull_misses pull_misses
+1	pc_tw_ctr cluster.pull_sent pull_sent
+1	pc_tw_ctr cluster.pull_served pull_served
+1	pc_tw_ctr cluster.pull_timeouts pull_timeouts
+1	pc_tw_ctr cluster.repl_out repl_out
+1	pc_tw_ctr cluster.repl_pushed repl_pushed
+1	pc_tw_ctr cluster.repl_skipped_dying repl_skipped_dying
+1	pc_tw_ctr cluster.rx_applied rx_applied
+1	pc_tw_ctr cluster.rx_drops rx_drops
+1	pc_tw_ctr cluster.term_rejected term_rejected
+1	pc_tw_ctr cluster.tomb_applied tomb_applied
+1	pc_tw_ctr cluster.tomb_dgrams tomb_dgrams
+1	pc_tw_ctr cluster.tomb_displaced tomb_displaced
+1	pc_tw_ctr cluster.tomb_group tomb_group
+1	pc_tw_ctr cluster.tomb_own tomb_own
+1	pc_tw_ctr cluster.tomb_sent tomb_sent
+1	pc_tw_ctr count
+1	pc_tw_ctr here
+1	pc_tw_ctr http.builds builds
+1	pc_tw_ctr http.cache_hits cache_hits
+1	pc_tw_ctr http.rate_limited rate_limited
+1	pc_tw_ctr io.epoll_events epoll_events
+1	pc_tw_ctr io.epoll_waits epoll_waits
+1	pc_tw_ctr io.reads reads
+1	pc_tw_ctr io.uring_completions uring_completions
+1	pc_tw_ctr io.uring_enters uring_enters
+1	pc_tw_ctr io.uring_receives uring_receives
+1	pc_tw_ctr io.uring_sends uring_sends
+1	pc_tw_ctr io.writes writes
+1	pc_tw_ctr mail.dropped dropped
+1	pc_tw_ctr mail.failed failed
+1	pc_tw_ctr mail.relay_dropped relay_dropped
+1	pc_tw_ctr mail.relayed_in relayed_in
+1	pc_tw_ctr mail.relayed_out relayed_out
+1	pc_tw_ctr mail.sent sent
+1	pc_tw_ctr memory.nomem nomem
+1	pc_tw_ctr native.binary.conns conns
+1	pc_tw_ctr native.binary.records records
+1	pc_tw_ctr native.binary.requests requests
+1	pc_tw_ctr native.conns conns
+1	pc_tw_ctr native.plain.conns conns
+1	pc_tw_ctr native.plain.refused refused
+1	pc_tw_ctr native.resp.conns conns
+1	pc_tw_ctr native.resp.requests requests
+1	pc_tw_ctr process.cpu_sys_ms cpu_sys_ms
+1	pc_tw_ctr process.cpu_user_ms cpu_user_ms
+1	pc_tw_ctr pubsub.alloc_failed alloc_failed
+1	pc_tw_ctr pubsub.delivered delivered
+1	pc_tw_ctr pubsub.keyspace_events keyspace_events
+1	pc_tw_ctr pubsub.pruned_no_ack pruned_no_ack
+1	pc_tw_ctr pubsub.pruned_no_progress pruned_no_progress
+1	pc_tw_ctr pubsub.publish_paused publish_paused
+1	pc_tw_ctr pubsub.published published
+1	pc_tw_ctr pubsub.queue_dropped queue_dropped
+1	pc_tw_ctr pubsub.relay_dropped relay_dropped
+1	pc_tw_ctr pubsub.relay_duplicates relay_duplicates
+1	pc_tw_ctr pubsub.relay_lost relay_lost
+1	pc_tw_ctr pubsub.relay_recv relay_recv
+1	pc_tw_ctr pubsub.relay_sent relay_sent
+1	pc_tw_ctr pubsub.relay_skipped relay_skipped
+1	pc_tw_ctr pubsub.slow_kills slow_kills
+1	pc_tw_ctr rdb.saves saves
+1	pc_tw_ctr resp.authfail authfail
+1	pc_tw_ctr resp.conns conns
+1	pc_tw_ctr resp.rejected rejected
+1	pc_tw_ctr resp.requests requests
+1	pc_tw_ctr rx_datagrams
+1	pc_tw_ctr rx_syscalls
+1	pc_tw_ctr tomb.dropped_early dropped_early
+1	pc_tw_ctr tomb.dropped_early_expiries dropped_early_expiries
+1	pc_tw_ctr tomb.noted noted
+1	pc_tw_ctr tomb.noted_expiries noted_expiries
+1	pc_tw_ctr tx_datagrams
+1	pc_tw_ctr tx_syscalls
+1	pc_tw_ctr unk.other other
+1	pc_tw_ctr unk.preauth preauth
+1	pc_tw_ctr wal.appended appended
+1	pc_tw_ctr wal.bytes bytes
+1	pc_tw_ctr wal.dropped dropped
+1	pc_tw_ctr wal.fsync_n fsync_n
+1	pc_tw_ctr wal.fsync_sum_us fsync_sum_us
+1	pc_tw_ctr wal.full_waits full_waits
+1	pc_tw_ctr wal.heals heals
+1	pc_tw_ctr wal.late late
+1	pc_tw_ctr wal.overruns overruns
+1	pc_tw_ctr wal.ring_waits ring_waits
+1	pc_tw_ctr wal.writer_pauses writer_pauses
+1	pc_tw_ctr_col  expired
+1	pc_tw_ctr_col  hits
+1	pc_tw_ctr_col  hits_client
+1	pc_tw_ctr_col  misses
+1	pc_tw_ctr_col  misses_client
+1	pc_tw_ctr_col  removes
+1	pc_tw_ctr_col  removes_client
+1	pc_tw_ctr_col  stores
+1	pc_tw_ctr_col  stores_client
+1	pc_tw_ctr_col errors
+1	pc_tw_ctr_col fetch_n
+1	pc_tw_ctr_col fetch_us_sum
+1	pc_tw_ctr_col fetches
+1	pc_tw_ctr_col up. absent
+1	pc_tw_ctr_col up. chained_reads
+1	pc_tw_ctr_col up. errors
+1	pc_tw_ctr_col up. fetch_n
+1	pc_tw_ctr_col up. fetch_us_sum
+1	pc_tw_ctr_col up. fetches
+1	pc_tw_ctr_col up. fill_hash
+1	pc_tw_ctr_col up. fill_json
+1	pc_tw_ctr_col up. fill_present
+1	pc_tw_ctr_col up. fill_string
+1	pc_tw_ctr_col up. fwd_through
+1	pc_tw_ctr_col up. inflight_invalidated
+1	pc_tw_ctr_col up. inflight_kept
+1	pc_tw_ctr_col up. inflight_refetches
+1	pc_tw_ctr_col up. negative_hits
+1	pc_tw_ctr_col up. present_hits
+1	pc_tw_ctr_col up. pull_fetches
+1	pc_tw_ctr_col up. read_lost
+1	pc_tw_ctr_col up. read_lost_spent
+1	pc_tw_ctr_col up. shadow_hits
+1	pc_tw_ctr_col up. timeouts
+1	pc_tw_ctr_col up. writes_refused
+1	pc_tw_ctr_col upw. applied
+1	pc_tw_ctr_col upw. bare_marks
+1	pc_tw_ctr_col upw. checks
+1	pc_tw_ctr_col upw. echo_master_fetches
+1	pc_tw_ctr_col upw. echo_refetches
+1	pc_tw_ctr_col upw. failed
+1	pc_tw_ctr_col upw. forwarded
+1	pc_tw_ctr_col upw. inval_flushes
+1	pc_tw_ctr_col upw. invalidated
+1	pc_tw_ctr_col upw. json_refused
+1	pc_tw_ctr_col upw. n
+1	pc_tw_ctr_col upw. not_applied
+1	pc_tw_ctr_col upw. pass_refused
+1	pc_tw_ctr_col upw. passed_reads
+1	pc_tw_ctr_col upw. passed_writes
+1	pc_tw_ctr_col upw. pipelined
+1	pc_tw_ctr_col upw. queue_expired
+1	pc_tw_ctr_col upw. queue_full
+1	pc_tw_ctr_col upw. read_back_gone
+1	pc_tw_ctr_col upw. read_back_released
+1	pc_tw_ctr_col upw. read_back_values
+1	pc_tw_ctr_col upw. redis_errors
+1	pc_tw_ctr_col upw. refused
+1	pc_tw_ctr_col upw. stale_readbacks_skipped
+1	pc_tw_ctr_col upw. timeouts
+1	pc_tw_ctr_col upw. us_sum
+1	pc_tw_key aborted
+1	pc_tw_key ack_every
+1	pc_tw_key ack_ms
+2	pc_tw_key acked
+3	pc_tw_key acks
+4	pc_tw_key active
+1	pc_tw_key active_since_ms
+8	pc_tw_key addr
+1	pc_tw_key admission_stuck
+2	pc_tw_key age_s
+1	pc_tw_key ago_s
+1	pc_tw_key alerts
+1	pc_tw_key algo
+1	pc_tw_key allocator
+1	pc_tw_key allow
+1	pc_tw_key allow_unsigned
+2	pc_tw_key allowed
+1	pc_tw_key answered
+1	pc_tw_key appended_seq
+4	pc_tw_key applied
+1	pc_tw_key apply_backlog
+1	pc_tw_key apply_blocks
+1	pc_tw_key apply_dispatched
+1	pc_tw_key apply_rings
+1	pc_tw_key apply_stall_ms_max
+1	pc_tw_key apply_stalls
+1	pc_tw_key apply_threads
+1	pc_tw_key arena_capacity_valid
+1	pc_tw_key arena_class_chunks
+1	pc_tw_key arena_committed
+1	pc_tw_key arena_evacuated
+1	pc_tw_key arena_free
+1	pc_tw_key arena_free_tables
+1	pc_tw_key arena_held
+1	pc_tw_key arena_live
+1	pc_tw_key arena_max
+1	pc_tw_key arena_page_slack
+1	pc_tw_key arena_region_reuse
+1	pc_tw_key arena_regions
+1	pc_tw_key arena_regions_free_cold
+1	pc_tw_key arena_regions_free_warm
+1	pc_tw_key arena_regions_raised
+1	pc_tw_key arena_regions_retired
+1	pc_tw_key arena_reserve
+1	pc_tw_key arena_reserved
+1	pc_tw_key arena_sparse_chunks
+1	pc_tw_key arena_total
+1	pc_tw_key arena_used
+1	pc_tw_key arena_warm_free
+1	pc_tw_key argv
+1	pc_tw_key armed
+6	pc_tw_key asked
+7	pc_tw_key at
+1	pc_tw_key at_ceiling
+1	pc_tw_key at_ceiling_since
+1	pc_tw_key authoritative
+2	pc_tw_key autoscale
+1	pc_tw_key autoscale_differs
+1	pc_tw_key autoscale_floor_log2
+1	pc_tw_key autoscale_gen
+1	pc_tw_key autoscale_set
+1	pc_tw_key autoscale_target_log2
+1	pc_tw_key available
+1	pc_tw_key avg_record_b
+1	pc_tw_key backend
+1	pc_tw_key backlog
+2	pc_tw_key backup
+1	pc_tw_key bad
+1	pc_tw_key bad_col_names
+3	pc_tw_key basis
+1	pc_tw_key bcast
+3	pc_tw_key behind
+2	pc_tw_key binary
+1	pc_tw_key boot_failed
+1	pc_tw_key boot_in
+1	pc_tw_key boot_out
+5	pc_tw_key buckets
+2	pc_tw_key budget
+1	pc_tw_key buffer_bytes
+2	pc_tw_key buffers
+1	pc_tw_key buffers_locked
+1	pc_tw_key build
+1	pc_tw_key build_tag
+1	pc_tw_key built
+1	pc_tw_key bulk_in
+1	pc_tw_key bulk_out
+1	pc_tw_key busy
+1	pc_tw_key busy_ms
+1	pc_tw_key busy_pct_1m
+1	pc_tw_key busy_pct_5m
+1	pc_tw_key busy_poll
+1	pc_tw_key by
+1	pc_tw_key by_command
+3	pc_tw_key bytes
+1	pc_tw_key ca
+1	pc_tw_key cache_ms
+2	pc_tw_key cached
+1	pc_tw_key calls
+1	pc_tw_key ceiling
+1	pc_tw_key cert
+1	pc_tw_key chain
+3	pc_tw_key channel
+1	pc_tw_key channels
+1	pc_tw_key checkpoint_s
+1	pc_tw_key chunk_max
+1	pc_tw_key clean
+1	pc_tw_key cleared
+1	pc_tw_key client
+1	pc_tw_key client_cert
+3	pc_tw_key clients
+1	pc_tw_key cluster
+1	pc_tw_key cluster_id
+1	pc_tw_key cluster_id_state
+1	pc_tw_key cmds
+1	pc_tw_key cmp
+15	pc_tw_key col
+1	pc_tw_key cold_bytes
+1	pc_tw_key collection
+4	pc_tw_key collections
+1	pc_tw_key collections_total
+1	pc_tw_key command
+1	pc_tw_key commands
+1	pc_tw_key commits
+1	pc_tw_key commits_ahead
+1	pc_tw_key commits_index
+1	pc_tw_key commits_inline
+2	pc_tw_key committed
+1	pc_tw_key compared_text
+1	pc_tw_key compared_walked
+1	pc_tw_key complete
+1	pc_tw_key config
+1	pc_tw_key config_differs
+1	pc_tw_key configured
+4	pc_tw_key confirmed
+1	pc_tw_key confirming
+1	pc_tw_key connect_fail
+2	pc_tw_key connections_up
+2	pc_tw_key connects
+1	pc_tw_key conns
+1	pc_tw_key cookie
+2	pc_tw_key copies
+1	pc_tw_key copies_marked
+1	pc_tw_key copies_premarked
+4	pc_tw_key count
+1	pc_tw_key counts_iowait
+1	pc_tw_key cport
+1	pc_tw_key cpus
+1	pc_tw_key created
+1	pc_tw_key ctrl_errors
+3	pc_tw_key cursor
+1	pc_tw_key cut
+1	pc_tw_key days_left
+1	pc_tw_key db
+5	pc_tw_key deleted
+1	pc_tw_key demotes_applied
+1	pc_tw_key demotes_kept
+1	pc_tw_key demotes_sent
+1	pc_tw_key demotions
+1	pc_tw_key device
+3	pc_tw_key dialect
+1	pc_tw_key diff_sync
+1	pc_tw_key digested
+2	pc_tw_key direct
+1	pc_tw_key discovery
+1	pc_tw_key disk
+1	pc_tw_key disk_path
+1	pc_tw_key disk_unwatched
+1	pc_tw_key done
+1	pc_tw_key door
+2	pc_tw_key drain
+7	pc_tw_key dropped
+1	pc_tw_key dropped_full
+1	pc_tw_key dropped_rx
+1	pc_tw_key dropped_stale
+1	pc_tw_key dup
+1	pc_tw_key dups
+1	pc_tw_key durable
+1	pc_tw_key durable_on_apply
+2	pc_tw_key eager
+1	pc_tw_key eager_miss_final
+1	pc_tw_key echo
+1	pc_tw_key edition
+1	pc_tw_key election_holds
+1	pc_tw_key elections
+1	pc_tw_key elsewhere
+1	pc_tw_key enable_fails
+1	pc_tw_key enable_lockouts
+1	pc_tw_key enable_refused
+1	pc_tw_key encrypted
+1	pc_tw_key end
+7	pc_tw_key entries
+2	pc_tw_key epoch
+1	pc_tw_key epoch_refused
+1	pc_tw_key err
+5	pc_tw_key error
+2	pc_tw_key errors
+1	pc_tw_key est
+2	pc_tw_key event
+1	pc_tw_key existing
+2	pc_tw_key exists
+1	pc_tw_key exp
+1	pc_tw_key expect
+4	pc_tw_key expired
+1	pc_tw_key expiries
+2	pc_tw_key failed
+1	pc_tw_key failovers
+1	pc_tw_key fallback
+1	pc_tw_key far
+1	pc_tw_key fetch_us_avg
+1	pc_tw_key fill_failed
+2	pc_tw_key finished
+1	pc_tw_key first_s
+3	pc_tw_key fleet
+1	pc_tw_key fleet_had
+1	pc_tw_key fleet_mailer
+1	pc_tw_key fleet_owned
+1	pc_tw_key floor
+1	pc_tw_key floors
+3	pc_tw_key flushes
+1	pc_tw_key for_s
+1	pc_tw_key forced
+1	pc_tw_key foreign_clusters
+1	pc_tw_key foreign_seen
+2	pc_tw_key forgotten
+1	pc_tw_key forgotten_expiries
+12	pc_tw_key found
+2	pc_tw_key frames
+1	pc_tw_key frames_received
+1	pc_tw_key frames_refused
+2	pc_tw_key free_mb
+1	pc_tw_key free_segments
+2	pc_tw_key from
+1	pc_tw_key from_node
+1	pc_tw_key fstype
+2	pc_tw_key fsync
+2	pc_tw_key fsync_avg_us
+2	pc_tw_key fsync_max_us
+1	pc_tw_key fsync_n
+2	pc_tw_key fsync_p50_us
+2	pc_tw_key fsync_p99_us
+1	pc_tw_key fsync_recent_us
+1	pc_tw_key full
+1	pc_tw_key full_wait_ms
+1	pc_tw_key full_waiting
+1	pc_tw_key fwd_fails
+1	pc_tw_key fwd_reply_too_big
+1	pc_tw_key fwd_send_errno
+1	pc_tw_key gap_asked
+1	pc_tw_key gap_dead
+1	pc_tw_key gap_floored
+1	pc_tw_key gap_resent
+1	pc_tw_key gap_served
+1	pc_tw_key gap_tail
+1	pc_tw_key giveback_off
+2	pc_tw_key gone
+1	pc_tw_key gone_reason
+1	pc_tw_key gone_s
+1	pc_tw_key gone_silent_s
+1	pc_tw_key goodbye_refused
+2	pc_tw_key got
+1	pc_tw_key guard
+1	pc_tw_key handover_to
+3	pc_tw_key handshakes
+3	pc_tw_key hash
+1	pc_tw_key hb_sent
+1	pc_tw_key hb_watchdog
+1	pc_tw_key head
+1	pc_tw_key headroom_pct
+2	pc_tw_key heal_routine
+2	pc_tw_key healing
+1	pc_tw_key heals_recent
+4	pc_tw_key held
+1	pc_tw_key held_age_s
+1	pc_tw_key held_by
+1	pc_tw_key held_bytes
+1	pc_tw_key held_cells
+1	pc_tw_key held_hist
+1	pc_tw_key held_identities
+1	pc_tw_key held_s
+1	pc_tw_key held_seq
+1	pc_tw_key held_term
+1	pc_tw_key held_walk_us
+4	pc_tw_key helper
+1	pc_tw_key hi
+1	pc_tw_key hints_recv
+1	pc_tw_key hints_sent
+1	pc_tw_key hist
+2	pc_tw_key hits
+1	pc_tw_key holdchecks_served
+1	pc_tw_key holder_hint_local
+1	pc_tw_key holder_hints_sent
+3	pc_tw_key host
+1	pc_tw_key hot_keys
+2	pc_tw_key http
+1	pc_tw_key hugetlb_pool
+1	pc_tw_key hugetlb_pool_free
+7	pc_tw_key id
+1	pc_tw_key id_collisions
+1	pc_tw_key identities_seen
+4	pc_tw_key identity
+1	pc_tw_key identity_durable
+1	pc_tw_key identity_uuid
+2	pc_tw_key identity_ver
+1	pc_tw_key idle
+2	pc_tw_key idle_s
+1	pc_tw_key inbound
+1	pc_tw_key inbound_timeouts
+5	pc_tw_key incarn
+2	pc_tw_key incarnation
+3	pc_tw_key index
+1	pc_tw_key index_bytes
+1	pc_tw_key inside
+1	pc_tw_key install_mode
+1	pc_tw_key interest
+1	pc_tw_key interest_requests_sent
+1	pc_tw_key interest_resyncs_received
+1	pc_tw_key interest_resyncs_sent
+1	pc_tw_key interest_updates_received
+1	pc_tw_key interest_updates_sent
+1	pc_tw_key interest_version
+1	pc_tw_key invalidations
+1	pc_tw_key io
+1	pc_tw_key ipv6
+1	pc_tw_key items
+1	pc_tw_key joined
+1	pc_tw_key json
+3	pc_tw_key k
+1	pc_tw_key keeps
+7	pc_tw_key key
+1	pc_tw_key key_len
+2	pc_tw_key keys
+1	pc_tw_key keys_ended_on_swap
+1	pc_tw_key keys_refused
+1	pc_tw_key keys_skipped
+1	pc_tw_key keys_turns
+1	pc_tw_key keys_walks
+2	pc_tw_key kind
+1	pc_tw_key known
+1	pc_tw_key lag_ms
+1	pc_tw_key lamport
+1	pc_tw_key lane
+1	pc_tw_key last
+1	pc_tw_key last_age_s
+1	pc_tw_key last_bytes
+1	pc_tw_key last_cmd
+1	pc_tw_key last_dur_ms
+1	pc_tw_key last_error
+1	pc_tw_key last_error_ms
+1	pc_tw_key last_errors
+2	pc_tw_key last_failure
+1	pc_tw_key last_heal_ms
+1	pc_tw_key last_marker
+1	pc_tw_key last_move
+1	pc_tw_key last_ok_ms
+1	pc_tw_key last_s
+1	pc_tw_key last_seen_s
+1	pc_tw_key last_seq
+2	pc_tw_key last_unix
+1	pc_tw_key least
+1	pc_tw_key leg_drained
+1	pc_tw_key leg_splits
+1	pc_tw_key leg_stuck
+2	pc_tw_key level
+1	pc_tw_key lib_name
+1	pc_tw_key lib_ver
+1	pc_tw_key library
+2	pc_tw_key limit
+1	pc_tw_key lines
+1	pc_tw_key link
+1	pc_tw_key link_alert
+1	pc_tw_key link_pct
+1	pc_tw_key listeners
+1	pc_tw_key live_prefix
+1	pc_tw_key loaded
+1	pc_tw_key loc_hits
+1	pc_tw_key local
+1	pc_tw_key locked_bytes
+1	pc_tw_key lost
+1	pc_tw_key lowered
+2	pc_tw_key mail
+1	pc_tw_key mailer
+3	pc_tw_key map
+1	pc_tw_key map_overrides
+1	pc_tw_key mapped unmapped
+1	pc_tw_key maps
+2	pc_tw_key marks
+1	pc_tw_key marks_held
+4	pc_tw_key master
+1	pc_tw_key master_fallback
+1	pc_tw_key match
+1	pc_tw_key matched
+4	pc_tw_key max
+1	pc_tw_key max_basis
+1	pc_tw_key max_clients
+2	pc_tw_key max_datagram
+1	pc_tw_key max_durable_wps
+1	pc_tw_key max_durable_wps_is_upper_bound
+1	pc_tw_key max_us
+1	pc_tw_key mcast_stray
+1	pc_tw_key mem_tier
+3	pc_tw_key member
+1	pc_tw_key member_incarn
+5	pc_tw_key members
+1	pc_tw_key members_asked
+1	pc_tw_key members_sent
+2	pc_tw_key memory
+2	pc_tw_key message
+3	pc_tw_key method
+1	pc_tw_key migrate_dgrams
+1	pc_tw_key migrate_retx
+1	pc_tw_key migrate_skipped_big
+1	pc_tw_key min
+1	pc_tw_key mine
+1	pc_tw_key misrouted
+2	pc_tw_key misses
+1	pc_tw_key missing
+7	pc_tw_key mode
+1	pc_tw_key mode_name
+2	pc_tw_key more
+1	pc_tw_key moved
+1	pc_tw_key moved_records
+1	pc_tw_key multicast_ttl
+1	pc_tw_key n
+8	pc_tw_key name
+1	pc_tw_key named
+1	pc_tw_key native
+1	pc_tw_key native_resp
+1	pc_tw_key neg_displaced
+1	pc_tw_key next_reset
+7	pc_tw_key node
+1	pc_tw_key nodes
+1	pc_tw_key nofall_hits
+1	pc_tw_key nofall_written
+1	pc_tw_key nomem_inplace
+1	pc_tw_key nomem_stale_dropped
+1	pc_tw_key not_after_unix
+1	pc_tw_key notify
+1	pc_tw_key numbered
+1	pc_tw_key nx xx
+2	pc_tw_key observed
+1	pc_tw_key observed_wps
+1	pc_tw_key off
+1	pc_tw_key old
+1	pc_tw_key older
+1	pc_tw_key older_members
+1	pc_tw_key oldest_age_s
+1	pc_tw_key on_full
+5	pc_tw_key open
+5	pc_tw_key origin
+1	pc_tw_key ours
+1	pc_tw_key output
+1	pc_tw_key overflow
+1	pc_tw_key overrides
+1	pc_tw_key oversized_to_tcp
+1	pc_tw_key ownership_checks
+1	pc_tw_key ownership_found
+1	pc_tw_key p
+1	pc_tw_key p50_us
+1	pc_tw_key p999_us
+1	pc_tw_key p99_us
+1	pc_tw_key pages_freed
+3	pc_tw_key params
+1	pc_tw_key pass_max_kb
+1	pc_tw_key passed
+2	pc_tw_key path
+2	pc_tw_key pattern
+1	pc_tw_key patterns
+1	pc_tw_key pause_at
+1	pc_tw_key paused
+3	pc_tw_key payload
+1	pc_tw_key peers
+2	pc_tw_key peers_up
+1	pc_tw_key pend_max
+1	pc_tw_key pend_peak
+1	pc_tw_key pend_used
+2	pc_tw_key pending
+1	pc_tw_key per_turn
+1	pc_tw_key perfcached
+3	pc_tw_key persisted
+1	pc_tw_key pid
+1	pc_tw_key pin_lost
+1	pc_tw_key place_hrw
+1	pc_tw_key place_map
+1	pc_tw_key placed_local
+1	pc_tw_key placed_remote
+1	pc_tw_key plain
+1	pc_tw_key plaintext
+1	pc_tw_key policy
+1	pc_tw_key pong
+1	pc_tw_key pool_empty
+7	pc_tw_key port
+1	pc_tw_key preempt
+1	pc_tw_key preempt_hold_s
+1	pc_tw_key prefer
+1	pc_tw_key previous
+2	pc_tw_key primary
+2	pc_tw_key privileged
+1	pc_tw_key probe
+1	pc_tw_key probe_p50_us
+1	pc_tw_key probe_sync_kb
+2	pc_tw_key probe_underestimated
+1	pc_tw_key probed_secs
+1	pc_tw_key probes
+1	pc_tw_key process
+1	pc_tw_key promoted
+1	pc_tw_key prune_ms
+1	pc_tw_key published
+1	pc_tw_key pubsub
+1	pc_tw_key pull_held_recovered
+1	pc_tw_key punch_calls
+1	pc_tw_key punch_groups
+1	pc_tw_key pushed
+2	pc_tw_key qd
+1	pc_tw_key queue_bytes
+1	pc_tw_key queue_max
+3	pc_tw_key queued
+2	pc_tw_key rate
+1	pc_tw_key rcvbuf
+1	pc_tw_key rdb
+1	pc_tw_key reach
+1	pc_tw_key reach_client
+1	pc_tw_key reach_window_s
+1	pc_tw_key read
+1	pc_tw_key ready
+4	pc_tw_key reason
+1	pc_tw_key rebalance
+1	pc_tw_key rebuild_covered
+1	pc_tw_key rebuild_sent
+1	pc_tw_key rebuilds
+2	pc_tw_key received
+1	pc_tw_key receivers
+1	pc_tw_key recent
+1	pc_tw_key reclaim
+1	pc_tw_key recommend
+1	pc_tw_key reconcile_budget
+1	pc_tw_key reconcile_deferred
+1	pc_tw_key reconcile_digests
+1	pc_tw_key reconcile_eta_s
+1	pc_tw_key reconcile_fast
+1	pc_tw_key reconcile_fast_deletes
+1	pc_tw_key reconcile_fast_refused
+1	pc_tw_key reconcile_fast_served
+1	pc_tw_key reconcile_fast_why
+1	pc_tw_key reconcile_holdchecks
+1	pc_tw_key reconcile_ms
+1	pc_tw_key reconcile_no_witness_s
+1	pc_tw_key reconcile_open
+1	pc_tw_key reconcile_pending
+1	pc_tw_key reconcile_probed
+1	pc_tw_key reconcile_rate
+1	pc_tw_key reconcile_rewritten
+1	pc_tw_key reconcile_rounds
+1	pc_tw_key reconcile_skipped
+1	pc_tw_key reconcile_unruled
+1	pc_tw_key reconcile_walk_total
+1	pc_tw_key reconcile_walked
+1	pc_tw_key reconcile_witness
+1	pc_tw_key reconcile_witnesses_live
+1	pc_tw_key reconciled
+1	pc_tw_key reconciling
+4	pc_tw_key records
+1	pc_tw_key recv_below_dropped
+1	pc_tw_key recv_bytes
+1	pc_tw_key recv_frames
+1	pc_tw_key recv_nomem
+1	pc_tw_key recv_older
+1	pc_tw_key recv_stale_dropped
+1	pc_tw_key recv_tombstoned
+1	pc_tw_key recycles
+2	pc_tw_key redis_cluster
+1	pc_tw_key redis_differed
+1	pc_tw_key redis_had
+1	pc_tw_key redis_retimed
+1	pc_tw_key redis_same
+1	pc_tw_key refetches
+7	pc_tw_key refused
+1	pc_tw_key refused_total
+1	pc_tw_key refusing
+1	pc_tw_key refusing_since
+1	pc_tw_key registers
+1	pc_tw_key rejoins
+2	pc_tw_key relay
+2	pc_tw_key relay_mode
+1	pc_tw_key relay_peers_broadcast
+1	pc_tw_key relay_peers_direct
+1	pc_tw_key relay_peers_filtered
+1	pc_tw_key relay_port
+1	pc_tw_key relay_rx_datagrams
+1	pc_tw_key relay_rx_threads
+1	pc_tw_key relay_sent_cluster
+1	pc_tw_key relay_sent_direct
+1	pc_tw_key relayed_to
+1	pc_tw_key released_bytes
+1	pc_tw_key reload
+2	pc_tw_key removes
+1	pc_tw_key renamed
+1	pc_tw_key repl_bulk_lost
+1	pc_tw_key repl_groups
+1	pc_tw_key repl_held_recovered
+1	pc_tw_key repl_plane_peers_direct
+1	pc_tw_key repl_plane_rx_groups
+1	pc_tw_key repl_plane_rx_refused
+1	pc_tw_key repl_plane_sent_cluster
+1	pc_tw_key repl_plane_sent_direct
+1	pc_tw_key repl_sweep_cycles
+1	pc_tw_key repl_sweep_ms
+1	pc_tw_key repl_sweep_scanned
+1	pc_tw_key repl_sweep_sent
+1	pc_tw_key replay
+1	pc_tw_key replayed
+1	pc_tw_key replicas
+1	pc_tw_key replicas_short
+1	pc_tw_key reply
+2	pc_tw_key reporting
+1	pc_tw_key reports
+2	pc_tw_key request
+1	pc_tw_key request_waiting
+1	pc_tw_key requested
+1	pc_tw_key requeued
+1	pc_tw_key reservation
+1	pc_tw_key reserved_ids
+1	pc_tw_key reset
+1	pc_tw_key reset_at
+1	pc_tw_key resets
+1	pc_tw_key resize_moved
+1	pc_tw_key resizing
+1	pc_tw_key resizing_to
+1	pc_tw_key resolve_fail
+3	pc_tw_key resp
+1	pc_tw_key restart
+1	pc_tw_key result
+1	pc_tw_key resume_at
+1	pc_tw_key resync_dropped
+1	pc_tw_key resyncing
+1	pc_tw_key resyncs
+1	pc_tw_key retain_s
+1	pc_tw_key retire
+1	pc_tw_key retired
+1	pc_tw_key returned_bytes
+3	pc_tw_key rev
+1	pc_tw_key rewarm
+1	pc_tw_key ring_wait_ms
+3	pc_tw_key role
+1	pc_tw_key role_required
+1	pc_tw_key room
+2	pc_tw_key rounds
+1	pc_tw_key routing
+1	pc_tw_key rows
+1	pc_tw_key rss_bytes
+1	pc_tw_key running
+1	pc_tw_key runs
+1	pc_tw_key rx_applied_ps
+1	pc_tw_key rx_drops_ps
+1	pc_tw_key rx_older_ps
+1	pc_tw_key rx_queue
+1	pc_tw_key rx_rcvbuf
+1	pc_tw_key s
+1	pc_tw_key safe
+1	pc_tw_key safe_in_ms
+1	pc_tw_key safe_marker
+1	pc_tw_key safety
+1	pc_tw_key said
+1	pc_tw_key sampled
+1	pc_tw_key sampled_total
+1	pc_tw_key save_errors
+1	pc_tw_key scope
+1	pc_tw_key secret
+1	pc_tw_key seeds
+1	pc_tw_key seeds_resolved
+1	pc_tw_key seen_max
+2	pc_tw_key segment_mb
+2	pc_tw_key segments
+1	pc_tw_key segments_grown
+1	pc_tw_key segments_max
+1	pc_tw_key segments_min
+1	pc_tw_key segments_retired
+2	pc_tw_key self
+1	pc_tw_key self_late
+1	pc_tw_key send_errors
+1	pc_tw_key sender_refused
+2	pc_tw_key sent
+1	pc_tw_key sent_bytes
+1	pc_tw_key sent_frames
+1	pc_tw_key sentinel
+5	pc_tw_key seq
+2	pc_tw_key seq_bs
+2	pc_tw_key seq_mb_s
+1	pc_tw_key server
+2	pc_tw_key set
+1	pc_tw_key settled_since
+3	pc_tw_key sha256
+2	pc_tw_key shadow_entries
+1	pc_tw_key shard
+1	pc_tw_key share_pm
+1	pc_tw_key shown
+1	pc_tw_key shrink_step_bytes
+2	pc_tw_key signer
+2	pc_tw_key since
+1	pc_tw_key since_ms
+2	pc_tw_key size
+1	pc_tw_key size_hist
+1	pc_tw_key size_mb
+2	pc_tw_key skipped
+1	pc_tw_key skipped_existing
+1	pc_tw_key skipped_expired
+3	pc_tw_key slots
+1	pc_tw_key slots_asked
+1	pc_tw_key slots_builds
+1	pc_tw_key slots_diff
+1	pc_tw_key slots_differ
+1	pc_tw_key slots_hits
+1	pc_tw_key slowlog
+1	pc_tw_key sole_witness
+3	pc_tw_key source
+1	pc_tw_key spaces
+1	pc_tw_key spread_ack_dropped
+1	pc_tw_key spread_ack_kept
+1	pc_tw_key spread_ack_lost
+1	pc_tw_key spread_ack_parked
+1	pc_tw_key spread_ack_short
+1	pc_tw_key spread_gap_repaired
+1	pc_tw_key spread_not_held
+1	pc_tw_key spread_possess_kept
+1	pc_tw_key spread_possess_sent
+1	pc_tw_key spread_reclaimed
+1	pc_tw_key spread_repaired
+1	pc_tw_key stage_mb
+5	pc_tw_key staged
+1	pc_tw_key staged_total
+1	pc_tw_key stale
+1	pc_tw_key stall_s
+1	pc_tw_key stalled
+1	pc_tw_key stalled_for_ms
+1	pc_tw_key start
+4	pc_tw_key started
+11	pc_tw_key state
+1	pc_tw_key state_dir
+1	pc_tw_key state_on_tmpfs
+1	pc_tw_key state_reason
+2	pc_tw_key status
+2	pc_tw_key still_s
+1	pc_tw_key still_up
+2	pc_tw_key stopped
+1	pc_tw_key stopping
+1	pc_tw_key storage_class
+1	pc_tw_key storage_failed
+5	pc_tw_key stored
+1	pc_tw_key stored deleted
+1	pc_tw_key stored_bytes
+1	pc_tw_key stored_n
+2	pc_tw_key stores
+2	pc_tw_key stream
+1	pc_tw_key streams
+1	pc_tw_key stuck
+1	pc_tw_key subs
+1	pc_tw_key subscribed
+1	pc_tw_key subscribers
+1	pc_tw_key sweep_gate
+1	pc_tw_key switching
+1	pc_tw_key sync
+2	pc_tw_key sync_bs
+1	pc_tw_key sync_held
+1	pc_tw_key sync_hold_ms
+1	pc_tw_key sync_holds
+2	pc_tw_key sync_iops
+1	pc_tw_key synced
+1	pc_tw_key synced_seq
+5	pc_tw_key t
+2	pc_tw_key table
+1	pc_tw_key tail_released
+1	pc_tw_key taken_over
+1	pc_tw_key target
+3	pc_tw_key term
+1	pc_tw_key term_unpersisted
+2	pc_tw_key text
+1	pc_tw_key theirs
+1	pc_tw_key threads
+1	pc_tw_key thresholds
+1	pc_tw_key through
+1	pc_tw_key ticks_shed
+1	pc_tw_key tier
+1	pc_tw_key timeouts
+2	pc_tw_key tls
+3	pc_tw_key to
+1	pc_tw_key tombstones_retained
+2	pc_tw_key too_big
+1	pc_tw_key top
+1	pc_tw_key total
+1	pc_tw_key total_mb
+2	pc_tw_key tracking
+1	pc_tw_key tracking_other_server
+1	pc_tw_key trim
+1	pc_tw_key trim_last_bytes
+2	pc_tw_key truncated
+1	pc_tw_key truncated_collections
+1	pc_tw_key ts
+1	pc_tw_key ts_ms
+10	pc_tw_key ttl
+3	pc_tw_key udp
+1	pc_tw_key udp_blocked_saves
+1	pc_tw_key udp_restored
+1	pc_tw_key unadmitted
+3	pc_tw_key unanswered
+1	pc_tw_key unchecked
+1	pc_tw_key uncompared
+1	pc_tw_key unhealed
+1	pc_tw_key unknown
+1	pc_tw_key unknown_commands
+1	pc_tw_key unserved_slots
+1	pc_tw_key unsynced
+1	pc_tw_key untracked_fills
+1	pc_tw_key unwatched
+1	pc_tw_key up
+1	pc_tw_key updated
+2	pc_tw_key upfill
+1	pc_tw_key upgrade
+1	pc_tw_key upload
+1	pc_tw_key upstream
+1	pc_tw_key upstreams
+3	pc_tw_key uptime_s
+1	pc_tw_key uring_usable
+1	pc_tw_key us
+2	pc_tw_key usable
+2	pc_tw_key usec
+1	pc_tw_key used_pct
+1	pc_tw_key used_segments
+3	pc_tw_key v
+2	pc_tw_key val
+1	pc_tw_key valid
+10	pc_tw_key value
+2	pc_tw_key values
+3	pc_tw_key ver
+1	pc_tw_key verb
+1	pc_tw_key verify
+6	pc_tw_key version
+1	pc_tw_key wait_ms
+1	pc_tw_key waiting
+1	pc_tw_key waiting_for
+1	pc_tw_key waits_for
+1	pc_tw_key wal
+2	pc_tw_key wal_total_mb
+1	pc_tw_key walked_at
+1	pc_tw_key walks
+1	pc_tw_key was
+4	pc_tw_key why
+1	pc_tw_key win_calls
+1	pc_tw_key win_expired
+1	pc_tw_key win_fsync_max_us
+1	pc_tw_key win_hits
+2	pc_tw_key win_max_us
+1	pc_tw_key win_misses
+1	pc_tw_key win_p50_us
+1	pc_tw_key win_p999_us
+1	pc_tw_key win_p99_us
+1	pc_tw_key win_pend_peak
+1	pc_tw_key win_removes
+2	pc_tw_key win_s
+1	pc_tw_key win_stores
+1	pc_tw_key win_usec
+1	pc_tw_key wire_epoch
+1	pc_tw_key wire_epochs
+1	pc_tw_key wire_ver_refused
+1	pc_tw_key witnesses
+1	pc_tw_key worker
+3	pc_tw_key workers
+1	pc_tw_key workers_uring
+1	pc_tw_key write_through
+1	pc_tw_key writer_busy_pct
+1	pc_tw_key writer_cpu_us
+1	pc_tw_key writers_paused
+1	pc_tw_key writes
+1	pc_tw_key written
+2	pc_tw_key wrongtype
