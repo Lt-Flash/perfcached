@@ -54,7 +54,7 @@ EOF
 start() {
 	eval "B$1=$2"
 	[ "$2" = old ] && bin=$OLD || bin=$NEW
-	o=$(($(wc -c < "$D/n$1.log" 2>/dev/null || echo 0) + 1))
+	o=$(($(wc -c 2>/dev/null < "$D/n$1.log" || echo 0) + 1))
 	echo "=== start as $2" >> "$D/n$1.log"
 	"$bin" -f "$D/n$1.conf" >> "$D/n$1.log" 2>&1 &
 	echo $! > "$D/n$1.pid"
@@ -118,17 +118,28 @@ seen 17121 n 300 && seen 17123 n 300 && ok "B: ... all 300 read back on both ref
 seen 17122 o 300 && ok "B: ... all 300 read back on this build" ||
 	bad "B: the reference's writes on this build: $(mf check 17122 o 300) of 300"
 
-# ---- C: the same /stats keys from both builds, compared member to member
-M=$(master 1 2 3)
-R=1; [ "$M" = 1 ] && R=3
-mf keydiff "1712$R" 17122 > "$D/keys.diff"
-nk=$(head -1 "$D/keys.diff")
-if [ "${nk:-0}" -gt 0 ] 2>/dev/null && [ "$(w "$(st 2)" 1)" = "$(w "$(st $R)" 1)" ] && [ "$(wc -l < "$D/keys.diff")" = 1 ]; then
-	ok "C: node 2 (this build) and node $R (reference), both $(w "$(st 2)" 1)s: the same $nk /stats keys"
-else
-	bad "C: /stats keys differ between this build and the reference (- reference, + this build):"
-	tail -n +2 "$D/keys.diff" | sed 's/^/  /' | head -20
-fi
+# ---- C: the same /stats keys from both builds, compared member to member (a master's keys are
+# its own); tried here, after D and after E - wherever a member of each build first exists
+CDONE=
+keycmp() { # keycmp <when>
+	[ -n "$CDONE" ] && return
+	NM= OM=
+	for n in 1 2 3; do
+		[ "$(w "$(st $n)" 1)" = member ] || continue
+		[ "$(bin_of $n)" = new ] && NM=${NM:-$n} || OM=${OM:-$n}
+	done
+	[ -n "$NM" ] && [ -n "$OM" ] || return
+	CDONE=1
+	mf keydiff "1712$OM" "1712$NM" > "$D/keys.diff"
+	nk=$(head -1 "$D/keys.diff")
+	if [ "${nk:-0}" -gt 0 ] 2>/dev/null && [ "$(wc -l < "$D/keys.diff")" = 1 ]; then
+		ok "C ($1): members node $NM (this build) and node $OM (reference): the same $nk /stats keys"
+	else
+		bad "C ($1): /stats keys differ between member $NM (this build) and member $OM (reference) (- reference, + this build):"
+		tail -n +2 "$D/keys.diff" | sed 's/^/  /' | head -20
+	fi
+}
+keycmp "after B"
 
 # ---- D: the master killed: the other two elect; it returns as this build (so both builds stay)
 M=$(master 1 2 3)
@@ -148,6 +159,7 @@ formed 1 2 3 && ok "D: node $M back as $NB: one fleet of three again" ||
 seen "1712$M" d 200 && seen "1712$M" n 300 && ok "D: ... and it holds what was written before and while it was away" ||
 	bad "D: node $M ($NB) holds $(mf check "1712$M" n 300)/300 and $(mf check "1712$M" d 200)/200"
 norefuse D 1 2 3
+keycmp "after D"
 
 # ---- E: mastership on this build: every reference node is killed, so only this build can elect
 # (the standby, else the highest address, wins); the reference nodes return as members of its fleet
@@ -168,6 +180,9 @@ if [ -n "$M" ] && [ "$(bin_of $M)" = new ]; then
 else
 	bad "E: this build never took mastership: $(st 1) | $(st 2) | $(st 3)"
 fi
+
+keycmp "after E"
+[ -n "$CDONE" ] || bad "C: no moment with a member of each build to compare: $(st 1) | $(st 2) | $(st 3)"
 
 # ---- F: nothing in any log a mixed fleet should not cause
 for n in 1 2 3; do
