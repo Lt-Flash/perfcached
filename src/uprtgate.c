@@ -674,7 +674,6 @@ int pc_upstream_resp_gate(pcache_htable_t *ht, const char *col, size_t collen,
 				}
 			}
 			fwp = &fw;
-			n = all ? nargs - 1 : 1;
 			rc = pc_upstream_gate_fw(ht, col, collen, cls, del,
 				(const char *const *)argv + 1, argl + 1, n, verdict, &g,
 				fwp);

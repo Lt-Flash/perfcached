@@ -167,6 +167,15 @@ int clbulk_offer(struct clbulk *b, unsigned char *buf, size_t len, unsigned int 
 	offered_to = *to;
 	return 1;
 }
+/* the build copy's allocation made to fail (linked with --wrap=malloc): only a request of
+ * exactly fail_size bytes, so nothing else the test or the module allocates is touched */
+static size_t fail_size;
+void *__real_malloc(size_t n);
+void *__wrap_malloc(size_t n);
+void *__wrap_malloc(size_t n)
+{
+	return fail_size && n == fail_size ? NULL : __real_malloc(n);
+}
 void pc_upg_relay_note(uint32_t addr_be, unsigned int status)
 {
 	if (notes < 16) {
@@ -523,6 +532,15 @@ int main(void)
 	CHK(pc_cluster_stage_relay(data, sizeof data, sha, sig, "0.7.5.5", &older) == 0 && notes == 4 &&
 		note_status[2] == PC_UPG_RELAY_SENDING && note_status[3] == PC_UPG_RELAY_BUSY,
 		"the offer refused after 'sending': busy follows");
+	offer_ok = 1;
+	member(4, 5, CLMEMB_FEAT_STAGE);
+	counters_reset();
+	fail_size = T_STAGE_HDR + 7 + sizeof data;
+	CHK(pc_cluster_stage_relay(data, sizeof data, sha, sig, "0.7.5.5", &older) == 0 && offers == 0 &&
+		notes == 3 && note_status[1] == PC_UPG_RELAY_BUSY && note_addr[1] == htonl(0x0a000005u) &&
+		note_status[2] == PC_UPG_RELAY_BUSY && note_addr[2] == htonl(0x0a000006u),
+		"no memory for the copy: that member busy, and the next one still gets its note");
+	fail_size = 0;
 
 	counters_reset();
 	printf("%s (%d failure%s)\n", fails ? "FAIL" : "PASS", fails, fails == 1 ? "" : "s");

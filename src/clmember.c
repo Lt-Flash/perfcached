@@ -513,10 +513,8 @@ void membership_tick(void)
 		static long long last_tick;
 
 		if (last_tick && now - last_tick > SELF_LATE_MS) {
-			long long hold = now - last_tick;
+			long long hold = now - last_tick;  /* > SELF_LATE_MS here */
 
-			if (hold < SELF_LATE_MS)
-				hold = SELF_LATE_MS;
 			self_late_until = now + hold;
 			self_late_n++;
 			LM_NOTICE("cluster: this node's own loop ran %lld ms late - "

@@ -237,11 +237,13 @@ void pc_conn_resume_wal(void)
 	for (c = list; c; c = next) {
 		next = c->walp_next;
 		c->walp_next = NULL;
-		if (!c->wal_paused || c->dead)
+		if (!c->wal_paused)
 			continue;
 		c->wal_paused = 0;
 		walp_here--;
 		__atomic_sub_fetch(&walp_now_all, 1, __ATOMIC_RELAXED);
+		if (c->dead)
+			continue;              /* off the list and the count; destroyed later */
 		/* what it sent meanwhile first: a receive armed before it could
 		 * pause again would add to the held input every round (io_uring) */
 		if ((c->ep < 0 ? conn_take(c, NULL, 0) : process_plaintext(c)) < 0) {

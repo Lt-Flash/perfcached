@@ -171,8 +171,28 @@ int main(void)
 	a = A(10);
 	shout_mismatch(&a, PC_MODE_SPREAD, 0, 1, 2, 1);
 	CHK(!strstr(logbuf, "The WAL posture differs"), "F: its WAL posture (1, none) the same as ours: not mentioned");
+	/* an IPv6 peer: its address, not the IPv4 bytes it does not have (flowinfo 0 read as an
+	 * empty slot's s_addr kept every IPv6 refusal silent) */
+	{
+		pc_addr v6;
+
+		memset(&v6, 0, sizeof v6);
+		v6.in6.sin6_family = AF_INET6;
+		v6.in6.sin6_port = htons(6480);
+		inet_pton(AF_INET6, "fd00::8", &v6.in6.sin6_addr);
+		logbuf[0] = 0;
+		i = n_err;
+		shout_mismatch(&v6, PC_MODE_SPREAD, 0, 1, 2, 0);
+		CHK(n_err > i && strstr(logbuf, "REFUSING peer fd00::8"), "F: an IPv6 peer's first refusal is logged");
+		logbuf[0] = 0;
+		shout_mismatch(&v6, PC_MODE_SPREAD, 0, 1, 2, 0);
+		CHK(logbuf[0] == 0, "F: ... and only once");
+		inet_pton(AF_INET6, "fd00::9", &v6.in6.sin6_addr);
+		shout_mismatch(&v6, PC_MODE_SPREAD, 0, 1, 2, 0);
+		CHK(strstr(logbuf, "REFUSING peer fd00::9") != NULL, "F: another IPv6 peer has its own slot");
+	}
 	for (i = 0; i < PC_CL_MAXPEER; i++)
-		C.cfg_shouted[i].s_addr = htonl(0x0b000000u | (unsigned)i) | (i ? 0 : 1);
+		pc_addr_from_v4(&C.cfg_shouted[i], htonl(0x0b000000u | (unsigned)i), 6480);
 	logbuf[0] = 0;
 	rl_ok = 0;
 	a = A(11);

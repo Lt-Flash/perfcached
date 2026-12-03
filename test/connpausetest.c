@@ -241,10 +241,10 @@ int main(void)
 	c->dead = 1;
 	plain_rc[0] = 0;
 	pc_conn_resume_wal();
-	CHK(!strcmp(served, "a") && !a->wal_paused && pc_conn_wal_paused_open() == 1 && c->wal_paused,
-		"C: room again - a served; dead c dropped from the list, still counted");
+	CHK(!strcmp(served, "a") && !a->wal_paused && pc_conn_wal_paused_open() == 0 && !c->wal_paused,
+		"C: room again - a served; dead c off the list and the count at once");
 	wal_unlink(c);
-	CHK(pc_conn_wal_paused_open() == 0, "C: c unlinked by its destroy - 0");
+	CHK(pc_conn_wal_paused_open() == 0, "C: its destroy's unlink then takes nothing more - 0");
 
 	/* D: replies held for a WAL sync */
 	a = C(0);

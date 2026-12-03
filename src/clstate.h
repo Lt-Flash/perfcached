@@ -92,7 +92,7 @@ struct cl_state {
 	int cfg_wal;                   /* 1 = this node logs a WAL */
 	int cfg_resp_port;             /* this node's RESP door: CLUSTER replies advertise
 	                                * it, since the native door is Noise off-box */
-	struct in_addr cfg_shouted[PC_CL_MAXPEER];
+	pc_addr cfg_shouted[PC_CL_MAXPEER];   /* either family; empty = a free slot */
 	unsigned long long cfg_refused;
 	pc_addr mcast_dst;  /* group:port */
 	pc_addr self_addr;  /* advertised unicast addr */

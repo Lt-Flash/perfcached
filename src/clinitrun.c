@@ -41,6 +41,17 @@
 #include "clident.h"
 #include "clrecwalk.h"
 
+/* a refusal after the sockets opened: neither is left behind */
+static int init_refused(void)
+{
+	if (C.mfd >= 0)
+		close(C.mfd);
+	if (C.fd >= 0)
+		close(C.fd);
+	C.mfd = C.fd = -1;
+	return -1;
+}
+
 int pc_cluster_init(const char *mcast_addr, int mcast_port,
 		const char *advertise, const uint8_t psk[PC_NOISE_KEYLEN],
 		int pull_timeout_ms, int negative_ms, int tombstone_ms,
@@ -359,7 +370,7 @@ int pc_cluster_init(const char *mcast_addr, int mcast_port,
 	if (bind(C.fd, &sa.sa, pc_addr_len(&sa)) != 0) {
 		LM_ERR("cluster: cannot bind %s:%d (%s)\n",
 			inet_ntoa(self_ip), mcast_port, strerror(errno));
-		return -1;
+		return init_refused();
 	}
 	C.self_addr = sa;
 	clrpt_set_source(&C.self_addr);    /* the receiver gates on our host */
@@ -369,7 +380,7 @@ int pc_cluster_init(const char *mcast_addr, int mcast_port,
 	 * TCP frame lane - nothing fragments */
 	if (cl_unicast && cl_max_dgram > 0) {
 		if (clane_start(&C.self_addr, cl_lane_port - mcast_port) != 0)
-			return -1;
+			return init_refused();
 		clsend_set_lane(clane_send, (size_t)cl_max_dgram, clane_forced);
 		LM_NOTICE("cluster: frames over %d bytes go by the TCP frame lane "
 			"(port %d)\n", cl_max_dgram, cl_lane_port);
@@ -402,7 +413,7 @@ int pc_cluster_init(const char *mcast_addr, int mcast_port,
 		goto group_done;
 	C.mfd = socket(AF_INET, SOCK_DGRAM, 0);
 	if (C.mfd < 0)
-		return -1;
+		return init_refused();
 	setsockopt(C.mfd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof one);
 	setsockopt(C.mfd, SOL_SOCKET, SO_RXQ_OVFL, &one, sizeof one);
 #ifdef IP_PKTINFO
@@ -424,7 +435,7 @@ int pc_cluster_init(const char *mcast_addr, int mcast_port,
 	if (bind(C.mfd, &sa.sa, pc_addr_len(&sa)) != 0) {
 		LM_ERR("cluster: cannot bind multicast rx port %d (%s)\n",
 			mcast_port, strerror(errno));
-		return -1;
+		return init_refused();
 	}
 	memset(&mreq, 0, sizeof mreq);
 	mreq.imr_multiaddr = C.mcast_dst.in4.sin_addr;
@@ -433,7 +444,7 @@ int pc_cluster_init(const char *mcast_addr, int mcast_port,
 	        sizeof mreq) != 0) {
 		LM_ERR("cluster: cannot join group %s (%s)\n", mcast_addr,
 			strerror(errno));
-		return -1;
+		return init_refused();
 	}
 	fcntl(C.mfd, F_SETFL, O_NONBLOCK);
 group_done:

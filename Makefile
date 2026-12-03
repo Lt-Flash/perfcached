@@ -640,7 +640,7 @@ clinitruntest: test/clinitruntest.c src/clinitrun.o src/pcaddr.o src/clstate.h
 	$(CC) $(CFLAGS) -Isrc -o $@ test/clinitruntest.c src/clinitrun.o src/pcaddr.o
 
 clbulkiotest: test/clbulkiotest.c src/clbulkio.o src/clpeers.o src/pcaddr.o src/clbulkio.h src/clstate.h
-	$(CC) $(CFLAGS) -Isrc -o $@ test/clbulkiotest.c src/clbulkio.o src/clpeers.o src/pcaddr.o -lpthread
+	$(CC) $(CFLAGS) -Isrc -o $@ test/clbulkiotest.c src/clbulkio.o src/clpeers.o src/pcaddr.o -lpthread -Wl,--wrap=malloc
 
 # the bootstrap decision: rounds, deadlines, the handoff
 clboottest: test/clboottest.c src/pcaddr.o src/clboot.o

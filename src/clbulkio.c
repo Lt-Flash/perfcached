@@ -726,8 +726,10 @@ int pc_cluster_stage_relay(const void *data, size_t len,
 			continue;
 		}
 		b = malloc(tot);
-		if (!b)
-			break;
+		if (!b) {                      /* each member still gets its note */
+			pc_upg_relay_note(m[i].addr.s_addr, PC_UPG_RELAY_BUSY);
+			continue;
+		}
 		p64(b, (unsigned long long)len);
 		memcpy(b + 8, sha, 32);
 		b[40] = sig != NULL;

@@ -361,7 +361,7 @@ static void *drain_main(void *arg)
 				if (ok) {
 					/* the sweep takes the keys that belong HERE (the owner's
 					 * in shard, a holder's in spread); the rest are skipped */
-					int q = qs_in();   /* the table, for this page only */
+					int qt = qs_in();  /* the table, for this page only */
 					pcache_htable_t *ht = pc_store_find(uc->name,
 						uc->nlen);
 					int m = 0;
@@ -376,7 +376,7 @@ static void *drain_main(void *arg)
 						ks[m] = ks[i];
 						kl[m++] = kl[i];
 					}
-					qs_out(q);
+					qs_out(qt);
 					for (i = m; i < n; i++)
 						ks[i] = NULL;
 					done += n - m;

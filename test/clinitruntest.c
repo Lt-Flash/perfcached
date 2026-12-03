@@ -114,7 +114,14 @@ int clmesh_targets(pc_addr *out, int cap, const pc_addr *self, long long now_ms)
 void clsend_init(int fd, const uint8_t *psk, clsend_xmit_fn xmit) { (void)xmit; sends_init++; send_fd = fd; send_key = psk; }
 void clsend_set_accept(const uint8_t *psk) { accepts++; accept_key = psk; }
 void clsend_set_lane(clsend_lane_fn lane, size_t min, clsend_forced_fn forced) { (void)lane; (void)min; (void)forced; }
-int clane_start(const pc_addr *self_cluster, int lane_off) { (void)self_cluster; (void)lane_off; lane_starts++; return 0; }
+static int lane_rc, lane_fd = -1;
+int clane_start(const pc_addr *self_cluster, int lane_off)
+{
+	(void)self_cluster; (void)lane_off;
+	lane_starts++;
+	lane_fd = C.fd;                    /* the cluster socket, open by now */
+	return lane_rc;
+}
 int clane_send(const pc_addr *to, const unsigned char *sealed, size_t n) { (void)to; (void)sealed; (void)n; return 0; }
 int clane_forced(const pc_addr *to) { (void)to; return 0; }
 void clrpt_set_source(const pc_addr *src) { rpt_src = src; }
@@ -327,6 +334,15 @@ int main(void)
 	cl_lane_port = 9000;
 	CHK(init(NULL, 0, "127.0.0.1", NULL, NULL) == 0 && lane_starts == 1,
 		"unicast with max_datagram: the frame lane starts");
+	world();
+	cl_max_dgram = 1200;
+	cl_lane_port = 9000;
+	lane_rc = -1;
+	lane_fd = -1;
+	CHK(init(NULL, 0, "127.0.0.1", NULL, NULL) == -1 && lane_starts == 1 && lane_fd >= 0 && C.fd == -1 &&
+		fcntl(lane_fd, F_GETFD) == -1 && errno == EBADF,
+		"the frame lane refused after the cluster socket opened: refused, and the socket closed");
+	lane_rc = 0;
 
 	printf("--- C: the test hooks\n");
 	world();

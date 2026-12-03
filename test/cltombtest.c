@@ -230,14 +230,19 @@ int main(void)
 	pc_ack_fleet_report(m11, 0xA2, 1, 20, now);
 	recovered = 5;
 	ids[0] = 11; ids[1] = 12;
+	resync_cleared = 0;
 	acks_boot_floors(ids, 2);
-	CHK(n_floors == 0 && pc_ack_floor(0xA1, 1, 1) == CLACK_NEW,
-		"C: a node that replayed records (not back empty, no resync) floors nothing");
-	recovered = 0;
+	CHK(n_floors == 0 && pc_ack_floor(0xA1, 1, 1) == CLACK_NEW && resync_cleared == 1,
+		"C: a node that replayed records (not back empty, no resync) floors nothing; the pick clears the flag all the same");
 	ids[1] = 13;
+	resync_floor = 1;
+	resync_cleared = 0;
 	acks_boot_floors(ids, 2);
-	CHK(n_floors == 0 && !resync_cleared, "C: a candidate announcing no marks (13): nothing floored, no clear");
+	CHK(n_floors == 0 && resync_floor == 0 && resync_cleared == 1,
+		"C: a resync's candidate announcing no marks (13): nothing floored, and the flag does not outlive the pick");
+	recovered = 0;
 	ids[1] = 12;
+	resync_cleared = 0;
 	acks_boot_floors(ids, 2);
 	CHK(n_floors == 1 && pc_ack_floor(0xA1, 1, 30) == CLACK_DUP && pc_ack_floor(0xA1, 1, 31) == CLACK_NEW,
 		"C: back empty: 0xA1 floored at 30 (the lower of 40 and 30) - %llu floor", n_floors);

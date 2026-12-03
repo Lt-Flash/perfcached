@@ -362,8 +362,6 @@ void pc_proto_pull_complete(const struct pc_pull_done *d)
 	}
 plain:
 	pull_complete_body(d, d->kind == PC_DONE_JSON && d->jop == PC_JOP_GET);
-	if (rendered)
-		pc_tw_free(&rt);
 }
 
 /* a pull found the key: this node keeps nothing (shard; spread on a non-holder), a passive

@@ -129,13 +129,15 @@ void shout_mismatch(const pc_addr *from, int their_mode,
 	int i, slot = -1;
 
 	for (i = 0; i < PC_CL_MAXPEER; i++) {
-		if (C.cfg_shouted[i].s_addr == from->in4.sin_addr.s_addr)
+		if (pc_addr_is_empty(&C.cfg_shouted[i])) {
+			if (slot < 0)
+				slot = i;
+		} else if (pc_addr_eq_host(&C.cfg_shouted[i], from)) {
 			return;
-		if (slot < 0 && !C.cfg_shouted[i].s_addr)
-			slot = i;
+		}
 	}
 	if (slot >= 0)
-		C.cfg_shouted[slot] = from->in4.sin_addr;
+		C.cfg_shouted[slot] = *from;
 	else if (!pc_logrl_ok(LRL_CFG_MISMATCH, from))
 		return;                /* table full: the shared rate limit */
 	/* the keepalive carries only the peer's mode and eager, so print ALL our digest inputs to

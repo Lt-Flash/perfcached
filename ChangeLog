@@ -8,11 +8,23 @@
           0.7.5.2, 0.7.5.3's stricter config check applies: run
           perfcached -C on each node's config before restarting it.
           libperfd stays 0.7.6.3.
-        * [code] A release of code shape only: the largest source files
-          (the cluster, upstream, verb and protocol code) are cut into
-          modules, each with its own unit test.  No behaviour, cluster
-          wire, config, log line or /stats key changes; a fleet mixing
-          0.7.5.3 and 0.7.5.5 nodes cannot tell them apart.
+        * [code] The largest source files (the cluster, upstream, verb
+          and protocol code) are cut into modules, each with its own
+          unit test.  No cluster wire, config, log text or /stats key
+          changes; a fleet mixing 0.7.5.3 and 0.7.5.5 nodes cannot tell
+          them apart.
+        * [cluster] A config mismatch from an IPv6 peer is logged; it
+          was refused but never said.
+        * [cluster] A node resynced or rejoined whose bootstrap had a
+          candidate announcing no acknowledgement marks no longer keeps
+          the resync's floor for a later bootstrap.
+        * [upgrade] A staged build relayed to the fleet: a member whose
+          copy could not be allocated is reported busy, and the members
+          after it still get theirs (they were left without a status).
+        * [stats] A connection that died while held for WAL room leaves
+          the held-writers count at once.
+        * [cluster] A cluster init refused after its sockets opened
+          closes them.
 
 ========================== Release 0.7.5.3 =============================
 

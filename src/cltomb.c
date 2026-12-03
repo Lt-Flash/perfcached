@@ -83,7 +83,7 @@ static int bfl_cb(uint64_t member, uint32_t incarn, uint64_t oid,
 	return 0;
 }
 
-void acks_boot_floors(const int *ids, int n)
+static void boot_floors(const int *ids, int n)
 {
 	int i, k;
 
@@ -113,7 +113,12 @@ void acks_boot_floors(const int *ids, int n)
 		LM_NOTICE("cluster: %s - %llu numbering space(s) floored at "
 			"what the bootstrap's sources confirmed\n", cl_resync_floor()
 			? "resynced" : "came back empty", cl_st_acks_floors_read());
-	cl_resync_floor_clear();           /* once, at the pick */
+}
+
+void acks_boot_floors(const int *ids, int n)
+{
+	boot_floors(ids, n);
+	cl_resync_floor_clear();           /* once, at the pick - whichever way it returned */
 }
 
 /* a delete is broadcast once: a peer back from a silence gets every one retained after its

@@ -210,10 +210,12 @@ a secret and a second `unix =` listener are refused at start - run
 `upstream_writes = through` a multi-key write mixing keys inside and
 outside `upstream_prefixes` is refused.
 
-**0.7.5.5** changes only the shape of the code: the largest source files
-are cut into modules, each with its own unit test.  Behaviour, the
-cluster wire, the config, the log lines and the /stats keys are those
-of 0.7.5.3, and a fleet of the two mixed cannot tell them apart.  It
+**0.7.5.5** cuts the largest source files into modules, each with its
+own unit test, and carries a handful of small fixes (an IPv6 peer's
+config mismatch logged, a staged build's relay status for every
+member, among others - see the [ChangeLog](ChangeLog)).  The cluster
+wire, the config, the log text and the /stats keys are those of
+0.7.5.3, and a fleet of the two mixed cannot tell them apart.  It
 rolls node by node from any 0.7.5.x; from 0.7.5, 0.7.5.1 or 0.7.5.2,
 0.7.5.3's stricter config check applies (`perfcached -C` first).
 
