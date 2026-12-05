@@ -13,6 +13,7 @@
 #include "clfwd.h"
 #include "clmsg.h"
 #include "clpeers.h"
+#include "clres.h"
 #include "clretain.h"
 #include "clstate.h"
 #include "cltomb.h"
@@ -34,7 +35,8 @@ long long cl_now_ms(void) { return now; }
 int cl_enabled(void) { return 1; }
 int cl_node_id(void) { return 1; }
 const unsigned char *cl_self_ident(void) { return self_id; }
-const struct clres *cl_reserved(void) { return NULL; }
+static struct clres RS;
+const struct clres *cl_reserved(void) { return &RS; }
 long long cl_reserve_ms(void) { return 60000; }
 long long cl_witness_grace_ms(void) { return 5000; }
 long long cl_acks_stuck_ms(void) { return 30000; }
@@ -44,7 +46,8 @@ int cl_resync_floor(void) { return resync_floor; }
 void cl_resync_floor_clear(void) { resync_cleared++; resync_floor = 0; }
 void cl_st_acks_floors(void) { n_floors++; }
 unsigned long long cl_st_acks_floors_read(void) { return n_floors; }
-void cl_st_tomb_forgotten(unsigned long long n) { (void)n; }
+static unsigned long long n_forgot;
+void cl_st_tomb_forgotten(unsigned long long n) { n_forgot += n; }
 void cl_st_gap_asked(void) { n_asked++; }
 void cl_st_gap_tail(void) { n_tail++; }
 void cl_st_gap_resent(void) { n_resent++; }
@@ -421,6 +424,49 @@ int main(void)
 		}
 		CHK(n_over == 1 && other == 0,
 			"J: neither the current run 7 (a member announcing 50 of it) nor run 4 is asked for or floored");
+	}
+
+	/* ---- K: acks_forget_tick - a space's origin that no longer reports its own finished run
+	 * (dropped, held whole) holds none of its deletes here; any other silent member still does (T606) */
+	{
+		uint64_t oth3 = 0x5151;
+		unsigned long long f0;
+		char key[16];
+
+		for (k = 0; k < (unsigned int)PT.n_peers; k++)
+			PT.peers[k].last_seen_ms = now;
+		acks_forget_tick(1001);            /* the spaces of A-J settle first */
+		CHK(pc_ack_floor(m12, 2, 20) == CLACK_NEW && pc_ack_floor(oth3, 1, 10) == CLACK_NEW,
+			"K: (setup) node 12's finished run 2 held here whole to 20, origin 0x5151's run to 10");
+		for (k = 1; k <= 20; k++) {
+			snprintf(key, sizeof key, "o%u", k);
+			clretain_note_n("c", 1, key, strlen(key), 200 + k, 1000, m12, 2, k);
+		}
+		for (k = 1; k <= 10; k++) {
+			snprintf(key, sizeof key, "q%u", k);
+			clretain_note_n("c", 1, key, strlen(key), 300 + k, 1000, oth3, 1, k);
+		}
+		/* every other member confirms both runs whole; node 12 reports nothing of its own run 2,
+		 * nor of 0x5151's - of which it is not the origin */
+		pc_ack_fleet_member(fnv1a64(p13->ident, 16), 3);
+		pc_ack_fleet_report(m11, m12, 2, 20, now);
+		pc_ack_fleet_report(m11, oth3, 1, 10, now);
+		pc_ack_fleet_report(fnv1a64(p13->ident, 16), m12, 2, 20, now);
+		pc_ack_fleet_report(fnv1a64(p13->ident, 16), oth3, 1, 10, now);
+		pc_ack_fleet_report(fnv1a64(pz->ident, 16), m12, 2, 20, now);
+		pc_ack_fleet_report(fnv1a64(pz->ident, 16), oth3, 1, 10, now);
+		p12->last_seen_ms = now;
+		p12->boot_ms = now - 10000;        /* up 10 s: its slice may not have reached run 2 yet */
+		f0 = n_forgot;
+		acks_forget_tick(1001);
+		CHK(n_forgot == f0,
+			"K: node 12 up 10 s and silent on its run 2: kept for it (its keepalive slice may not be there yet)");
+		p12->boot_ms = now - 120000;       /* up 2 min: past a full rotation, so silence is a drop */
+		acks_forget_tick(1001);
+		CHK(n_forgot - f0 == 20,
+			"K: node 12 up 2 min and silent on its own run 2: its 20 deletes forgotten here (%llu)", n_forgot - f0);
+		CHK(clretain_forget(oth3, 1, 10, 1001) == 10,
+			"K: 0x5151's run, which node 12 does not report either: its 10 kept for node 12 until then");
 	}
 
 	printf("cltombtest: %s\n", fails ? "FAILED" : "passed");

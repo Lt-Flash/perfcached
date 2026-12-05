@@ -272,6 +272,50 @@ static int member_node(uint64_t h)
 	return 0;
 }
 
+/* the members whose marks hold a space's retained deletes: every one but the space's origin when
+ * that one no longer reports it - its own finished run, held whole and dropped (space_drop_ok); it
+ * never needs its own deletes again, while a member that reports nothing of a space reads as having
+ * confirmed none of it, so the others kept them for it for good (T606; a mark it does report below
+ * the others is a tail it asks for, T605) */
+static uint64_t smembers[PC_CL_MAXPEER + CLRES_MAX];
+#define ORIGIN_SETTLE_MS 60000             /* past a full rotation of its announced marks */
+
+static int space_run_over(uint64_t oid, uint32_t incarn);
+
+/* the origin is a live member, up long enough that a space it does not report is one it dropped,
+ * not one its rotating keepalive slice has not reached yet */
+static int origin_settled(uint64_t oid, long long now)
+{
+	int k;
+
+	for (k = 0; k < cl_peers()->n_peers; k++) {
+		struct peer *p = &cl_peers()->peers[k];
+
+		if (__atomic_load_n(&p->node, __ATOMIC_ACQUIRE) && p->has_ident &&
+		    fnv1a64(p->ident, sizeof p->ident) == oid)
+			return clpeers_live(p, now) && p->boot_ms && now - p->boot_ms >= ORIGIN_SETTLE_MS;
+	}
+	return 0;
+}
+
+static int space_members(uint64_t oid, uint32_t incarn, int nm, long long now)
+{
+	uint64_t m;
+	int d, n = 0, skip = -1;
+
+	for (d = 0; d < nm; d++) {
+		if (fmembers[d] == oid) {
+			if (skip < 0)
+				skip = !pc_ack_fleet_mark(fmembers[d], oid, incarn, &m) &&
+					space_run_over(oid, incarn) && origin_settled(oid, now);
+			if (skip)
+				continue;
+		}
+		smembers[n++] = fmembers[d];
+	}
+	return n;
+}
+
 static long long own_progress(uint64_t oid, uint32_t incarn, uint64_t mark,
 		long long now)
 {
@@ -467,10 +511,11 @@ void acks_forget_tick(unsigned int now_s)
 	pc_ack_each(fsp_cb, NULL);         /* collected: no lock held below */
 	for (i = 0; i < fspn; i++) {
 		uint64_t lo = fspv[i].mark;    /* this node's own confirmed */
+		int sn = space_members(fspv[i].oid, fspv[i].incarn, nm, now);
 
-		if (nm) {
+		if (sn) {
 			uint64_t f = pc_ack_fleet_min(fspv[i].oid, fspv[i].incarn,
-				fmembers, nm);
+				smembers, sn);
 
 			if (f < lo)
 				lo = f;

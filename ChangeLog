@@ -25,7 +25,9 @@
           confirmed, kept them retained on every peer for good and
           raised cluster.acks_stuck naming itself; it now asks the
           members for the rest and, when nobody resends them, moves its
-          mark past them.
+          mark past them.  And a node that dropped an earlier run of its
+          own, held whole, no longer has its peers keep that run's
+          deletes for it.
         * [cluster] A config mismatch from an IPv6 peer is logged; it
           was refused but never said.
         * [cluster] A node resynced or rejoined whose bootstrap had a
