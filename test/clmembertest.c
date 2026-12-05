@@ -64,7 +64,8 @@ static int forgets, refuse_notes, refuse_master, shouts, joins, adopts, adopted,
 static int term_seens, members_checks, follows, join_reqs, alive_sends, malive_sends, boots;
 static int becomes, become_founded, gones, gone_why, col_syncs, stages, admit_ticks, admit_alives;
 static int publishes, pub_node, pub_start, holders, holder_node, clients, ack_clears, ack_reports;
-static int back_checks, lamports, reconciles;
+static int back_checks, lamports, reconciles, ack_beats;
+static unsigned int beat_nspaces;
 static unsigned int pub_total, pub_live, pub_incarn;
 static const unsigned char *pub_ident;
 static const pc_addr *join_to;
@@ -161,6 +162,7 @@ void acks_back_check(struct peer *p, uint64_t member, long long was, long long t
 	back_was = was;
 }
 void pc_ack_fleet_clear(uint64_t member) { (void)member; ack_clears++; }
+void pc_ack_fleet_beat(uint64_t member, unsigned int nspaces) { (void)member; ack_beats++; beat_nspaces = nspaces; }
 int pc_ack_fleet_report(uint64_t member, uint64_t oid, uint32_t sincarn, uint64_t mark, long long t)
 {
 	(void)member; (void)oid; (void)sincarn; (void)mark; (void)t;
@@ -257,6 +259,8 @@ static void counters_reset(void)
 	malive_sends = boots = becomes = become_founded = gones = gone_why = col_syncs = 0;
 	stages = admit_ticks = admit_alives = publishes = pub_node = pub_start = holders = 0;
 	holder_node = clients = ack_clears = ack_reports = back_checks = lamports = reconciles = 0;
+	ack_beats = 0;
+	beat_nspaces = 0;
 	pub_total = pub_live = pub_incarn = 0;
 	pub_ident = NULL;
 	join_to = NULL;
@@ -422,6 +426,7 @@ int main(void)
 	next_a.sole_witness = 2;
 	next_a.features32 = CLMEMB_F32_ACKS;
 	next_a.nmarks = 2;
+	next_a.nspaces = 25;
 	next_a.http_port = 8080;
 	next_a.uptime_s = 30;
 	next_a.link_pct = 40;
@@ -439,6 +444,8 @@ int main(void)
 	CHK(holders == 0, "READY again: nothing forgotten");
 	CHK(ack_reports == 2 && C.st.acks_lowered == 1 && ack_clears == 0 && back_checks == 0,
 		"its two marks reported, the one that went down counted");
+	CHK(ack_beats == 1 && beat_nspaces == 25,
+		"one beat of its marks counted, with the 25 spaces it holds (%d, %u)", ack_beats, beat_nspaces);
 	CHK(clients == 1 && !strcmp(client_ev, "joined") && p->clients_told && p->told_node == 3 &&
 		p->told_state == PC_NST_READY, "a client port and ONLINE: clients told it joined (%s)",
 		client_ev);
@@ -479,7 +486,8 @@ int main(void)
 	next_a.have &= ~(CLMEMB_A_FEAT32 | CLMEMB_A_MARKS);
 	counters_reset();
 	handle_alive(frame, sizeof frame, &from3);
-	CHK(!p->acks && ack_clears == 1 && ack_reports == 0, "no acks feature: its marks cleared");
+	CHK(!p->acks && ack_clears == 1 && ack_reports == 0 && ack_beats == 0,
+		"no acks feature: its marks cleared, no beat counted");
 
 	world(PC_ROLE_MEMBER, 1);
 	C.master_addr = from4;

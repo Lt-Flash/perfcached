@@ -426,8 +426,10 @@ int main(void)
 			"J: neither the current run 7 (a member announcing 50 of it) nor run 4 is asked for or floored");
 	}
 
-	/* ---- K: acks_forget_tick - a space's origin that no longer reports its own finished run
-	 * (dropped, held whole) holds none of its deletes here; any other silent member still does (T606) */
+	/* ---- K: acks_forget_tick - a member silent on a run that is over holds none of its deletes
+	 * here once it is live, READY, past its catch-up and has sent its marks round twice: the
+	 * origin of its own old run (T606), and a member that dropped another origin's run (or never
+	 * had it) all the same; before that, its silence is still read as confirming none */
 	{
 		uint64_t oth3 = 0x5151;
 		unsigned long long f0;
@@ -456,17 +458,65 @@ int main(void)
 		pc_ack_fleet_report(fnv1a64(pz->ident, 16), m12, 2, 20, now);
 		pc_ack_fleet_report(fnv1a64(pz->ident, 16), oth3, 1, 10, now);
 		p12->last_seen_ms = now;
-		p12->boot_ms = now - 10000;        /* up 10 s: its slice may not have reached run 2 yet */
+		p12->nstate = PC_NST_READY;
+		p12->boot_ms = now - 10000;        /* up 10 s */
 		f0 = n_forgot;
 		acks_forget_tick(1001);
 		CHK(n_forgot == f0,
-			"K: node 12 up 10 s and silent on its run 2: kept for it (its keepalive slice may not be there yet)");
-		p12->boot_ms = now - 120000;       /* up 2 min: past a full rotation, so silence is a drop */
+			"K: node 12 up 10 s and silent on both runs: kept for it");
+		p12->boot_ms = now - 120000;       /* up 2 min, but no keepalive of its marks counted */
 		acks_forget_tick(1001);
-		CHK(n_forgot - f0 == 20,
-			"K: node 12 up 2 min and silent on its own run 2: its 20 deletes forgotten here (%llu)", n_forgot - f0);
-		CHK(clretain_forget(oth3, 1, 10, 1001) == 10,
-			"K: 0x5151's run, which node 12 does not report either: its 10 kept for node 12 until then");
+		CHK(n_forgot == f0,
+			"K: node 12 up 2 min, its marks not yet sent round twice: kept for it");
+		for (k = 0; k < 4; k++)            /* 3 spaces in slices of 10: one beat a round */
+			pc_ack_fleet_beat(m12, 3);
+		p12->reconciling = 1;
+		acks_forget_tick(1001);
+		CHK(n_forgot == f0,
+			"K: node 12 round twice but still reconciling (its catch-up reads them): kept for it");
+		p12->reconciling = 0;
+		p12->nstate = 1;
+		acks_forget_tick(1001);
+		CHK(n_forgot == f0, "K: node 12 not READY: kept for it");
+		p12->nstate = PC_NST_READY;
+		acks_forget_tick(1001);
+		CHK(n_forgot - f0 == 30,
+			"K: node 12 settled and silent: its own run 2's 20 and 0x5151's 10 forgotten here (%llu)",
+			n_forgot - f0);
+		CHK(clretain_forget(oth3, 1, 10, 1001) == 0, "K: nothing of 0x5151's run kept any more");
+		pc_ack_fleet_member(m12, 4);       /* a new incarnation counts its rounds afresh */
+		CHK(!pc_ack_fleet_rotated(m12, 10), "K: node 12 restarted: not round yet");
+		pc_ack_fleet_member(m12, 3);
+		for (k = 0; k < 4; k++)
+			pc_ack_fleet_beat(m12, 3);
+	}
+
+	/* ---- L: space_drop_ok - a finished run held here whole but below the fleet's mark is not
+	 * dropped (staging .246: run 3767910244 dropped at 397 of 2186, the others then held 2186 for
+	 * its last report for good); floored to the fleet's mark, it is */
+	{
+		uint64_t oth4 = 0x6161, ap = 0, hi = 0, s;
+
+		for (s = 1; s <= 397; s++)
+			pc_ack_applied(oth4, 1, s, 0);
+		pc_ack_fleet_report(m11, oth4, 1, 2186, now);
+		pc_ack_fleet_report(fnv1a64(p13->ident, 16), oth4, 1, 2186, now);
+		pc_ack_fleet_report(fnv1a64(pz->ident, 16), oth4, 1, 2186, now);
+		acks_forget_tick(1010);
+		now += 200000;                     /* past retain_s (100 s) */
+		for (k = 0; k < (unsigned int)PT.n_peers; k++)
+			PT.peers[k].last_seen_ms = now;
+		acks_forget_tick(1020);
+		CHK(pc_ack_known(oth4, 1, &ap, &hi) && ap == 397,
+			"L: held whole at 397 while the members confirm 2186: not dropped (applied %llu)",
+			(unsigned long long)ap);
+		CHK(pc_ack_floor(oth4, 1, 2186) == CLACK_NEW, "L: floored to 2186");
+		acks_forget_tick(1030);            /* its mark moved: the time rule starts again */
+		now += 200000;
+		for (k = 0; k < (unsigned int)PT.n_peers; k++)
+			PT.peers[k].last_seen_ms = now;
+		acks_forget_tick(1040);
+		CHK(!pc_ack_known(oth4, 1, &ap, &hi), "L: at the fleet's mark and stood retain_s: dropped");
 	}
 
 	printf("cltombtest: %s\n", fails ? "FAILED" : "passed");

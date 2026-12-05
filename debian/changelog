@@ -4,10 +4,11 @@ perfcached (0.7.5.5-1) unstable; urgency=medium
     modules, each with its own unit test, and small fixes (an IPv6
     peer's config mismatch logged, every member's status in a staged
     build's relay, the resync floor cleared at every bootstrap pick,
-    a node's own old deletes no longer held on its peers for good); a
-    collection's entries count its read-through copies; no wire,
-    config, log text or /stats key change.  Rolls from 0.7.5.x node by
-    node.
+    a node's own old deletes no longer held on its peers for good, a
+    dropped finished run no longer rebuilt at restart); a collection's
+    entries count its read-through copies; no wire, config or /stats
+    key change, and one log line (the watermarks at start) changed.
+    Rolls from 0.7.5.x node by node.
 
  -- Yury Kirsanov <yury@kfi.net.au>  Thu, 03 Dec 2026 10:00:00 +1100
 

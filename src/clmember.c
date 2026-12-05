@@ -202,13 +202,15 @@ void handle_alive(const unsigned char *pt, size_t n,
 			if (rs >= 0) {
 				if (!p->acks)
 					pc_ack_fleet_clear(mo);
-				else if (a.have & CLMEMB_A_MARKS)
+				else if (a.have & CLMEMB_A_MARKS) {
 					for (i = 0; i < a.nmarks; i++)
 						if (pc_ack_fleet_report(mo,
 						        a.marks[i].oid,
 						        a.marks[i].incarn,
 						        a.marks[i].mark, now) == 1)
 							C.st.acks_lowered++;
+					pc_ack_fleet_beat(mo, (unsigned int)a.nspaces);
+				}
 			}
 		}
 		/* its settings; absent from older builds */

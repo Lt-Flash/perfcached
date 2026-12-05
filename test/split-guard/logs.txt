@@ -628,7 +628,7 @@
 1	recover: the snapshot in %s is format %u - written by a NEWER build (this one reads formats 1 to %u).  Refusing to start: from the WAL alone this node would lose every replica the snapshot holds.  Run the newer build, or move the snapshot aside if losing them is meant\n
 1	recover: the snapshot in %s is missing pieces or corrupt - starting from the WAL alone\n
 1	recover: the unreadable snapshot is kept as %s\n
-1	recover: watermarks - %d numbering space(s) restored from the snapshot's, %ld numbered delete(s) counted from the WAL\n
+1	recover: watermarks - %d numbering space(s) restored from the snapshot's, %ld numbered delete(s) counted from the WAL, %ld left out (spaces forgotten before the snapshot)\n
 1	recovery failed\n
 1	resp: %d DB index(es) mapped at runtime override resp_collections - perfcli maps lists them\n
 1	resp: %d map changes inside one worker turn - an old map string is kept, not freed\n

@@ -28,6 +28,16 @@ int pc_ack_save(const char *dir, uint64_t marker);
 /* recovery: restore the file's marks when it is @marker's (else the replay alone counts, lower
  * never higher); how many spaces restored, 0 none, -1 for a file not ours or torn */
 int pc_ack_load(const char *dir, uint64_t marker);
+/* the replay's numbered delete, its WAL record at @recseq: counted as pc_ack_applied does, except
+ * PC_ACK_GONE for a space the loaded file left out when the record lies at or under its marker -
+ * a space dropped before the snapshot (its run over, held whole or floored), which the WAL's
+ * older records would otherwise rebuild below the mark it had (staging .246, run 3767910244:
+ * floored to 2186, dropped, back at 397 after the restart).  pc_ack_replay_done once the replay
+ * is over: the live paths count every delete. */
+#define PC_ACK_GONE 3
+int pc_ack_replayed(uint64_t oid, uint32_t incarn, uint64_t seq,
+		uint64_t recseq);
+void pc_ack_replay_done(void);
 
 int pc_ack_each(clack_each_cb cb, void *ctx);
 /* forget space (oid, incarn): its run is over and nothing of it is held or owed */
@@ -54,6 +64,9 @@ int pc_ack_fleet_member(uint64_t member, uint32_t incarn);
 int pc_ack_fleet_report(uint64_t member, uint64_t oid, uint32_t sincarn,
 		uint64_t mark, long long now);
 void pc_ack_fleet_clear(uint64_t member);
+/* clackf_beat and clackf_rotated, locked */
+void pc_ack_fleet_beat(uint64_t member, unsigned int nspaces);
+int pc_ack_fleet_rotated(uint64_t member, unsigned int slice);
 void pc_ack_fleet_forget(uint64_t member);
 /* its keepalive heard now (ms); when the one before was, 0 if none */
 long long pc_ack_fleet_heard(uint64_t member, long long now);

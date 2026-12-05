@@ -216,8 +216,9 @@ config mismatch logged, a staged build's relay status for every
 member, a node's own old deletes no longer held on its peers for good,
 among others - see the [ChangeLog](ChangeLog)).  A collection's
 `entries` now counts its read-through copies too.  The cluster wire,
-the config, the log text and the /stats keys are those of 0.7.5.3,
-and a fleet of the two mixed works as one.  It
+the config and the /stats keys are those of 0.7.5.3, the log text too
+but for the watermarks line at start, and a fleet of the two mixed
+works as one.  It
 rolls node by node from any 0.7.5.x; from 0.7.5, 0.7.5.1 or 0.7.5.2,
 0.7.5.3's stricter config check applies (`perfcached -C` first).
 

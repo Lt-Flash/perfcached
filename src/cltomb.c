@@ -21,6 +21,7 @@
 #include "ackstate.h"                /* the watermarks */
 #include "clboot.h"                  /* BOOT_MAX_CAND */
 #include "clpeers.h"
+#include "clmemb.h"                  /* CLMEMB_MARKS_MAX: the marks slice */
 #include "clmsg.h"                   /* the datagram types */
 #include "clsend.h"                  /* the send path */
 #include "logrl.h"                   /* LRL_GAP_FLOOR */
@@ -272,19 +273,22 @@ static int member_node(uint64_t h)
 	return 0;
 }
 
-/* the members whose marks hold a space's retained deletes: every one but the space's origin when
- * that one no longer reports it - its own finished run, held whole and dropped (space_drop_ok); it
- * never needs its own deletes again, while a member that reports nothing of a space reads as having
- * confirmed none of it, so the others kept them for it for good (T606; a mark it does report below
- * the others is a tail it asks for, T605) */
+/* the members whose marks hold a space's retained deletes: every one but a member that does not
+ * report a run that is over - live, READY, not reconciling, up past two rotations of its announced
+ * marks.  It holds no space of that run: it dropped it held whole (space_drop_ok: at the fleet's
+ * mark), or it never had it - and then its join's catch-up, the only reader of retained deletes
+ * for a member, is done.  A member reporting nothing of a space reads as confirming none of it,
+ * so the others kept those deletes for it for good: the origin of its own old run (T606), and
+ * any member restarted after it dropped one (staging .247: .245's and .246's dropped runs,
+ * 'through 0').  A mark it does report below the others is a tail it asks for (T605). */
 static uint64_t smembers[PC_CL_MAXPEER + CLRES_MAX];
-#define ORIGIN_SETTLE_MS 60000             /* past a full rotation of its announced marks */
+#define MEMBER_SETTLE_MS 60000             /* and never sooner than this */
 
 static int space_run_over(uint64_t oid, uint32_t incarn);
 
-/* the origin is a live member, up long enough that a space it does not report is one it dropped,
- * not one its rotating keepalive slice has not reached yet */
-static int origin_settled(uint64_t oid, long long now)
+/* the member is live, READY and past its catch-up, and has sent its marks round twice: a space it
+ * does not report now is one it does not hold, not one its rotating slice has not reached yet */
+static int member_settled(uint64_t h, long long now)
 {
 	int k;
 
@@ -292,23 +296,25 @@ static int origin_settled(uint64_t oid, long long now)
 		struct peer *p = &cl_peers()->peers[k];
 
 		if (__atomic_load_n(&p->node, __ATOMIC_ACQUIRE) && p->has_ident &&
-		    fnv1a64(p->ident, sizeof p->ident) == oid)
-			return clpeers_live(p, now) && p->boot_ms && now - p->boot_ms >= ORIGIN_SETTLE_MS;
+		    fnv1a64(p->ident, sizeof p->ident) == h)
+			return clpeers_live(p, now) && p->nstate == PC_NST_READY &&
+				!p->reconciling && p->boot_ms &&
+				now - p->boot_ms >= MEMBER_SETTLE_MS &&
+				pc_ack_fleet_rotated(h, CLMEMB_MARKS_MAX);
 	}
-	return 0;
+	return 0;                          /* gone: held for, until reserved no more */
 }
 
 static int space_members(uint64_t oid, uint32_t incarn, int nm, long long now)
 {
 	uint64_t m;
-	int d, n = 0, skip = -1;
+	int d, n = 0, over = -1;
 
 	for (d = 0; d < nm; d++) {
-		if (fmembers[d] == oid) {
-			if (skip < 0)
-				skip = !pc_ack_fleet_mark(fmembers[d], oid, incarn, &m) &&
-					space_run_over(oid, incarn) && origin_settled(oid, now);
-			if (skip)
+		if (!pc_ack_fleet_mark(fmembers[d], oid, incarn, &m)) {
+			if (over < 0)
+				over = space_run_over(oid, incarn);
+			if (over && member_settled(fmembers[d], now))
 				continue;
 		}
 		smembers[n++] = fmembers[d];
@@ -439,6 +445,11 @@ static int space_drop_ok(const struct fsp *sp, int nm, long long now,
 
 	if (sp->hi > sp->mark || !space_run_over(sp->oid, sp->incarn))
 		return 0;
+	/* held whole is held to the fleet's mark: one below it is a tail still owed here, and a space
+	 * dropped there leaves its last report - below the others - holding theirs for good (staging
+	 * .246: its run 3767910244 dropped at 397 of 2186, the others' 2186 kept for it) */
+	if (nm && pc_ack_fleet_max(sp->oid, sp->incarn, fmembers, nm) > sp->mark)
+		return 0;
 	for (i = 0; i < progn; i++)
 		if (progv[i].oid == sp->oid && progv[i].incarn == sp->incarn)
 			break;
@@ -560,25 +571,28 @@ static struct gapst gapv[64];
 static struct pc_ack_hole holev[64];
 /* an origin's own announced mark of its own space - what it has
  * confirmed numbering, so a member below it is missing the tail */
-struct ownmark { uint64_t oid; uint32_t incarn; uint64_t mark; };
-static struct ownmark ownv[64];
+struct ownmark { uint64_t oid; uint32_t incarn; uint64_t mark; int other; };
+static struct ownmark ownv[CLACK_SPACES];
 static int ownn;
 
 static int own_cb(uint64_t member, uint32_t incarn, uint64_t oid,
 		uint32_t sincarn, uint64_t mark, void *ctx)
 {
 	(void)incarn; (void)ctx;
-	if (member == oid && ownn < 64) {      /* the origin about itself */
+	if (member == oid && ownn < CLACK_SPACES) {    /* the origin about itself */
 		ownv[ownn].oid = oid;
 		ownv[ownn].incarn = sincarn;
+		ownv[ownn].other = 0;
 		ownv[ownn++].mark = mark;
 	}
 	return 0;
 }
 
-/* this node's own runs that are over: no member announces them as their origin (that was this
- * node, in an earlier process), so the highest mark the members confirm stands in for it - what
- * it authored in that run and confirmed only up to its last saved mark (T605) */
+/* runs that are over: no member announces them as their origin any more (this node's own, in an
+ * earlier process, or a member's that restarted), so the highest mark the members confirm stands
+ * in for it - what this node confirmed only up to its last saved mark (T605), or a tail it never
+ * got.  Another origin's only for a space held here (the gap tick checks): one never held is a
+ * run this node was not there for */
 static int ownold_cb(uint64_t member, uint32_t incarn, uint64_t oid,
 		uint32_t sincarn, uint64_t mark, void *ctx)
 {
@@ -586,7 +600,8 @@ static int ownold_cb(uint64_t member, uint32_t incarn, uint64_t oid,
 	int k;
 
 	(void)member; (void)incarn;
-	if (oid != self || sincarn == pc_cluster_incarnation())
+	if (oid == self ? sincarn == pc_cluster_incarnation() :
+	    !space_run_over(oid, sincarn))
 		return 0;
 	for (k = 0; k < ownn; k++)
 		if (ownv[k].oid == oid && ownv[k].incarn == sincarn) {
@@ -594,9 +609,10 @@ static int ownold_cb(uint64_t member, uint32_t incarn, uint64_t oid,
 				ownv[k].mark = mark;
 			return 0;
 		}
-	if (ownn < 64) {
+	if (ownn < CLACK_SPACES) {
 		ownv[ownn].oid = oid;
 		ownv[ownn].incarn = sincarn;
+		ownv[ownn].other = oid != self;
 		ownv[ownn++].mark = mark;
 	}
 	return 0;
@@ -672,6 +688,8 @@ void acks_gap_tick(long long now)
 		uint64_t applied = 0, hi = 0;
 		int known = pc_ack_known(ownv[j].oid, ownv[j].incarn, &applied, &hi);
 
+		if (!known && ownv[j].other)
+			continue;              /* another's finished run never held here */
 		if (!known && came_back_empty())
 			continue;              /* its floors are its sources' (boot) */
 		/* forgot it held whole: its origin announcing it still is not deletes missed */

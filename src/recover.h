@@ -33,6 +33,7 @@ struct pc_recover_stats {
 	 * unreadable), and numbered deletes the replay counted into them */
 	int ack_restored;
 	long ack_replayed;
+	long ack_gone;              /* of spaces the file left out: forgotten before it */
 };
 
 /* [wal] unknown_records = skip: start without the WAL records this build does not
