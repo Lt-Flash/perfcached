@@ -98,10 +98,26 @@ static const char *jobj(const char *res, const char *key)   /* "key":{ ... */
 	return *p == '{' ? p : NULL;
 }
 
+/* does a build of @ver count its read-through copies in a collection's "entries" (0.7.5.5 on) */
+static int ver_counts_copies(const char *ver)
+{
+	int v[4] = { 0, 0, 0, 0 }, k;
+	static const int from[4] = { 0, 7, 5, 5 };
+
+	if (sscanf(ver, "%d.%d.%d.%d", &v[0], &v[1], &v[2], &v[3]) < 3)
+		return 0;
+	for (k = 0; k < 4; k++)
+		if (v[k] != from[k])
+			return v[k] > from[k];
+	return 1;
+}
+
 /* the records a node holds: the top-level "entries" of each object in its stats' "collections",
  * summed - not every "entries" in the text, which mixes in the fleet's and the negative cache's;
+ * less the read-through copies when @copies_in (0.7.5.5 on counts them in entries): those come
+ * back as they are read, not at a restart, so they are no measure of what a restart kept;
  * @shard (may be NULL) is set when one of them is in shard mode */
-static long long jcollections(const char *res, int *shard)
+static long long jcollections(const char *res, int *shard, int copies_in)
 {
 	static const char pat[] = "\"collections\":[";
 	const char *p = res ? strstr(res, pat) : NULL;
@@ -125,6 +141,12 @@ static long long jcollections(const char *res, int *shard)
 
 				if (e)
 					sum += strtoll(e, NULL, 10);
+				e = copies_in ? jtop(p, "upstream") : NULL;
+				while (e && *e == ' ')
+					e++;
+				e = e && *e == '{' ? jtop(e, "shadow_entries") : NULL;
+				if (e)
+					sum -= strtoll(e, NULL, 10);
 				e = jtop(p, "mode");
 				if (shard && e && !strncmp(e, "\"shard\"", 7))
 					*shard = 1;
@@ -251,7 +273,7 @@ static int unode_read(struct unode *n)
 			n->ecommit = n->emin = n->emax = 0;
 		}
 	}
-	n->entries = jcollections(r, &n->shard);
+	n->entries = jcollections(r, &n->shard, ver_counts_copies(n->ver));
 	n->reach = 1;
 	perfd_free_value(r);
 	perfd_free(h);

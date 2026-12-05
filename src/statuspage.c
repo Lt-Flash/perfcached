@@ -858,7 +858,7 @@ const char pc_status_page[] =
 	/* the headline is the CACHES' rate: a read-through collection's misses are answers, so its
 	 * figure is lookups less fetches; with none, all collections.  The hover names each share. */
 	"for(i=0;i<cl.length;i++){var ci=cl[i],h1=ch(ci),m1=cm(ci),w1=wch(ci)||0,x1=wcm(ci)||0,f1=ci.upstream?wv5(ci.upstream,'fetches')||0:0;\n"
-	"ent+=(ci.entries||0)+(ci.upstream?ci.upstream.shadow_entries||0:0);ah+=h1;am+=m1;ah5+=w1;am5+=x1;\n"
+	"ent+=(ci.entries||0);ah+=h1;am+=m1;ah5+=w1;am5+=x1;\n"
 	"if(ci.upstream){nrt++;rl+=w1+x1;rf+=f1;if(w1+x1)tip.push(ci.name+' (read-through): '+(100*w1/(w1+x1)).toFixed(1)+'% found of '+nf(w1+x1)+' lookups, '+Math.max(0,100*(1-f1/(w1+x1))).toFixed(1)+'% answered here');}\n"
 	"else{hits+=h1;mis+=m1;h5+=w1;m5+=x1;if(w1+x1)tip.push(ci.name+': '+(100*w1/(w1+x1)).toFixed(1)+'% of '+nf(w1+x1)+' lookups');}}\n"
 	"if(nrt===cl.length){hits=ah;mis=am;h5=ah5;m5=am5;}\n"
@@ -994,9 +994,9 @@ const char pc_status_page[] =
 	"var k=rt===null?\"\":(rt<25?\"crit\":rt<60?\"low\":\"\"),FG=x.fleet&&x.fleet.members>1?x.fleet:null,LB=FG&&FG.basis==='at_least';\n"
 	"o+='<tr'+(x.upstream?' class=grp':'')+'><td><span class=nm>'+esc(x.name)+'</span>'+rmb(x.name)+(TOOL?dbtn('rename',x.name,'rename',x.entries)+dbtn('resize',x.name,'resize',x.entries)+dbtn('map',x.name,'map',x.entries)+dbtn('drop',x.name,'drop',x.entries):'')+\n"
 	"(uni?'':'<span class=md>'+esc(x.mode||\"\")+'</span>')+asc(x)+upmc(x)+mtog(x);\n"
-	/* a read-through collection's entries count the copies it fetched (this node's gauge) */
+	/* a read-through collection's entries include the copies it fetched (0.7.5.5: this node's gauge) */
 	"var cpe=x.upstream?x.upstream.shadow_entries||0:0,et=(FG?(FB[FG.basis]||FG.basis)+' ('+nf(FG.copies)+' copies across '+FG.members+' members)':'')+\n"
-	"(cpe?(FG?' \\u00b7 ':'')+'with '+nf(cpe)+' fetched from the upstream on this node, served like the records':'');\n"
+	"(cpe?(FG?' \\u00b7 ':'')+'of them '+nf(cpe)+' fetched from the upstream on this node, served like the records':'');\n"
 	"o+='</td><td class=n'+(et?' title=\"'+esc(et)+'\"':'')+'>'+entc(x,FG,LB,cpe)+'</td><td class=\"n dim\">'+nf(x.buckets)+\n"
 	"'</td><td class=\"n'+(ldk||' dim')+'\"'+(ld>=70?' title=\"'+(ld>=90?'critical - ':'')+'entries against buckets x slots; past the grow target a bucket miss goes to the overflow leg, one lock for the whole table\"':'')+'>'+(ld<0.01&&!x.entries?\"—\":ld.toFixed(2)+\"%\")+\n"
 	"'</td><td class=\"n'+(x.overflow>0&&x.autoscale&&x.autoscale!=='auto'&&x.autoscale!=='floor'?' b':x.overflow>0&&x.entries&&x.overflow>x.entries/2?' w':' dim')+'\"'+\n"
@@ -1094,17 +1094,17 @@ const char pc_status_page[] =
 	/* /stats collections[].hot_keys.top - a key is bytes, shown
 	 * through esc(); a key the sketch keeps cut says how long it is */
 	/* a collection's entries cell: the fleet's records by the mode's rule (fv) or, in store mode
-	 * under the dashboard, the merged sketches' estimate; then this node's Redis copies */
+	 * under the dashboard, the merged sketches' estimate; then how many of this node's are Redis copies */
 	"function entc(x,FG,LB,cpe){var d=LB?dfull(x.name):null,o;\n"
 	"COLF[x.name]=FG?FG.entries:x.entries;COLB[x.name]=FG?FG.basis:null;\n"
 	"o=d?'<span class=hv><span class=n title=\"estimated distinct keys across the fleet: the members\\' held-walk sketches merged (HyperLogLog, \\u00b11.6%), '+d.members+' of '+d.of+' members, the oldest walk '+d.oldest_walk_s+' s ago\">\\u2248 '+nf(d.estimate)+'</span><span class=hl>'+nf(x.entries)+' here</span></span>':FG?fv(FG.entries,x.entries,LB):nf(x.entries);\n"
-	"if(cpe)o+='<span class=cpl title=\"read-through copies of Redis values this node holds, served like records\">+'+nf(cpe)+' Redis copies here</span>';return o;}\n"
+	"if(cpe)o+='<span class=cpl title=\"read-through copies of Redis values this node holds, served like records - counted in its entries\">of them '+nf(cpe)+' Redis copies here</span>';return o;}\n"
 	/* under the dashboard, each collection's members, one line each */
 	"function memr(x){if(!TOOL||!FLM)return'';var rows='';\n"
 	"FLM.slice().sort(function(a,b){return a.node-b.node;}).forEach(function(m){var c=null;(m.collections||[]).forEach(function(y){if(y.name===x.name)c=y;});\n"
 	"rows+='<tr><td>'+esc(m.node)+'</td><td><span class=nm>'+esc(m.addr)+':'+esc(m.port)+'</span>'+(m.state!=='connected'?' <span style=\"color:var(--bad)\">'+esc(m.state)+'</span>':'')+'</td><td class=n>'+(c&&c.entries>=0?nf(c.entries):'\\u2014')+'</td><td class=n>'+(c&&c.copies!==undefined?nf(c.copies):'\\u2014')+'</td></tr>';});\n"
 	"return '<tr class=\"up mrow\" data-col=\"'+esc(x.name)+'\"'+(COLOPEN[x.name]?'':' hidden')+'><td colspan=13><div class=upw><span class=uk>'+esc(x.name)+' \\u00b7 per member</span>'+\n"
-	"'<table class=mt><thead><tr><th>node</th><th>member</th><th class=n>records</th><th class=n>Redis copies</th></tr></thead><tbody>'+rows+'</tbody></table></div></td></tr>';}\n"
+	"'<table class=mt><thead><tr><th>node</th><th>member</th><th class=n>entries</th><th class=n>of them Redis copies</th></tr></thead><tbody>'+rows+'</tbody></table></div></td></tr>';}\n"
 	"function mtog(x){return TOOL&&FLM?'<span class=mtog role=button tabindex=0 data-col=\"'+esc(x.name)+'\" title=\"each member\\'s records and copies of this collection\">'+(COLOPEN[x.name]?'\\u25be':'\\u25b8')+' members</span>':'';}\n"
 	"function drawHot(s){var cl=s.collections||[],r=[],i,j,h,t,o='',g,w;\n"
 	"for(i=0;i<cl.length;i++){h=cl[i].hot_keys;if(!h||!h.top||!h.sampled)continue;\n"
@@ -1371,7 +1371,7 @@ const char pc_status_page[] =
 	"function dfull(n){var d=FLD&&FLD[n];return d&&d.estimate!=null&&d.members===d.of?d:null;}\n"
 	"function drawFleetTab(ms,dist){var w=document.getElementById(\"fleetwrap\"),t=document.getElementById(\"fleettab\"),cps={},fe=0,fc=0,fhc=false,mark='',seen={};\n"
 	"FLM=ms;FLD=dist||null;\n"
-	"var h='<thead><tr><th>node</th><th>member</th><th>version</th><th>install</th><th>staged</th><th class=n title=\"the records this member holds, over all its collections\">records</th><th class=n title=\"the read-through copies of Redis values this member holds\">Redis copies</th></tr></thead><tbody>';\n"
+	"var h='<thead><tr><th>node</th><th>member</th><th>version</th><th>install</th><th>staged</th><th class=n title=\"the entries this member holds, over all its collections - records and read-through copies\">entries</th><th class=n title=\"the read-through copies of Redis values this member holds, counted in its entries\">of them Redis copies</th></tr></thead><tbody>';\n"
 	"ms.slice().sort(function(a,b){return a.node-b.node;}).forEach(function(m){var e=0,cp=0,hc=false;(m.collections||[]).forEach(function(c){seen[c.name]=1;e+=c.entries>0?c.entries:0;if(c.copies!==undefined){hc=true;cp+=c.copies;cps[c.name]=(cps[c.name]||0)+c.copies;}});fc+=cp;fhc=fhc||hc;\n"
 	"h+='<tr><td>'+esc(m.node)+'</td><td><span class=nm>'+esc(m.addr)+':'+esc(m.port)+'</span>'+(m.state!=='connected'?' <span style=\"color:var(--bad)\">'+esc(m.state)+'</span>':'')+'</td><td>'+esc(vtag(m.version,m.build_tag)||'?')+(m.rev?' <span class=sm>'+esc(m.rev)+'</span>':'')+'</td><td>'+esc(m.install_mode||'?')+'</td><td>'+esc(m.staged||'-')+'</td><td class=n>'+nf(e)+'</td><td class=n>'+(hc?nf(cp):'\\u2014')+'</td></tr>';});\n"
 	"Object.keys(seen).forEach(function(n){var d=dfull(n);\n"

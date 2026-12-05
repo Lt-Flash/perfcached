@@ -213,9 +213,11 @@ outside `upstream_prefixes` is refused.
 **0.7.5.5** cuts the largest source files into modules, each with its
 own unit test, and carries a handful of small fixes (an IPv6 peer's
 config mismatch logged, a staged build's relay status for every
-member, among others - see the [ChangeLog](ChangeLog)).  The cluster
-wire, the config, the log text and the /stats keys are those of
-0.7.5.3, and a fleet of the two mixed cannot tell them apart.  It
+member, a node's own old deletes no longer held on its peers for good,
+among others - see the [ChangeLog](ChangeLog)).  A collection's
+`entries` now counts its read-through copies too.  The cluster wire,
+the config, the log text and the /stats keys are those of 0.7.5.3,
+and a fleet of the two mixed works as one.  It
 rolls node by node from any 0.7.5.x; from 0.7.5, 0.7.5.1 or 0.7.5.2,
 0.7.5.3's stricter config check applies (`perfcached -C` first).
 

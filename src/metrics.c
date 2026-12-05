@@ -13,6 +13,7 @@
 #include "metrics.h"
 #include "version.h"
 #include "store.h"
+#include "upstream.h"                   /* the read-through copies in entries */
 #include "wal.h"
 #include "rdb.h"                        /* snapshots that did not publish */
 #include "cluster.h"
@@ -503,7 +504,7 @@ char *pc_metrics_render(size_t *len)
 		"perfcached_reclaim_giveback_disabled %d\n", pr.giveback_off);
 
 	/* ---- per collection ---------------------------------------- */
-	emit(&o, "# HELP perfcached_collection_entries live records\n"
+	emit(&o, "# HELP perfcached_collection_entries live records and read-through copies\n"
 		"# TYPE perfcached_collection_entries gauge\n");
 	n = pc_store_count();
 	for (i = 0; i < n; i++) {
@@ -514,8 +515,9 @@ char *pc_metrics_render(size_t *len)
 
 		pcache_ht_totals_raw(pc_store_ht(i), &t);
 		pc_prom_label(pc_store_name(i), esc, sizeof esc);
-		emit(&o, "perfcached_collection_entries{collection=\"%s\"} %lu\n",
-			esc, t.entries);
+		emit(&o, "perfcached_collection_entries{collection=\"%s\"} %llu\n",
+			esc, (unsigned long long)t.entries + (unsigned long long)
+			pc_upstream_copies(pc_store_name(i), strlen(pc_store_name(i))));
 	}
 	/* the overflow leg: near empty at the target load factor, everything once growth stops, and
 	 * its walk blocks every other maintenance duty - alert on the leg, not on entries */

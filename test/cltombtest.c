@@ -51,8 +51,10 @@ void cl_st_gap_resent(void) { n_resent++; }
 void cl_st_gap_floored(void) { n_floored++; }
 void cl_st_gap_served(void) { n_served++; }
 void cl_st_rebuild_sent(void) { n_rebuild++; }
-void gap_floor_over(const struct pc_ack_hole *h, long long death) { (void)h; (void)death; }
-int pc_cluster_acks_gate(int *lack, int max, int *nlack) { (void)lack; (void)max; *nlack = 0; return 1; }
+static struct pc_ack_hole over_h;
+static int n_over;
+void gap_floor_over(const struct pc_ack_hole *h, long long death) { (void)death; over_h = *h; n_over++; }
+int pc_cluster_acks_gate(int *lack, int max, int *nlack) { (void)lack; (void)max; if (nlack) *nlack = 0; return 1; }
 int pc_cluster_eager(void) { return 0; }
 unsigned int pc_cluster_incarnation(void) { return 7; }
 long pc_recovered_records(void) { return recovered; }
@@ -64,7 +66,7 @@ void compat_log(int level, const char *tag, const char *fmt, ...)
 	(void)level; (void)tag; (void)fmt;
 }
 
-/* every frame sealed: its type, the rebuild's or floor's fields, a tombstone's seq */
+/* every frame sealed: its type, the rebuild's, gap request's or floor's fields, a tombstone's seq */
 static struct sent { pc_addr to; int type, kind; uint32_t age; uint64_t oid, floor, seq;
 	uint32_t incarn; size_t n; } sent[64];
 static int n_sent;
@@ -83,6 +85,11 @@ int clsend_seal(const pc_addr *to, const unsigned char *pt, size_t n)
 	if (s->type == M_REBUILD) {
 		s->kind = pc_ru8(&c);
 		s->age = pc_ru32(&c);
+	} else if (s->type == M_GAP_REQ) {   /* oid, incarn, lo in floor, hi in seq */
+		s->oid = pc_ru64(&c);
+		s->incarn = pc_ru32(&c);
+		s->floor = pc_ru64(&c);
+		s->seq = pc_ru64(&c);
 	} else if (s->type == M_GAP_FLOOR) {
 		s->oid = pc_ru64(&c);
 		s->incarn = pc_ru32(&c);
@@ -367,6 +374,53 @@ int main(void)
 		n_sent = 0;
 		acks_rebuild_tick(now);
 		CHK(n_sent == 0 && p12->rb_tries == 1, "I: a member not live is not asked");
+	}
+
+	/* ---- J: this node's own finished run, confirmed here below what the members confirm (T605):
+	 * a tail asked of the members, then floored once nobody resends it; the current run and a run
+	 * the members confirm no higher than here are not holes */
+	{
+		long long t0 = now;
+		int asked = 0, other = 0;
+
+		CHK(pc_ack_floor(own, 5, 397) == CLACK_NEW && pc_ack_floor(own, 4, 90) == CLACK_NEW,
+			"J: (setup) own run 5 confirmed here to 397, own run 4 to 90");
+		pc_ack_fleet_report(m11, own, 5, 2186, now);
+		pc_ack_fleet_report(m12, own, 5, 2186, now);
+		pc_ack_fleet_report(m11, own, 4, 90, now);
+		pc_ack_fleet_report(m11, own, 7, 50, now);
+		n_over = 0;
+		for (i = 0; i <= 40; i++) {
+			now = t0 + 1000LL * i;
+			for (k = 0; k < (unsigned int)PT.n_peers; k++)
+				PT.peers[k].last_seen_ms = now;
+			n_sent = 0;
+			acks_gap_tick(now);
+			for (k = 0; k < (unsigned int)n_sent; k++)
+				if (sent[k].type == M_GAP_REQ) {
+					if (sent[k].oid == own && sent[k].incarn == 5 && sent[k].floor == 398 &&
+					    sent[k].seq == 2186)
+						asked++;
+					else if (sent[k].oid == own)
+						other++;
+				}
+			if (i == 1)
+				CHK(asked >= 1, "J: own run 5 (397 here, 2186 confirmed by 11 and 12): 398..2186 asked of the members after 1 s (%d request(s))", asked);
+			if (n_over)
+				break;
+		}
+		CHK(n_over == 1 && over_h.oid == own && over_h.incarn == 5 && over_h.from == 398 && over_h.to == 2186,
+			"J: nobody resent it: floored over 398..2186 after %d s (from %llu to %llu)", i,
+			(unsigned long long)over_h.from, (unsigned long long)over_h.to);
+		CHK(i >= 30, "J: not before the run had been asked for 30 s (%d s)", i);
+		{
+			uint64_t ap = 0, hi = 0;
+
+			CHK(pc_ack_known(own, 4, &ap, &hi) && ap == 90,
+				"J: own run 4, which the members confirm no higher (90), is left as it is");
+		}
+		CHK(n_over == 1 && other == 0,
+			"J: neither the current run 7 (a member announcing 50 of it) nor run 4 is asked for or floored");
 	}
 
 	printf("cltombtest: %s\n", fails ? "FAILED" : "passed");

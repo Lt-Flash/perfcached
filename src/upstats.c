@@ -25,6 +25,19 @@ static void tw_addr(struct pc_tw *out, const struct up_srv *s)
 	pc_tw_str(out, addr);
 }
 
+long long pc_upstream_copies(const char *col, size_t collen)
+{
+	struct up_col *uc = col_of(col, collen);
+	long long n = 0;
+	int k;
+
+	if (!uc)
+		return 0;
+	for (k = 0; k < srv_n(uc); k++)
+		n += (long long)pcache_ht_entries(uc->srv[k].shadow);
+	return n;
+}
+
 void pc_upstream_stats_tree(struct pc_tw *out, const char *col, size_t collen)
 {
 	struct up_col *uc = col_of(col, collen);

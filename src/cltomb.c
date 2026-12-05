@@ -531,6 +531,32 @@ static int own_cb(uint64_t member, uint32_t incarn, uint64_t oid,
 	return 0;
 }
 
+/* this node's own runs that are over: no member announces them as their origin (that was this
+ * node, in an earlier process), so the highest mark the members confirm stands in for it - what
+ * it authored in that run and confirmed only up to its last saved mark (T605) */
+static int ownold_cb(uint64_t member, uint32_t incarn, uint64_t oid,
+		uint32_t sincarn, uint64_t mark, void *ctx)
+{
+	uint64_t self = *(const uint64_t *)ctx;
+	int k;
+
+	(void)member; (void)incarn;
+	if (oid != self || sincarn == pc_cluster_incarnation())
+		return 0;
+	for (k = 0; k < ownn; k++)
+		if (ownv[k].oid == oid && ownv[k].incarn == sincarn) {
+			if (mark > ownv[k].mark)
+				ownv[k].mark = mark;
+			return 0;
+		}
+	if (ownn < 64) {
+		ownv[ownn].oid = oid;
+		ownv[ownn].incarn = sincarn;
+		ownv[ownn++].mark = mark;
+	}
+	return 0;
+}
+
 /* did this process start with nothing of its own - no snapshot, no
  * record replayed - so that what it holds came from the fleet */
 static int came_back_empty(void)
@@ -592,6 +618,11 @@ void acks_gap_tick(long long now)
 	 * asked for from just past what is held; the origin's mark is its own, so it holds them */
 	ownn = 0;
 	pc_ack_fleet_each(own_cb, NULL);
+	{
+		uint64_t self = fnv1a64(cl_self_ident(), 16);
+
+		pc_ack_fleet_each(ownold_cb, &self);
+	}
 	for (j = 0; j < ownn && nh < 64; j++) {
 		uint64_t applied = 0, hi = 0;
 		int known = pc_ack_known(ownv[j].oid, ownv[j].incarn, &applied, &hi);
