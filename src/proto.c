@@ -111,9 +111,14 @@ static __thread int in_hold_serve;
 
 int in_append(struct pc_conn *c, const char *p, size_t n)
 {
+	/* a zero-length memcpy to a NULL buffer is undefined */
+	if (!n)
+		return 0;
+	/* a whole read (at most one Noise record) lands before the parse: room for it behind
+	 * the largest request, which may arrive with the head of the next one */
 	if (buf_reserve(&c->in, &c->in_cap, c->in_len, n, in_hold_serve ?
 	        PC_MAX_REQ + 4 * PC_NOISE_MAXMSG + PC_UR_HOLD_MAX :
-	        PC_MAX_REQ + PC_BIN_HDR) < 0)
+	        PC_MAX_REQ + PC_BIN_HDR + PC_NOISE_MAXMSG) < 0)
 		return -1;
 	bufs_mark(c);
 	memcpy(c->in + c->in_len, p, n);
@@ -134,6 +139,8 @@ static size_t outq_max(void)
 	}
 	return m;
 }
+
+static void sync_note(struct pc_conn *c);
 
 int out_append(struct pc_conn *c, const char *p, size_t n)
 {
@@ -159,12 +166,14 @@ int out_append(struct pc_conn *c, const char *p, size_t n)
 		return rc;
 	}
 	bufs_mark(c);
+	sync_note(c);
 	memcpy(c->out + c->out_len, p, n);
 	c->out_len += n;
 	return 0;
 }
 
-int wire_append(struct pc_conn *c, const char *p, size_t n)
+/* room for @n more bytes at c->wire + c->wire_len, nothing written: 0, or -1 */
+static int wire_reserve(struct pc_conn *c, size_t n)
 {
 	const size_t limit = PC_MAX_OUTQ + (PC_MAX_OUTQ >> 4);
 
@@ -183,6 +192,13 @@ int wire_append(struct pc_conn *c, const char *p, size_t n)
 	if (buf_reserve(&c->wire, &c->wire_cap, c->wire_len, n, limit) < 0)
 		return -1;
 	bufs_mark(c);
+	return 0;
+}
+
+int wire_append(struct pc_conn *c, const char *p, size_t n)
+{
+	if (wire_reserve(c, n) < 0)
+		return -1;
 	memcpy(c->wire + c->wire_len, p, n);
 	c->wire_len += n;
 	return 0;
@@ -370,10 +386,12 @@ struct up_frame {
 	char *frame;                       /* header + payload, a copy */
 	size_t len;
 	int cmd;                           /* a CMD method, else a data verb */
+	unsigned long long mark;           /* the removal count when it parked */
 };
 
 static __thread unsigned int up_frame_pending;   /* set by the verb */
 static __thread int up_frame_verdict;            /* on a re-dispatch */
+static __thread unsigned long long up_frame_pmark, up_frame_mark;
 static __thread struct up_frame *up_frames;
 static __thread int up_frames_n, up_frames_cap;
 
@@ -398,6 +416,21 @@ int pc_conn_rt_fetcher(void *conn)
 int pc_conn_upstream_frame_verdict(void)
 {
 	return up_frame_verdict;
+}
+
+void pc_conn_upstream_park_frame_mark(unsigned long long m)
+{
+	up_frame_pmark = m;
+}
+
+unsigned long long pc_conn_upstream_frame_mark(void)
+{
+	return up_frame_mark;
+}
+
+void pc_conn_upstream_frame_regate(void)
+{
+	up_frame_verdict = 0;
 }
 
 /* park the frame at @base (@plen payload bytes) under the pending id:
@@ -427,6 +460,8 @@ static int up_frame_park(struct pc_conn *c, const char *base, size_t plen,
 	up_frames[up_frames_n].frame = cp;
 	up_frames[up_frames_n].len = PC_BIN_HDR + plen;
 	up_frames[up_frames_n].cmd = cmd;
+	up_frames[up_frames_n].mark = up_frame_pmark;
+	up_frame_pmark = 0;
 	up_frames_n++;
 	return 0;
 }
@@ -455,6 +490,7 @@ static void out_pause(struct pc_conn *c);      /* with the resume pass */
 static void out_unlink(struct pc_conn *c);
 static int conn_pause(struct pc_conn *c);
 static void wal_pause(struct pc_conn *c);      /* with the resume pass */
+static void sync_unlink(struct pc_conn *c);
 static void wal_unlink(struct pc_conn *c);
 /* this worker's HTTP connections, counted at make and destroy: the wait reads this, not
  * the sweep's last answer, which predates the turn's accepts */
@@ -476,6 +512,9 @@ static unsigned long long outp_now_all, outp_pauses_all, outp_stalls_all;
 /* writers held while this worker's WAL ring is nearly full */
 static __thread struct pc_conn *walp_head;
 static __thread int walp_here;
+static __thread struct pc_conn *synch_head;
+static __thread int synch_here;
+static unsigned long long synch_now_all, synch_holds_all, synch_ms_all;
 static unsigned long long walp_now_all, walp_pauses_all;
 int pc_output_stall_s = 30;
 
@@ -485,6 +524,12 @@ static inline int conn_input_off(const struct pc_conn *c)
 {
 	return c->ps_paused || c->out_paused || c->wal_paused ||
 		c->enum_active || c->up_hold || c->park_hold;
+}
+
+/* the epoll read interest: none while input is off or a handshake is parked */
+static inline uint32_t conn_ev_in(const struct pc_conn *c)
+{
+	return conn_input_off(c) || c->hs_parked ? 0 : EPOLLIN;
 }
 
 static inline size_t out_pending(const struct pc_conn *c)
@@ -667,6 +712,7 @@ void conn_destroy(struct pc_conn *c)
 	pause_unlink(c);
 	out_unlink(c);
 	wal_unlink(c);
+	sync_unlink(c);
 	hs_unlink(c);
 	if (c->udp)
 		udp_free(c);
@@ -737,6 +783,9 @@ void conn_destroy(struct pc_conn *c)
 	c->wire = c->raw = NULL;
 	pc_tls_free(c->tls);
 	c->tls = NULL;
+	sodium_memzero(&c->hs, sizeof c->hs);
+	sodium_memzero(&c->send_cs, sizeof c->send_cs);
+	sodium_memzero(&c->recv_cs, sizeof c->recv_cs);
 	c->dead = 1;
 	c->prev = NULL;
 	c->list = NULL;
@@ -974,8 +1023,8 @@ static void conn_log_open(struct pc_conn *c, const char *dialect)
 		"authenticated, plaintext" : "plaintext");
 }
 
-/* refused HTTP peers, 403 sent and write side shut, drained a turn at a time so close() sends
- * a FIN, not a RST that loses the 403; closed at EOF or after DENY_MS.  Per worker, no lock */
+/* refused peers, the refusal sent and write side shut, drained a turn at a time so close() sends
+ * a FIN, not a RST that loses it; closed at EOF or after DENY_MS.  Per worker, no lock */
 #define DENY_MAX 32
 #define DENY_MS  1000
 static __thread struct { int fd; long long until; } deny_q[DENY_MAX];
@@ -1149,7 +1198,10 @@ int pc_conn_accept(int ep, int lfd, int plaintext_ok, int kind,
 							MSG_DONTWAIT);
 					if (write(fd, full, sizeof full - 1) < 0)
 						{ /* the close is the message */ }
-					close(fd);
+					/* parked as the HTTP refusals are: bytes the client sends
+					 * after a plain close would turn it into a reset */
+					shutdown(fd, SHUT_WR);
+					deny_park(fd);
 					continue;
 				}
 				refused = full ? 1 : 2;
@@ -1226,7 +1278,11 @@ int pc_conn_accept(int ep, int lfd, int plaintext_ok, int kind,
 		}
 		ev.events = EPOLLIN;
 		ev.data.ptr = c;
-		epoll_ctl(ep, EPOLL_CTL_ADD, fd, &ev);
+		/* no event could ever name it, so nothing would close it */
+		if (epoll_ctl(ep, EPOLL_CTL_ADD, fd, &ev) != 0) {
+			c->why = "epoll registration failed";
+			conn_destroy(c);
+		}
 	}
 }
 
@@ -1236,22 +1292,29 @@ static int tls_wire(void *ctx, const char *p, size_t n);
 
 static int encrypt_pending(struct pc_conn *c)
 {
-	uint8_t rec[2 + PC_NOISE_MAXPT + PC_NOISE_TAGLEN];
-	size_t off = 0;
+	size_t nrec = (c->out_len + PC_NOISE_MAXPT - 1) / PC_NOISE_MAXPT, off = 0;
 
+	/* room for every record first: one sealed and not queued would put the nonces out of
+	 * step, and the plaintext left in c->out would be sealed again */
+	if (wire_reserve(c, c->out_len + nrec * (2 + PC_NOISE_TAGLEN)) < 0)
+		return -1;
 	while (off < c->out_len) {
 		size_t chunk = c->out_len - off;
+		uint8_t *rec = (uint8_t *)c->wire + c->wire_len;
 		int cl;
 
 		if (chunk > PC_NOISE_MAXPT)
 			chunk = PC_NOISE_MAXPT;
 		cl = pc_transport_encrypt(&c->send_cs,
 			(const uint8_t *)c->out + off, chunk, rec + 2);
-		if (cl < 0)
+		if (cl < 0) {
+			/* what was sealed is queued: a re-run seals only the rest */
+			memmove(c->out, c->out + off, c->out_len - off);
+			c->out_len -= off;
 			return -1;
+		}
 		put16(rec, (uint16_t)cl);
-		if (wire_append(c, (char *)rec, 2 + (size_t)cl) < 0)
-			return -1;
+		c->wire_len += 2 + (size_t)cl;
 		off += chunk;
 	}
 	c->out_len = 0;
@@ -1277,6 +1340,7 @@ static int ur_send_wire(struct pc_conn *c)
 int conn_flush(struct pc_conn *c)
 {
 	struct epoll_event ev;
+	size_t keep = 0, front;
 	ssize_t n;
 
 	/* a reply that did not fit was lost: the stream is out of step, the caller closes it */
@@ -1296,6 +1360,14 @@ int conn_flush(struct pc_conn *c)
 	/* records OpenSSL wrote while a send was in flight (a KeyUpdate's answer) */
 	if (c->tls && !c->out_len && pc_tls_flush(c->tls, tls_wire, c) < 0)
 		return -1;
+	/* fsync = sync: what was staged from the first held reply on stays until its write is synced */
+	if (c->sync_held) {
+		if (pc_wal_synced_low() >= c->sync_seq)
+			sync_unlink(c);
+		else
+			keep = c->out_len - (c->sync_from < c->out_len ? c->sync_from : c->out_len);
+	}
+	front = c->out_len -= keep;
 	/* move staged plaintext into the socket buffer */
 	if (c->out_len) {
 		if (c->encrypted) {
@@ -1316,6 +1388,13 @@ int conn_flush(struct pc_conn *c)
 			c->out_len = 0;
 		}
 	}
+	if (keep) {                        /* the held tail, to the front once the rest left */
+		if (!c->out_len) {
+			memmove(c->out, c->out + front, keep);
+			c->sync_from = 0;
+		}
+		c->out_len += keep;
+	}
 
 	if (c->ep < 0 && c->wire_off < c->wire_len && ur_send_wire(c) == 0)
 		return 0;                  /* it leaves with the wait */
@@ -1332,7 +1411,7 @@ int conn_flush(struct pc_conn *c)
 				c->want_write = 1;
 				ur_events(c);
 			} else if (!c->want_write) {
-				ev.events = (conn_input_off(c) ? 0 : EPOLLIN) | EPOLLOUT;
+				ev.events = conn_ev_in(c) | EPOLLOUT;
 				ev.data.ptr = c;
 				epoll_ctl(c->ep, EPOLL_CTL_MOD, c->fd, &ev);
 				c->want_write = 1;
@@ -1353,7 +1432,7 @@ int conn_flush(struct pc_conn *c)
 	if (c->want_write && c->ep < 0)    /* its poll may still fire, */
 		c->want_write = 0;         /* and finds nothing to write */
 	else if (c->want_write) {
-		ev.events = conn_input_off(c) ? 0 : EPOLLIN;
+		ev.events = conn_ev_in(c);
 		ev.data.ptr = c;
 		epoll_ctl(c->ep, EPOLL_CTL_MOD, c->fd, &ev);
 		c->want_write = 0;
@@ -1859,6 +1938,7 @@ static int plaintext_drain(struct pc_conn *c)
 		pc_pubsub_pressure_take(NULL); /* not ours: nothing waits on it */
 
 	pc_wal_wrote = &c->wal_writer;     /* cleared on every way out */
+	pc_wal_conn_seq = pc_wal_sync_mode() ? &c->sync_want : NULL;
 	while (off < c->in_len) {
 		/* a cooperative walk's reply must precede any later request's (RESP replies are
 		 * ordered): the rest stays buffered until the walk completes */
@@ -1951,6 +2031,7 @@ static int plaintext_drain(struct pc_conn *c)
 			        !(f >= 'a' && f <= 'z') &&
 			        f != '\r' && f != '\n') {
 				pc_wal_wrote = NULL;
+				pc_wal_conn_seq = NULL;
 				return -1;
 			}
 			rc = resp_one(c, off);
@@ -2005,6 +2086,7 @@ static int plaintext_drain(struct pc_conn *c)
 			break;                 /* a queue it feeds is full: the rest waits */
 	}
 	pc_wal_wrote = NULL;
+	pc_wal_conn_seq = NULL;
 	if (rc < 0)
 		return -1;
 	if (off) {
@@ -2149,9 +2231,11 @@ void pc_proto_upstream_complete(unsigned int req, int status)
 			up_frames[i] = up_frames[--up_frames_n];
 			c = f.c;
 			up_frame_verdict = status;
+			up_frame_mark = f.mark;
 			rc = f.cmd ? cmd_frame(c, b, id, b + PC_BIN_HDR, plen)
 				: bin_dispatch(c, b, id, b + PC_BIN_HDR, plen);
 			up_frame_verdict = 0;
+			up_frame_mark = 0;
 			up_frame_pending = 0;
 			free(b);
 			if (rc < 0) {
@@ -2332,8 +2416,6 @@ void pc_proto_pull_complete(const struct pc_pull_done *d)
 	}
 plain:
 	pull_complete_body(d, d->kind == PC_DONE_JSON && d->jop == PC_JOP_GET);
-	if (rendered)
-		pc_tw_free(&rt);
 }
 
 /* a pull found the key: this node keeps nothing (shard; spread on a non-holder), a passive
@@ -2803,6 +2885,8 @@ static void pull_complete_body(const struct pc_pull_done *d, int rd)
 					bin_reply_ex(c, id, flags, pb,
 						5 + (size_t)d->vlen, trail, tn);
 					free(pb);
+				} else {
+					bin_reply(c, id, PC_BIN_F_ERR, "out of memory", 13);
 				}
 			} else {
 				pay[0] = 0;
@@ -2831,8 +2915,13 @@ static void pull_complete_body(const struct pc_pull_done *d, int rd)
 		size_t tn = 0;
 		int flags = 0;
 
-		if (!tb)
+		if (!tb) {
+			/* the frame's id is answered, whatever else is short */
+			bin_reply(c, id, PC_BIN_F_ERR, "out of memory", 13);
+			if (conn_flush(c) < 0)
+				conn_destroy(c);
 			goto done;
+		}
 		if (pull_uperr || busy) {
 			/* as the same read's local upstream failure answers; a read
 			 * nobody answered in time, as a busy cluster does */
@@ -3474,7 +3563,7 @@ static void pause_set_events(struct pc_conn *c)
 		ur_events(c);
 		return;
 	}
-	ev.events = (conn_input_off(c) ? 0 : EPOLLIN) | (c->want_write ? EPOLLOUT : 0);
+	ev.events = conn_ev_in(c) | (c->want_write ? EPOLLOUT : 0);
 	ev.data.ptr = c;
 	epoll_ctl(c->ep, EPOLL_CTL_MOD, c->fd, &ev);
 }
@@ -3668,11 +3757,13 @@ void pc_conn_resume_wal(void)
 	for (c = list; c; c = next) {
 		next = c->walp_next;
 		c->walp_next = NULL;
-		if (!c->wal_paused || c->dead)
+		if (!c->wal_paused)
 			continue;
 		c->wal_paused = 0;
 		walp_here--;
 		__atomic_sub_fetch(&walp_now_all, 1, __ATOMIC_RELAXED);
+		if (c->dead)
+			continue;              /* off the list and the count; destroyed later */
 		/* what it sent meanwhile first: a receive armed before it could
 		 * pause again would add to the held input every round (io_uring) */
 		if ((c->ep < 0 ? conn_take(c, NULL, 0) : process_plaintext(c)) < 0) {
@@ -3692,6 +3783,98 @@ void pc_conn_resume_wal(void)
 			conn_destroy(c);
 		}
 	}
+}
+
+/* fsync = sync: a reply staged after a write this connection logged, or one this worker logged
+ * outside any connection's turn, waits with all after it until the device has synced it */
+static void sync_note(struct pc_conn *c)
+{
+	unsigned long long w = c->sync_want;
+
+	if (pc_wal_tl_seq > w)             /* a completion's write: whose reply is not known */
+		w = pc_wal_tl_seq;
+	if (w <= c->sync_seq || !pc_wal_sync_mode() || w <= pc_wal_synced_low())
+		return;
+	if (!c->sync_held) {
+		c->sync_held = 1;
+		c->sync_from = c->out_len;
+		c->sync_t0_us = deny_now();
+		c->sync_next = synch_head;
+		synch_head = c;
+		synch_here++;
+		__atomic_add_fetch(&synch_now_all, 1, __ATOMIC_RELAXED);
+		__atomic_add_fetch(&synch_holds_all, 1, __ATOMIC_RELAXED);
+	}
+	c->sync_seq = w;
+	pc_wal_kick_wanted();
+}
+
+static void sync_unlink(struct pc_conn *c)
+{
+	struct pc_conn **pp;
+
+	if (!c->sync_held)
+		return;
+	for (pp = &synch_head; *pp; pp = &(*pp)->sync_next)
+		if (*pp == c) {
+			*pp = c->sync_next;
+			break;
+		}
+	c->sync_next = NULL;
+	c->sync_held = 0;
+	synch_here--;
+	__atomic_sub_fetch(&synch_now_all, 1, __ATOMIC_RELAXED);
+	__atomic_add_fetch(&synch_ms_all, (unsigned long long)(deny_now() -
+		c->sync_t0_us), __ATOMIC_RELAXED);
+}
+
+int pc_conn_sync_held_open(void)
+{
+	return synch_here;
+}
+
+void pc_conn_sync_stats(unsigned long long *now, unsigned long long *holds,
+		unsigned long long *hold_ms)
+{
+	*now = __atomic_load_n(&synch_now_all, __ATOMIC_RELAXED);
+	*holds = __atomic_load_n(&synch_holds_all, __ATOMIC_RELAXED);
+	*hold_ms = __atomic_load_n(&synch_ms_all, __ATOMIC_RELAXED);
+}
+
+/* once a turn: a connection whose held writes are synced sends its replies; if the device
+ * refused, no held reply is ever sent - the connection closes, its writes uncertain */
+void pc_conn_resume_sync(void)
+{
+	struct pc_conn *c, *next;
+	unsigned long long lo;
+
+	if (!synch_head)
+		return;
+	lo = pc_wal_synced_low();
+	for (c = synch_head; c; c = next) {
+		next = c->sync_next;
+		if (c->dead)
+			continue;
+		if (pc_wal_failed() && lo < c->sync_seq) {
+			c->why = "the WAL's storage failed before its writes were synced";
+			conn_destroy(c);
+			continue;
+		}
+		if (lo < c->sync_seq)
+			continue;
+		if (conn_flush(c) < 0) {
+			c->why = "write error";
+			conn_destroy(c);
+			continue;
+		}
+		if (c->close_after && !c->out_len && c->wire_off >= c->wire_len) {
+			if (!c->why)
+				c->why = "quit";
+			conn_destroy(c);
+		}
+	}
+	if (synch_head)
+		pc_wal_kick_wanted();          /* a sync short of them: the next one kicks again */
 }
 
 void pc_conn_out_pause_stats(struct pc_out_pause_stats *st)
@@ -3820,12 +4003,13 @@ void pc_conn_hs_park(struct pc_conn *c)
 
 	if (c->hs_parked || c->dead)
 		return;
+	c->hs_parked = 1;
 	if (c->ep >= 0) {
-		ev.events = 0;             /* its bytes wait in the socket */
+		/* its bytes wait in the socket; staged output still goes */
+		ev.events = conn_ev_in(c) | (c->want_write ? EPOLLOUT : 0);
 		ev.data.ptr = c;
 		epoll_ctl(c->ep, EPOLL_CTL_MOD, c->fd, &ev);
 	}
-	c->hs_parked = 1;
 	c->hs_next = NULL;
 	c->hs_prev = hs_tail;
 	if (hs_tail)
@@ -3852,7 +4036,7 @@ int pc_conn_hs_run(int budget)
 			n++;
 			continue;
 		}
-		ev.events = EPOLLIN;
+		ev.events = conn_ev_in(c) | (c->want_write ? EPOLLOUT : 0);
 		ev.data.ptr = c;
 		epoll_ctl(c->ep, EPOLL_CTL_MOD, c->fd, &ev);
 		pc_conn_event(c, EPOLLIN);     /* may destroy it: not touched after */
@@ -3903,6 +4087,8 @@ static int tls_wire(void *ctx, const char *p, size_t n)
  * serves what is buffered.  -1 drop (c->why says why), 1 handshake needs more, 0 done */
 static int conn_take(struct pc_conn *c, const char *buf, size_t n)
 {
+	int tls_closed = 0;
+
 	if (c->encrypted) {
 		int st;
 
@@ -3970,9 +4156,10 @@ static int conn_take(struct pc_conn *c, const char *buf, size_t n)
 				return -1;
 		}
 	} else if (c->tls) {               /* records in, plaintext to the parser */
+		int rc;
+
 		if (c->raw_len) {          /* records held while paused or parked (ur_hold) */
 			size_t hl = c->raw_len;
-			int rc;
 
 			c->raw_len = 0;
 			in_hold_serve = c->ep < 0;
@@ -3980,9 +4167,12 @@ static int conn_take(struct pc_conn *c, const char *buf, size_t n)
 			in_hold_serve = 0;
 			if (rc < 0)
 				return -1;
+			tls_closed = rc > 0;
 		}
-		if (pc_tls_input(c->tls, buf, n, tls_plain, tls_wire, c, &c->why) < 0)
+		rc = pc_tls_input(c->tls, buf, n, tls_plain, tls_wire, c, &c->why);
+		if (rc < 0)
 			return -1;
+		tls_closed |= rc > 0;
 		if (c->wire_off < c->wire_len && conn_flush(c) < 0)
 			return -1;
 		if (!pc_tls_up(c->tls))
@@ -3993,6 +4183,9 @@ static int conn_take(struct pc_conn *c, const char *buf, size_t n)
 	}
 	if (process_plaintext(c) < 0)
 		return -1;
+	/* the client's close_notify: what it sent before is served, then the connection goes */
+	if (tls_closed)
+		c->close_after = 1;
 	return 0;
 }
 

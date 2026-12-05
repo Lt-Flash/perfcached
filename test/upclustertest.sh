@@ -72,10 +72,10 @@ for k, n in enumerate(names):
         cl["moved_empty_host"] = True
     if n == os.environ.get("DOWN", ""):
         ctl["down"] = True
-    if askkey:      # its shard says -ASK, the next shard's master imports it
+    if askkey:      # its shard says -ASK, the next shard's master imports it (ASKTO: that port)
         from_ = json.load(open(d + "/askshard"))
         if shard == from_:
-            cl["ask"] = {askkey: [H, pm[(from_ + 1) % 3]]}
+            cl["ask"] = {askkey: [H, int(os.environ.get("ASKTO") or pm[(from_ + 1) % 3])]}
         if n == names[(from_ + 1) % 3]:
             cl["importing"] = [askkey]
     json.dump(ctl, open(d + "/" + n + "/ctl.json.tmp", "w"))
@@ -170,9 +170,9 @@ s=json.loads(urllib.request.urlopen("http://127.0.0.1:'$HTTP'/stats", timeout=5)
 u=[c for c in s["collections"] if c["name"]==sys.argv[1]][0]["upstream"]
 a={x["addr"]: x for x in u["upstreams"]}
 print(eval(sys.argv[2]))' "$1" "$2" 2>/dev/null; }
-mapped() { # mapped <rounds after>: up to 25 s (a round every 2 s here) for every slot served, after that many rounds
+mapped() { # mapped <rounds after> [collection]: up to 25 s (a round every 2 s here) for every slot served, after that many rounds
 	k=0; while [ $k -lt 125 ]; do
-		[ "$(st 0 '"16384 of 16384" in u["redis_cluster"]["said"] and u["redis_cluster"]["rounds"] > '"${1:-0}")" = True ] && return 0
+		[ "$(st "${2:-0}" '"16384 of 16384" in u["redis_cluster"]["said"] and u["redis_cluster"]["rounds"] > '"${1:-0}")" = True ] && return 0
 		sleep 0.2; k=$((k+1))
 	done; return 1
 }
@@ -250,6 +250,13 @@ w=$(st 0 'u["redis_cluster"]["asked"], u["redis_cluster"]["moved"]')
 n=$(grep -c '^ASKING' "$D/m$UT/counts" 2>/dev/null)
 [ "$GOT" = "m$UT" ] && [ "$w" = "(1, 1)" ] && [ "$n" -ge 1 ] && ok "D. {u}a answered -ASK: read from m$UT after ASKING ($n), the map unchanged" ||
 	bad "D. {u}a = '$GOT' (want m$UT), asked/moved $w, ASKING at m$UT $n"
+# an -ASK naming a node the cluster does not list is not dialled: it would get the collection's credentials
+set -- $(slot "{v}a"); echo "$2" > "$D/askshard"
+ASKTO=$PP topo both "$TS" - "{v}a"
+GOT=$(get 0 "{v}a")
+w=$(st 0 '"127.0.0.1:'$PP'" in a')
+[ "$w" = False ] && ok "D. -ASK naming 127.0.0.1:$PP, a node the cluster does not list: not dialled, not added ('$GOT')" ||
+	bad "D. -ASK naming an unlisted node: in the upstreams '$w', {v}a read '$GOT'"
 topo both "$TS"
 
 # ---- E. a failover: shard 1's master down, its replica promoted (and answering SHARDS) - the next round maps
@@ -294,6 +301,8 @@ w=$(st pc 'a["127.0.0.1:'$PP'"]["state"], a["127.0.0.1:'$PP'"]["redis_cluster"],
 # shard 1's master is r1 since E
 owner() { set -- $(slot "$1"); case $2 in 0) echo r1;; 1) echo m2;; 2) echo m3;; esac; }
 bad_i=""
+# its own map first: a SET before wt has learnt the masters is refused, not sent (GitHub rc4: w0)
+mapped 0 wt || bad_i=" wt never mapped every slot"
 for k in w0 w1 w2 w3 w4 w5; do
 	r=$(run wt SET "$k" "v-$k"); o=$(owner "$k")
 	n=$(grep -c "^SET $k " "$D/$o/writes" 2>/dev/null); a=$(cat "$D"/*/writes 2>/dev/null | grep -c "^SET $k ")

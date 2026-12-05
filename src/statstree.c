@@ -381,6 +381,42 @@ void respmap_rows(struct pc_tw *out)
 	pc_tw_end(out);
 }
 
+/* the tag the build was cut from, as its share/BUILD names it ("git: <rev>, tag <tag>"),
+ * so a page tells one candidate from the next; "" when untagged or not installed */
+static char build_tag[64];
+static pthread_once_t build_tag_once = PTHREAD_ONCE_INIT;
+
+static void build_tag_read(void)
+{
+	char exe[4096], line[256], *p, *e;
+	ssize_t n = readlink("/proc/self/exe", exe, sizeof exe - 32);
+	FILE *f;
+
+	if (n <= 0)
+		return;
+	exe[n] = 0;
+	/* <prefix>/bin/perfcached -> <prefix>/share/BUILD */
+	if (!(p = strrchr(exe, '/')))
+		return;
+	*p = 0;
+	if (!(p = strrchr(exe, '/')))
+		return;
+	strcpy(p, "/share/BUILD");
+	if (!(f = fopen(exe, "r")))
+		return;
+	while (fgets(line, sizeof line, f))
+		if (!strncmp(line, "git: ", 5) && (p = strstr(line, ", tag "))) {
+			p += 6;
+			for (e = p; *e > ' ' && *e < 0x7f && *e != '"' && *e != '\\'; e++)
+				;
+			n = e - p;
+			if (n > 0 && (size_t)n < sizeof build_tag && !(n == 4 && !memcmp(p, "none", 4)))
+				memcpy(build_tag, p, (size_t)n);
+			break;
+		}
+	fclose(f);
+}
+
 void pc_stats_tree(struct pc_tw *out, const char *only_col)
 {
 	int i;
@@ -398,6 +434,12 @@ void pc_stats_tree(struct pc_tw *out, const char *only_col)
 	pc_tw_str(out, PC_VERSION);
 	pc_tw_key(out, "rev");
 	pc_tw_str(out, PC_BUILD_REV);
+	pthread_once(&build_tag_once, build_tag_read);
+	pc_tw_key(out, "build_tag");
+	if (build_tag[0])
+		pc_tw_str(out, build_tag);
+	else
+		pc_tw_nil(out);
 	pc_tw_key(out, "edition");
 	pc_tw_str(out, PC_EDITION_NAME);
 	pc_tw_key(out, "state");
@@ -784,9 +826,9 @@ void pc_stats_tree(struct pc_tw *out, const char *only_col)
 	{                                      /* config reloads */
 		unsigned long long rok, rref;
 		long long rlast;
-		const char *rlm;
+		char rlm[512];
 
-		pc_reload_stats(&rok, &rref, &rlast, &rlm);
+		pc_reload_stats(&rok, &rref, &rlast, rlm, sizeof rlm);
 		pc_tw_key(out, "reload");
 		pc_tw_map(out);
 		pc_tw_key(out, "applied");
@@ -1446,12 +1488,20 @@ void pc_stats_tree(struct pc_tw *out, const char *only_col)
 			pc_tw_key(out, "full_waiting");
 			pc_tw_bool(out, (ws.full_waiting));
 			{
-				unsigned long long wpn, wpt;
+				unsigned long long wpn, wpt, wph;
 
 				pc_conn_wal_pause_stats(&wpn, &wpt);
 				pc_tw_ctr(out, "wal.writer_pauses", "writer_pauses", wpt);
 				pc_tw_key(out, "writers_paused");
 				pc_tw_i64(out, (long long)wpn);
+				/* fsync = sync: connections whose replies wait for the sync now, ever, and ms held */
+				pc_conn_sync_stats(&wpn, &wpt, &wph);
+				pc_tw_key(out, "sync_held");
+				pc_tw_i64(out, (long long)wpn);
+				pc_tw_key(out, "sync_holds");
+				pc_tw_i64(out, (long long)wpt);
+				pc_tw_key(out, "sync_hold_ms");
+				pc_tw_i64(out, (long long)wph);
 			}
 			pc_tw_ctr(out, "wal.late", "late", (unsigned long long)(ws.late));
 			pc_tw_key(out, "recycles");

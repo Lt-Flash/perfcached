@@ -369,6 +369,9 @@ typedef struct pcache_htable {
 	/* S459: while a resize drains, the table it left behind - a miss here
 	 * reads there and a write carries the key over first; NULL otherwise */
 	struct pcache_htable   *drain_from;
+	/* a resize's old table after the swap: the live table its writes go to (never cleared,
+	 * the old table is retired); NULL otherwise */
+	struct pcache_htable   *write_to;
 } pcache_htable_t;
 
 /*
@@ -495,6 +498,11 @@ pcache_htable_t *pcache_htable_new(unsigned int size_log2);
 void pcache_ht_set_shadow(pcache_htable_t *ht, pcache_htable_t *shadow);
 /* S459: point @ht at the table its resize is draining (NULL once done) */
 void pcache_ht_set_drain(pcache_htable_t *ht, pcache_htable_t *from);
+/* writes to @ht (store, add, touch, setver) land in @to from now on; deletes keep their own
+ * order (the store's pc_store_del_order) */
+void pcache_ht_set_write_to(pcache_htable_t *ht, pcache_htable_t *to);
+/* the table a write to @ht lands in (@ht itself unless a resize swapped it out) */
+pcache_htable_t *pcache_ht_write_target(pcache_htable_t *ht);
 void pcache_ht_set_shadow_gate(pcache_htable_t *ht,
 		int (*ok)(void *ctx, const str *key), void *ctx);
 /* S331: does THIS thread read through to a shadow?  Off by default: only
@@ -780,7 +788,7 @@ int pcache_ht_getver_here(pcache_htable_t *ht, const str *key,
  * stores and then re-stamps.  Boot-time only: it takes the bucket lock
  * per record, and lying about a live record's version would make a newer
  * copy look older to every peer that asks.
- * 1 = re-stamped; 0 = absent; -1 = bad args. */
+ * 1 = re-stamped; 0 = absent; -1 = bad args; -2 = arena full. */
 int pcache_ht_setver(pcache_htable_t *ht, const str *key,
 		unsigned long long ver);
 
@@ -799,7 +807,8 @@ int pcache_ht_remove_ver(pcache_htable_t *ht, const str *key,
 
 /* re-arm an existing key's TTL without rewriting the value (MI perf_ttl):
  * one aligned store of expires under the bucket lock, the versionless bump
- * of 2.7.  @expires is absolute ticks (0 = never).  1 = re-armed, 0 = absent */
+ * of 2.7.  @expires is absolute ticks (0 = never).  1 = re-armed, 0 = absent,
+ * -2 = a resize's old copy could not be carried (the arena is full) */
 int pcache_ht_touch(pcache_htable_t *ht, const str *key, unsigned int expires);
 /* S213: as pcache_ht_touch, and the record becomes THIS node's: a PASSIVE
  * copy loses the flag under the bucket lock and *@was_passive says so,

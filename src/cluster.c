@@ -43,6 +43,7 @@
 #include "upgrade.h"
 #include <sodium.h>
 #include "cluster.h"
+#include "verbs.h"
 #include "alerts.h"                     /* the link in the ALIVE */
 #include "clrpt.h"
 #include "clcodec.h"                 /* the LE wire codec */
@@ -82,6 +83,7 @@
 #include "clane.h"                   /* the frame lane */
 #include "clprobe.h"                 /* the lane probes' table */
 #include "clmemb.h"                  /* the keepalive frame layouts */
+#include "clrefuse.h"                /* the peers refused at the door */
 #include "proto.h"                      /* the door gauges */
 #include "clpull.h"                  /* the PULL plane frame layouts */
 #include "crc32c.h"                   /* a pull answer's value checksum */
@@ -186,7 +188,8 @@ static int rec_held(unsigned int wtick);
 /* the digest-gated sweep's two messages (defined with the sweep) */
 static void handle_sweep_dig(const unsigned char *pt, size_t n,
 		const pc_addr *from);
-static void handle_sweep_dig_r(const unsigned char *pt, size_t n);
+static void handle_sweep_dig_r(const unsigned char *pt, size_t n,
+		const pc_addr *from);
 /* the reconcile's digest round (defined with the sweep's) */
 static int reconcile_digest_step(void);
 static const unsigned char *reconcile_digest_filter(int c);
@@ -273,7 +276,7 @@ static struct {
 	int cfg_wal;                   /* 1 = this node logs a WAL */
 	int cfg_resp_port;             /* this node's RESP door: CLUSTER replies advertise
 	                                * it, since the native door is Noise off-box */
-	struct in_addr cfg_shouted[PC_CL_MAXPEER];
+	pc_addr cfg_shouted[PC_CL_MAXPEER];   /* either family; empty = a free slot */
 	unsigned long long cfg_refused;
 	pc_addr mcast_dst;  /* group:port */
 	pc_addr self_addr;  /* advertised unicast addr */
@@ -291,6 +294,7 @@ static struct {
 	 * placement is on the request path */
 	int map_usable;
 	unsigned int map_gen;          /* odd while map is rewritten (map_set) */
+	uint64_t map_place;            /* digest of what placement reads from map */
 	/* the master's record of identities this cluster has seen: NEW vs RETURNING is
 	 * no judgement a node can make about itself (a wiped state dir believes it is new) */
 	struct pc_clhist hist;
@@ -1374,6 +1378,10 @@ static uint64_t digest_of(int cfg_only)
 
 		if (cfg_only && !nm)
 			continue;
+		/* a dropped collection's slot keeps its name until a restart: folded, it refused
+		 * every restarted peer for good (prod, 12-01) */
+		if (!cfg_only && !pc_store_live(i))
+			continue;
 		names[k] = nm;
 		if (nm && pc_upstream_refuses_writes(nm, strlen(nm))) {
 			snprintf(ro[k], sizeof ro[k], "%s!ro", nm);
@@ -1404,10 +1412,29 @@ static uint64_t config_digest2(void)
 	return digest_of(1);
 }
 
+int pc_cluster_refused(struct pc_refused_peer *out, int max, long long fresh_ms)
+{
+	long long now = now_ms();
+	int i, n = clrefuse_list(out, max, now, fresh_ms);
+
+	for (i = 0; i < n; i++) {
+		out[i].since_ms = now - out[i].since_ms;
+		out[i].last_ms = now - out[i].last_ms;
+	}
+	return n;
+}
+
 /* a peer's interchange config differs from ours: by the config's set when it sends one, else
  * (an older build) by the digest that folds every name; @ours gets the one compared */
 static int digest_differs(int have2, uint64_t theirs2, uint64_t theirs, uint64_t *ours)
 {
+	static int full = -1;
+
+	/* PERFCACHED_TEST_FULL_DIGEST: compare as a 0.7.5 node does, by the digest of every name */
+	if (full < 0)
+		full = getenv("PERFCACHED_TEST_FULL_DIGEST") != NULL;
+	if (full)
+		have2 = 0;
 	*ours = have2 ? config_digest2() : config_digest();
 	return (have2 ? theirs2 : theirs) != *ours;
 }
@@ -1565,6 +1592,8 @@ int pc_cluster_members(struct pc_member *out, int max)
 
 	if (!C.enabled || max < 1)
 		return 0;
+	/* every field the self entry does not set reads 0, as the departed ones do */
+	memset(&out[n], 0, sizeof out[n]);
 	out[n].addr = C.self_addr.in4.sin_addr;
 	out[n].client_port = C.cfg_client_port;
 	out[n].resp_port = C.cfg_resp_port;
@@ -1719,13 +1748,15 @@ static void shout_mismatch(const pc_addr *from, int their_mode,
 	int i, slot = -1;
 
 	for (i = 0; i < PC_CL_MAXPEER; i++) {
-		if (C.cfg_shouted[i].s_addr == from->in4.sin_addr.s_addr)
+		if (pc_addr_is_empty(&C.cfg_shouted[i])) {
+			if (slot < 0)
+				slot = i;
+		} else if (pc_addr_eq_host(&C.cfg_shouted[i], from)) {
 			return;
-		if (slot < 0 && !C.cfg_shouted[i].s_addr)
-			slot = i;
+		}
 	}
 	if (slot >= 0)
-		C.cfg_shouted[slot] = from->in4.sin_addr;
+		C.cfg_shouted[slot] = *from;
 	else if (!pc_logrl_ok(LRL_CFG_MISMATCH, from))
 		return;                /* table full: the shared rate limit */
 	/* the keepalive carries only the peer's mode and eager, so print ALL our digest inputs to
@@ -1736,8 +1767,9 @@ static void shout_mismatch(const pc_addr *from, int their_mode,
 
 		cols[0] = 0;
 		for (i = 0; i < n && off < (int)sizeof cols - 2; i++)
-			off += snprintf(cols + off, sizeof cols - (size_t)off,
-				"%s%s", i ? "," : "", pc_store_name(i));
+			if (pc_store_live(i))
+				off += snprintf(cols + off, sizeof cols - (size_t)off,
+					"%s%s", off ? "," : "", pc_store_name(i));
 		LM_ERR("cluster: REFUSING peer %s - our full interchange "
 			"config: mode=%s eager=%d wal=%s replicas=%d "
 			"placement=%s collections=%s.%s\n",
@@ -1855,7 +1887,7 @@ static size_t build_fwd_op(unsigned char *msg, uint32_t req, int op,
 		unsigned int ttl_rel, long long delta, const char *col,
 		size_t collen, const char *key, size_t klen, const char *val,
 		size_t vlen);
-static size_t build_pull_req(unsigned char *msg, uint32_t req,
+static size_t build_pull_req(unsigned char *msg, size_t cap, uint32_t req,
 		const char *col, size_t collen, const char *key, size_t klen);
 static void post_done(int worker, uint32_t req, int found,
 		unsigned int ttl_left, const unsigned char *val, int vlen);
@@ -2098,11 +2130,62 @@ const char *pc_cluster_master_prefer(int node)
 	return NULL;
 }
 
+/* the operator's forget: ids queued by the verb, dropped from the reservations on the beat */
+static unsigned long long forget_q[(PC_CL_NODE_MAX + 64) / 64];
+static unsigned int forget_gen;
+
+const char *pc_cluster_forget(int node)
+{
+	if (!C.enabled)
+		return "this node is not clustered";
+	if (node < 1 || node > PC_CL_NODE_MAX)
+		return "forget wants {\"node\": <a departed member's node id>}";
+	if (node == C.node_id)
+		return "that is this node";
+	if (peer_by_node(node))
+		return "a member here now - stop it, and forget it once it has left";
+	if (!clres_holds(&reserved, node, now_ms()))
+		return "no departed member holds that id here";
+	__atomic_fetch_or(&forget_q[node / 64], 1ULL << (node % 64),
+		__ATOMIC_RELEASE);
+	return NULL;
+}
+
+unsigned int pc_cluster_forget_gen(void)
+{
+	return __atomic_load_n(&forget_gen, __ATOMIC_ACQUIRE);
+}
+
+static void forget_tick(void)
+{
+	unsigned int w;
+	int b, id;
+
+	for (w = 0; w < sizeof forget_q / sizeof forget_q[0]; w++) {
+		unsigned long long q = __atomic_exchange_n(&forget_q[w], 0,
+			__ATOMIC_ACQ_REL);
+
+		for (b = 0; q && b < 64; b++) {
+			if (!(q & (1ULL << b)))
+				continue;
+			id = (int)(w * 64 + (unsigned int)b);
+			if (peer_by_node(id) || !clres_drop(&reserved, id))
+				continue;              /* back since the ask */
+			LM_NOTICE("cluster: node %d forgotten by the operator - its id is "
+				"free and it is no longer listed\n", id);
+			__atomic_add_fetch(&forget_gen, 1, __ATOMIC_RELEASE);
+		}
+	}
+}
+
 /* ---- completion queues (clpend) ---------------------------------------- */
 
 void pc_cluster_worker_register(int worker, int efd)
 {
-	clpend_cq_register(&C.pd, worker, efd);
+	if (clpend_cq_register(&C.pd, worker, efd) != 0)
+		LM_ERR("cluster: no completion queue for worker %d (out of memory?) - its "
+			"pulls and forwards are answered only by their deadline, counted in "
+			"pend_cq_dropped\n", worker);
 }
 
 static void post_done_ex(int worker, uint32_t req, int kind, int found,
@@ -2220,10 +2303,10 @@ static uint32_t pend_alloc(int kind, int expect, int extra_ms,
 	return req;
 }
 
-static size_t build_pull_req(unsigned char *msg, uint32_t req,
+static size_t build_pull_req(unsigned char *msg, size_t cap, uint32_t req,
 		const char *col, size_t collen, const char *key, size_t klen)
 {
-	return clpull_req_frame(msg, req, C.node_id, col, collen, key, klen);
+	return clpull_req_frame(msg, cap, req, C.node_id, col, collen, key, klen);
 }
 
 /* ask ONE designated holder whether it HAS @key, over the ordinary pull with its own completion
@@ -2310,11 +2393,13 @@ static uint32_t possess_probe(const char *col, size_t collen,
 		clpend_release(&C.pd, slot);
 		return 0;
 	}
-	memcpy(slot->col, col, collen);
-	slot->collen = (unsigned char)collen;
-	memcpy(slot->key, key, klen);
-	slot->klen = (unsigned short)klen;
-	n = build_pull_req(msg, req, col, collen, key, klen);
+	{
+		struct clpend_fill f = { .col = col, .collen = collen, .key = key, .klen = klen };
+
+		if (!clpend_fill(&C.pd, slot, req, &f))
+			return 0;
+	}
+	n = build_pull_req(msg, sizeof msg, req, col, collen, key, klen);
 	seal_send(&pr->addr, msg, n);
 	__atomic_fetch_add(&C.st.pull_sent, 1, __ATOMIC_RELAXED);
 	return req;
@@ -2869,12 +2954,6 @@ static void handle_fwd_op(const unsigned char *pt, size_t n,
 	extern void pc_wal_upsert(const char *, const char *, int,
 		const char *, int, unsigned int, unsigned long long);
 	extern void pc_wal_del(const char *, const char *, int);
-	extern int pc_op_expire_apply(const char *, size_t, const char *,
-		size_t, unsigned int);
-	extern int pc_op_setcond_apply(const char *, size_t, const char *,
-		size_t, const char *, size_t, long long, int);
-	extern int pc_op_cmp_apply(const char *, size_t, const char *, size_t,
-		const char *, size_t, const char *, size_t, long long, int);
 	pcache_htable_t *ht;
 	unsigned char ack[16];
 	uint32_t req, ttl_rel;
@@ -3004,7 +3083,7 @@ static void handle_fwd_op(const unsigned char *pt, size_t n,
 					ttl_rel == PCACHE_EXP_PRESERVE ? 0 :
 					(long long)ttl_rel, op - 5);
 
-				if (r == -11) {        /* PC_OP_ERR_TYPE */
+				if (r == PC_OP_ERR_TYPE) {
 					newval = PC_FWD_E_TYPE;
 				} else {
 					ok = r >= 0;
@@ -3097,10 +3176,11 @@ static void handle_demote(const unsigned char *pt, size_t n)
 	}
 }
 
-/* 1 when it removed this node's copy (the caller logs that to the WAL);
- * 0 for a numbered one, which is logged here */
+/* 1 when it removed this node's copy, 0 for a numbered one; either is logged to the WAL here,
+ * the numbered one whether or not a copy went */
 static int handle_tombstone(const unsigned char *pt, size_t n)
 {
+	extern void pc_wal_del(const char *, const char *, int);
 	pcache_htable_t *ht;
 	unsigned int cn, kn;
 	str k;
@@ -3149,6 +3229,14 @@ static int handle_tombstone(const unsigned char *pt, size_t n)
 				num.incarn, num.seq);
 			(void)pc_ack_applied(num.oid, num.incarn, num.seq, ws);
 			return 0;
+		}
+		/* an unnumbered one only when a copy went, or a restart replays it back */
+		if (removed) {
+			char colz[256];
+
+			memcpy(colz, fk.col, cn);
+			colz[cn] = 0;
+			pc_wal_del(colz, fk.key, (int)kn);
 		}
 		return removed;
 	}
@@ -3258,8 +3346,9 @@ static void peer_gone(struct peer *p, int why)
 		clients_membership("expelled", p, p->told_node);
 	}
 	/* logged here, not in clres, and before the store below clears p->node */
-	if (clres_note(&reserved, p->node, p->addr.in4.sin_addr, p->ident,
-			p->has_ident, now, RESERVE_MS)) {
+	if (clres_note(&reserved, p->node, p->addr.in4.sin_addr,
+			p->addr.in4.sin_port, p->ident, p->has_ident, now,
+			RESERVE_MS)) {
 		clres_why(&reserved, p->node, why, silent_s);
 		if (why == CLRES_GONE_SILENT)
 			LM_WARN("cluster: node %d (%s) went silent %d s ago and "
@@ -3298,7 +3387,7 @@ struct peer *peer_upsert(const pc_addr *addr)
 	struct peer *p;
 	int created;
 
-	p = clpeers_upsert(&C.pt, addr, &created);
+	p = clpeers_upsert(&C.pt, addr, now_ms(), &created);
 	if (created)
 		shard_note_change();
 	return p;
@@ -3785,6 +3874,9 @@ void peer_publish(struct peer *p, int node, unsigned int free_mb,
 		memset(p->repl_dirty, 0, sizeof p->repl_dirty);
 		memset(p->repl_bfcycle, 0, sizeof p->repl_bfcycle);
 		memset(p->askfill, 0, sizeof p->askfill);
+		memset(p->dsync, 0, sizeof p->dsync);
+		memset(p->dsync_stall, 0, sizeof p->dsync_stall);
+		memset(p->dsync_prev, 0, sizeof p->dsync_prev);
 		/* the sweep sends only AUTHORED records (copies would echo), so an empty node needs
 		 * a ONE-SHOT pass that includes copies, bounded to one clean cycle */
 		/* armed by the start kind it reports (PC_START_*), never its count; COLD arms only
@@ -3816,10 +3908,15 @@ void peer_publish(struct peer *p, int node, unsigned int free_mb,
 				"records - re-placing its share from every holder "
 				"(its copies came from a snapshot and may be older)\n",
 				node, entries);
-		} else if (incarn && start == PC_START_RECOVERED)
+		} else if (incarn && start == PC_START_RECOVERED) {
+			/* its sweeps from mark 0 carry only what live peers authored: the copies
+			 * it lacks or holds older come by the diff, slot by slot */
+			memset(p->dsync, 1, sizeof p->dsync);
+			C.px.dsync_armed++;
 			LM_NOTICE("cluster: node %d restarted holding %u records "
-				"recovered from its WAL - NOT backfilling (a recovered "
-				"node needs a diff, not a blind push)\n", node, entries);
+				"recovered from its WAL - diffing it (the slots that "
+				"differ, copies included)\n", node, entries);
+		}
 		else if (incarn && start == PC_START_UNKNOWN)
 			LM_NOTICE("cluster: node %d (older build) restarted holding "
 				"%u records - NOT backfilling (judged by its count: a "
@@ -3948,6 +4045,17 @@ void pc_cluster_set_cfgsig(const struct pc_cfgsig *e, int n)
 		n = PC_CFGSIG_MAX;
 	memcpy(cfgsig, e, (size_t)n * sizeof cfgsig[0]);
 	ncfgsig = n;
+}
+
+void pc_cluster_set_cfgsig_one(const struct pc_cfgsig *e)
+{
+	int i;
+
+	for (i = 0; i < ncfgsig; i++)
+		if (cfgsig[i].name_h == e->name_h && !strcmp(cfgsig[i].name, e->name)) {
+			memcpy(cfgsig[i].val, e->val, sizeof cfgsig[i].val);
+			__atomic_store_n(&cfgsig[i].val_h, e->val_h, __ATOMIC_RELEASE);
+		}
 }
 
 int pc_cluster_cfgsig(const struct pc_cfgsig **e)
@@ -4253,11 +4361,11 @@ static int hq_add(const char *col, size_t collen, const char *key,
 	req = cl_pend_alloc(PC_DONE_RECONCILE, up, 0, &slot);
 	if (!req)
 		return 0;
-	if (collen < sizeof slot->col && klen < sizeof slot->key) {
-		memcpy(slot->col, col, collen);
-		slot->collen = (unsigned char)collen;
-		memcpy(slot->key, key, klen);
-		slot->klen = (unsigned short)klen;
+	{
+		struct clpend_fill f = { .col = col, .collen = collen, .key = key, .klen = klen };
+
+		if (!clpend_fill(&C.pd, slot, req, &f))
+			return 0;
 	}
 	if (!hq.n) {
 		hq_t0 = now_ms();
@@ -4620,26 +4728,18 @@ static void eager_catchup_tick(long long now)
 
 /* a returning peer is doubted alone, and only if it may hold what this node lacks: it ran on
  * cut off (same incarnation) or replayed a WAL tail (RECOVERED) */
-#define DOUBT_MAX 64
+#define DOUBT_MAX (PC_CL_NODE_MAX + 1)
 static struct { int node; unsigned int incarn; unsigned char live, seen, young;
 	long long doubt_ms; } dq[DOUBT_MAX];
 static int eager_doubt_n, eager_doubt_node;      /* read by workers */
 
+/* indexed by node id: every id a fleet can assign has its slot */
 static int dq_slot(int node)
 {
-	int k, free_k = -1;
-
-	for (k = 0; k < DOUBT_MAX; k++) {
-		if (dq[k].node == node)
-			return k;
-		if (!dq[k].node && free_k < 0)
-			free_k = k;
-	}
-	if (free_k >= 0) {
-		memset(&dq[free_k], 0, sizeof dq[free_k]);
-		dq[free_k].node = node;
-	}
-	return free_k;
+	if (node <= 0 || node >= DOUBT_MAX)
+		return -1;
+	dq[node].node = node;
+	return node;
 }
 
 static void eager_doubt_tick(long long now, int own)
@@ -5336,7 +5436,6 @@ static void fp_finish(void)
 static void handle_tomb_rpl(const unsigned char *pt, size_t n,
 		const pc_addr *from)
 {
-	extern void pc_wal_del(const char *, const char *, int);
 	struct peer *p = clpeers_by_addr(&C.pt, from);
 	uint32_t req, seq;
 
@@ -5345,18 +5444,8 @@ static void handle_tomb_rpl(const unsigned char *pt, size_t n,
 	req = fp_get32(pt + 1);
 	seq = fp_get32(pt + 5);
 	/* applied whatever became of the request, as a broadcast would be, and logged
-	 * so a second restart does not bring it back */
-	if (handle_tombstone(pt + 9, n - 9)) {
-		struct clfwd_key fk;
-		uint64_t ver;
-		char colz[256];
-
-		if (clfwd_tomb_parse(pt + 9, n - 9, &fk, &ver)) {
-			memcpy(colz, fk.col, fk.collen);
-			colz[fk.collen] = 0;
-			pc_wal_del(colz, fk.key, (int)fk.klen);
-		}
-	}
+	 * (handle_tombstone) so a second restart does not bring it back */
+	(void)handle_tombstone(pt + 9, n - 9);
 	if (!p || !clrecon_fp_mine(&C.fp, req,
 	        __atomic_load_n(&p->node, __ATOMIC_ACQUIRE), now_ms()))
 		return;
@@ -5690,9 +5779,12 @@ static void clmap_recheck_usable(void)
 
 		if (!id || id == C.node_id || !clpeers_live(p, now))
 			continue;
-		live++;
 		nd = pc_clmap_find(&C.map, (uint16_t)id);
-		if (nd && pc_clmap_placeable(nd))
+		/* a FAILED member owns nothing: a map that leaves it out agrees (STALLED passes) */
+		if (p->nstate == PC_NST_FAILED && !pc_clmap_placeable(nd))
+			continue;
+		live++;
+		if (pc_clmap_placeable(nd))
 			ok++;
 	}
 	/* every live node placeable, and nothing placeable we cannot see */
@@ -5744,12 +5836,31 @@ static void term_seen(uint32_t t)
  * fleet.  No standby = publish at once; a hung stage is abandoned and its seq never reused. */
 /* the workers rank by C.map with no lock: the copy runs between two generation bumps, and a reader
  * that saw the generation odd or changed reads again (cl_map_gen) */
+/* FNV-1a over the fields pc_clplace_owner reads; the seq a re-publication bumps is left out */
+static uint64_t clmap_place_digest(const struct pc_clmap *m)
+{
+	uint64_t h = fnv1a64_u64(FNV1A64_BASIS, m->nnodes);
+	unsigned int i;
+
+	for (i = 0; i < m->nnodes; i++) {
+		const struct pc_clmap_node *n = &m->node[i];
+
+		h = fnv1a64_u64(h, n->node_id);
+		h = fnv1a64_u64(h, n->addr);
+		h = fnv1a64_u64(h, n->cluster_port);
+		h = fnv1a64_u64(h, (uint64_t)pc_clmap_placeable(n));
+		h = fnv1a64_u64(h, pc_clmap_weight(n));
+	}
+	return h;
+}
+
 static void map_set(const struct pc_clmap *m)
 {
 	__atomic_store_n(&C.map_gen, C.map_gen + 1, __ATOMIC_RELAXED);
 	__atomic_thread_fence(__ATOMIC_RELEASE);
 	C.map = *m;
 	__atomic_store_n(&C.map_gen, C.map_gen + 1, __ATOMIC_RELEASE);
+	__atomic_store_n(&C.map_place, clmap_place_digest(m), __ATOMIC_RELAXED);
 }
 
 /* a mastership claim that could not be stored: no map until claim_term lands it */
@@ -5918,6 +6029,8 @@ static int sender_gate(int type, const pc_addr *from)
 	case M_PUBLISH:
 	case M_DEMOTE:
 	case M_ASKFILL:
+	case M_TOMB_RPL:
+	case M_TOMB_DONE:
 		/* ... except on a joiner: restarted inside the purge window it knows nobody,
 		 * yet the map still forwards its keys' writes to it; refused, each times out */
 		return C.role == PC_ROLE_JOINING || sender_known(from);
@@ -5950,6 +6063,9 @@ static int ident_elsewhere(const unsigned char *ident, unsigned int incarn,
 	return 0;
 }
 
+/* handle_clsync's decode scratch: the peer thread only */
+static struct pc_clhist sync_hist;
+
 static void handle_clsync(const unsigned char *pt, size_t n,
 		const pc_addr *from)
 {
@@ -5970,8 +6086,38 @@ static void handle_clsync(const unsigned char *pt, size_t n,
 		goto bad;
 	if (pc_clmap_decode(mp, ml, &m, &why) != 0)
 		goto bad;
-	if (pc_clhist_decode(hp, hl, &C.held_hist, &why) != 0)
+	/* only the master the map names, as handle_clmap; a deposed master's term is below the
+	 * fleet's, and one term has one master */
+	{
+		struct peer *sp = clpeers_by_addr(&C.pt, from);
+		int sid = sp ? __atomic_load_n(&sp->node, __ATOMIC_ACQUIRE) : 0;
+
+		if (!sid && C.master_id && addr_eq(from, &C.master_addr))
+			sid = C.master_id;
+		if ((int)m.master_id != sid) {
+			C.st.sender_refused++;
+			why = "the sender is not the master it names";
+			goto bad;
+		}
+	}
+	if (!pc_term_plausible(m.term)) {
+		why = "implausible term";
 		goto bad;
+	}
+	if (C.map_valid && (pc_term_cmp(C.map.term, m.term) == PC_TERM_STALE ||
+	        (m.term == C.map.term && m.master_id != C.map.master_id))) {
+		why = "not the master of the fleet's term";
+		goto bad;
+	}
+	if (C.held_valid && pc_clmap_epoch_cmp(m.term, m.seq,
+	        C.held_term, C.held_seq) < 0) {
+		why = "older than the state held";
+		goto bad;
+	}
+	/* into a scratch: a refused history must not leave the held one half-written */
+	if (pc_clhist_decode(hp, hl, &sync_hist, &why) != 0)
+		goto bad;
+	C.held_hist = sync_hist;
 
 	/* held, not adopted: a copy kept for a failover; this node still places from the
 	 * broadcast map, so a standby never acts on state the fleet has not been told */
@@ -6052,6 +6198,8 @@ static void handle_clmap(const unsigned char *pt, size_t n,
 		return;
 	/* before the decode and the term observe: a refused node's term must not even raise ours */
 	if (!sender_admitted(from)) {
+		/* a refused peer's map: it is a master of this cluster (cid_admit let it in) */
+		clrefuse_map_seen(from, now_ms());
 		if (++C.map_unadmitted_n % 100 == 1)
 			LM_WARN("cluster: ignoring a cluster map from %s - it is "
 				"not a member this node admits (refused at the "
@@ -6310,6 +6458,25 @@ static void become_master(int founded)
 		if (founded)
 			C.join_deadline_ms = now_ms() + 1000;  /* re-announcing meanwhile */
 		return;
+	}
+	/* a master of this cluster it refuses is alive: taking mastership too splits the fleet in
+	 * two serving halves (seen on prod), whatever the transport - wait for it, loudly */
+	{
+		char who[48];
+		static long long split_said_ms;
+
+		if (clrefuse_master_fresh(now_ms(), CLREFUSE_FRESH_MS, who, sizeof who)) {
+			if (!split_said_ms || now_ms() - split_said_ms >= 10000) {
+				split_said_ms = now_ms();
+				LM_CRIT("cluster: not taking mastership - %s is a master "
+					"of this cluster that this node refuses (interchange "
+					"config differs): a second master would split the "
+					"fleet; make the configs agree\n", who);
+			}
+			if (founded)
+				C.join_deadline_ms = now_ms() + 1000;
+			return;
+		}
 	}
 	/* the term it claims is written by pc-maint before it is used: the caller comes back */
 	if (!pc_term_claim_ready())
@@ -6654,6 +6821,7 @@ void handle_join_req(const unsigned char *pt, size_t n,
 			 * the node never becomes a member at all */
 			shout_mismatch(from, jq.mode, jq.eager, theirs, ours,
 				(jq.have & CLMEMB_J_WAL) ? jq.wal : 0);
+			clrefuse_note(from, 0, theirs, ours, now_ms());
 			C.cfg_refused++;
 			peer_forget(from);
 			return;
@@ -6754,7 +6922,7 @@ void handle_join_req(const unsigned char *pt, size_t n,
 			}
 			rid = clres_take(&reserved,
 				(jq.have & CLMEMB_J_IDENT) ? jq.ident : NULL,
-				&from->in4.sin_addr, now_ms(), &how);
+				&from->in4.sin_addr, from->in4.sin_port, now_ms(), &how);
 
 			if (rid && !id_taken(rid)) {
 				id = rid;
@@ -6834,7 +7002,8 @@ static void handle_assign(const unsigned char *pt, size_t n,
 		return;
 	/* a master hands out 1..PC_CL_NODE_MAX (alloc_node_id); an id outside
 	 * that is not an assignment it made - 0 reads as "no id" everywhere */
-	if (as.your_id < 1 || as.your_id > PC_CL_NODE_MAX)
+	if (as.your_id < 1 || as.your_id > PC_CL_NODE_MAX ||
+	        as.master_id < 1 || as.master_id > PC_CL_NODE_MAX)
 		return;
 	/* the cluster this node now belongs to is the master's */
 	if (rx_hdr)
@@ -6852,7 +7021,8 @@ static void handle_assign(const unsigned char *pt, size_t n,
 
 		memset(&pa, 0, sizeof pa);
 		pc_addr_from_v4(&pa, mr.addr.s_addr, ntohs(mr.port));
-		if (addr_eq(&pa, &C.self_addr))
+		if (addr_eq(&pa, &C.self_addr) || mr.node < 1 ||
+		        mr.node > PC_CL_NODE_MAX)
 			continue;
 		if (cl_unicast)
 			clmesh_heard(&pa, now_ms(), 0);   /* the master's word */
@@ -6939,6 +7109,8 @@ static void handle_alive(const unsigned char *pt, size_t n,
 			 * only a node that declared [cluster] collections can enforce it */
 			shout_mismatch(from, a.mode, a.eager, have2 ? a.cfg_digest2
 				: a.cfg_digest, ours, 0);
+			clrefuse_note(from, 0, have2 ? a.cfg_digest2 : a.cfg_digest,
+				ours, now_ms());
 			C.cfg_refused++;
 			peer_forget(from);
 			return;
@@ -7171,6 +7343,8 @@ static void handle_master_alive(const unsigned char *pt, size_t n,
 			/* a master we disagree with is not our master */
 			shout_mismatch(from, m.mode, m.eager, have2 ? m.cfg_digest2
 				: m.cfg_digest, ours, 0);
+			clrefuse_note(from, 1, have2 ? m.cfg_digest2 : m.cfg_digest,
+				ours, now_ms());
 			C.cfg_refused++;
 			peer_forget(from);
 			return;
@@ -7761,8 +7935,10 @@ static void rx_sample(void)
 /* before a peer silent on UDP is purged or a master declared dead, ask whether TCP still reaches
  * it; alive on TCP means UDP is blocked on this path: force the lane both ways (unicast only) */
 #define LANE_PROBE_MS 3000
-/* TCP alone may be a new process on the old address: a UDP probe answered inside this says so */
-#define LANE_ASK_MS 1500
+/* TCP alone may be a new process on the old address: a UDP probe answered inside this says so.
+ * Asked again every LANE_RESEND_MS: a process still starting may drop the first ask unseen */
+#define LANE_ASK_MS 3000
+#define LANE_RESEND_MS 250
 static struct clprobe_tab lane_probes;
 
 /* 1 = TCP says it lives (or may - the probe is still out): keep it */
@@ -7788,12 +7964,18 @@ static int lane_keeps(const pc_addr *a, long long silent_ms,
 				return 0;
 			if (pm->ask_ms < now - silent_ms) {
 				m = M_LANE_PROBE;
-				pm->ask_ms = now;
+				pm->ask_ms = pm->sent_ms = now;
 				(void)clsend_seal_udp(a, &m, 1);
 				return 1;
 			}
-			if (now - pm->ask_ms < LANE_ASK_MS)
+			if (now - pm->ask_ms < LANE_ASK_MS) {
+				if (now - pm->sent_ms >= LANE_RESEND_MS) {
+					m = M_LANE_PROBE;
+					pm->sent_ms = now;
+					(void)clsend_seal_udp(a, &m, 1);
+				}
 				return 1;
+			}
 			clane_force(a, 1);
 			seal_send(a, &m, 1);       /* forced: it goes by the lane */
 			lane_probes.saves++;
@@ -8033,10 +8215,8 @@ static void membership_tick(void)
 		static long long last_tick;
 
 		if (last_tick && now - last_tick > SELF_LATE_MS) {
-			long long hold = now - last_tick;
+			long long hold = now - last_tick;  /* > SELF_LATE_MS here */
 
-			if (hold < SELF_LATE_MS)
-				hold = SELF_LATE_MS;
 			self_late_until = now + hold;
 			self_late_n++;
 			LM_NOTICE("cluster: this node's own loop ran %lld ms late - "
@@ -8462,7 +8642,7 @@ static int dispatch_dgram(unsigned char *buf, size_t r,
 	switch (pt[0]) {
 	case M_COL_SET:   handle_col_set(pt, ptlen); break;
 	case M_SWEEP_DIG:   handle_sweep_dig(pt, ptlen, from); break;
-	case M_SWEEP_DIG_R: handle_sweep_dig_r(pt, ptlen); break;
+	case M_SWEEP_DIG_R: handle_sweep_dig_r(pt, ptlen, from); break;
 	case M_PUBLISH:   clps_handle_publish(pt, ptlen); break;
 	case M_PULL_REQ:  handle_pull_req(pt, ptlen, from); break;
 	case M_PULL_RSP:  handle_pull_rsp(pt, ptlen); break;
@@ -8707,6 +8887,7 @@ void pc_cluster_thread(volatile int *stop)
 				}
 			}
 			membership_tick();
+			forget_tick();
 			self_state_tick();
 			upg_msg_tick();                /* asks and answers */
 			pull_answer_tick();            /* the owner's fetched pulls */
@@ -8755,6 +8936,7 @@ void pc_cluster_thread(volatile int *stop)
 			to = clpush_open(&C.wp) ? REPL_FLUSH_MS : 100;
 			if (waiting && to > PEND_SWEEP_MS)
 				to = PEND_SWEEP_MS;
+			pcache_arena_flush_if_asked();
 			pc_qs_exit();          /* parked across the wait */
 			prc = poll(pf, 3, to);
 			pc_qs_enter();
@@ -8780,15 +8962,9 @@ void pc_cluster_thread(volatile int *stop)
 
 /* ---- forwarded JSON path ops (proxy mode) ------------------------------- */
 
-extern const char pc_json_wrongtype_msg[];      /* verbs.c */
-
 static void handle_fwd_json(const unsigned char *pt, size_t n,
 		const pc_addr *from)
 {
-	extern int pc_json_rmw(pcache_htable_t *, const char *, int, int,
-		const char *, int, const char *, int, long long, int,
-		long long, int, int, int, char **, int *, long long *,
-		int *, const char **);
 	unsigned char ack[24 + MAX_FWD_VAL];
 	pcache_htable_t *ht;
 	uint32_t req, ttl;
@@ -8905,7 +9081,10 @@ void pc_proxy_get_stats(struct pc_proxy_stats *out)
  * (NULL when the cycle is not gated) */
 #define SG_BIT(b, i)   ((b)[(i) >> 3] & (1u << ((i) & 7)))
 #define SG_SET(b, i)   ((b)[(i) >> 3] |= (unsigned char)(1u << ((i) & 7)))
+#define SG_UNSET(b, i) ((b)[(i) >> 3] &= (unsigned char)~(1u << ((i) & 7)))
 static const unsigned char *sg_walk_filter;
+/* a diff walk sends copies but, unlike a backfill, still holds this node's own recovered ones */
+static int mig_diff_walk;
 
 struct mig_ctx {
 	const char *col;
@@ -8982,7 +9161,7 @@ static int mig_cb(const str *key, const str *val,
 		 * a restored copy could resurrect a key that expired everywhere else */
 		/* not for backfill/set-repair (incl_passive): reconcile waits for a cold peer,
 		 * so holding the walk that warms it would hold both forever */
-		if (!m->incl_passive && rec_held(mt->wtick)) {
+		if ((!m->incl_passive || mig_diff_walk) && rec_held(mt->wtick)) {
 			m->held++;
 			return 0;
 		}
@@ -9107,6 +9286,7 @@ static int mig_cb(const str *key, const str *val,
 struct age_hist {
 	unsigned long long bytes[32];  /* age is 32-bit: floor(log2) is 0..31 */
 	unsigned int now;
+	unsigned int scanned;
 };
 
 static int age_cb(const str *key, const str *val,
@@ -9115,6 +9295,9 @@ static int age_cb(const str *key, const str *val,
 	struct age_hist *h = arg;
 	unsigned int age, b;
 
+	/* a whole-table walk on the cluster thread: beat and stamp progress as the others do */
+	if ((h->scanned++ & 511) == 0)
+		beat_pump();
 	if (key->len > 4096)
 		return 0;
 	age = (!mt->wtick || h->now < mt->wtick) ? 0xffffffffu
@@ -9538,6 +9721,7 @@ struct sg_col {
 	long long deadline_ms;
 	unsigned int start;            /* the tick the digests were taken */
 	unsigned int rot;              /* the anti-entropy window's turn */
+	unsigned char full;            /* a diff round: every slot held asked */
 	unsigned char diff[PC_SLOTS / 8];
 };
 /* each cycle also compares 1/SG_ROT of all slots: a write whose push AND repeat were lost
@@ -9722,9 +9906,9 @@ static struct sg_col *sg_col_of(struct peer *pr, int i, int c)
 	return sp->c[c];
 }
 
-/* the sender's decision for one ordinary cycle of (peer, collection),
- * taken with the cursor at 0 */
-static int sg_gate(struct peer *pr, int i, int c, long long now)
+/* the sender's decision for one cycle of (peer, collection), taken with the cursor at 0;
+ * @full, a diff round, asks every slot held here and ignores the mark */
+static int sg_gate(struct peer *pr, int i, int c, long long now, int full)
 {
 	pcache_htable_t *ht = pc_store_ht(c);
 	struct sg_peer *sp;
@@ -9742,6 +9926,8 @@ static int sg_gate(struct peer *pr, int i, int c, long long now)
 	sp = sg_tab[i];
 	if (sp->off_until_ms && now < sp->off_until_ms)
 		return SG_OFF;
+	if (g->st && g->full != full)
+		g->st = 0;                     /* the other kind's round: asked again */
 	if (g->st == 1) {
 		if (g->got >= g->parts) {
 			sp->fails = 0;         /* every part answered */
@@ -9788,8 +9974,9 @@ static int sg_gate(struct peer *pr, int i, int c, long long now)
 	w.peer = pr->node;
 	w.kk = pc_cluster_replicas();
 	w.now = get_ticks();
-	w.mark = pr->repl_mark[c];
+	w.mark = full ? 0 : pr->repl_mark[c];
 	g->start = w.now;
+	g->full = (unsigned char)full;
 	if (cl_walk(ht, NULL, sg_walk_cb, &w) < 0) {
 		/* digests of nothing would match nothing and move the mark: the old sweep instead */
 		free(dig); free(cand); free(ungated);
@@ -9801,7 +9988,13 @@ static int sg_gate(struct peer *pr, int i, int c, long long now)
 	for (s = 0; s < PC_SLOTS; s++) {
 		if (SG_BIT(ungated, s))
 			SG_SET(g->diff, s);     /* never gated: always walked */
-		else if (SG_BIT(cand, s) ||
+		else if (full) {
+			if (dig[s]) {           /* held here (a zero digest: near enough never) */
+				SG_SET(cand, s);
+				want++;
+			} else
+				SG_UNSET(cand, s);
+		} else if (SG_BIT(cand, s) ||
 		         (s % SG_ROT == g->rot &&
 		          (!w.kk || (pc_spread_in_set(s, pr->node, w.kk) &&
 		                     pc_spread_in_set(s, 0, w.kk))))) {
@@ -9852,6 +10045,7 @@ struct rdg_col {
 	unsigned char diff[PC_SLOTS / 8];
 };
 static struct rdg_col *rdg_c[PC_MAX_COLLECTIONS];
+static pc_addr rdg_asked;              /* the witness the digests went to */
 static int rdg_phase;                  /* 0 not asked, 1 asked, 2 narrowed,
                                         * 3 probe everything */
 static long long rdg_deadline_ms;
@@ -9869,7 +10063,7 @@ static void rdg_drop(void)
 
 /* the answer to one part of the reconcile's question; 1 = it was ours */
 static int rdg_answer(uint32_t req, unsigned int part,
-		const unsigned char *slots, unsigned int cnt)
+		const unsigned char *slots, unsigned int cnt, const pc_addr *from)
 {
 	unsigned int k;
 	int c;
@@ -9881,6 +10075,9 @@ static int rdg_answer(uint32_t req, unsigned int part,
 
 		if (!r || r->req != req)
 			continue;
+		/* a part past those asked, or another sender's: no answer to this question */
+		if (part >= r->parts || !addr_eq(from, &rdg_asked))
+			return 1;
 		if (SG_BIT(r->got_part, part))
 			return 1;
 		SG_SET(r->got_part, part);
@@ -9913,6 +10110,7 @@ static int reconcile_digest_step(void)
 			rdg_phase = 3;
 			return 1;
 		}
+		rdg_asked = w->addr;
 		for (c = 0; c < pc_store_count(); c++) {
 			pcache_htable_t *ht;
 			struct sg_walk sw;
@@ -10072,7 +10270,8 @@ static void handle_sweep_dig(const unsigned char *pt, size_t n,
 }
 
 /* the sender side: the answer to one part */
-static void handle_sweep_dig_r(const unsigned char *pt, size_t n)
+static void handle_sweep_dig_r(const unsigned char *pt, size_t n,
+		const pc_addr *from)
 {
 	uint32_t req;
 	unsigned int cnt, k;
@@ -10085,7 +10284,7 @@ static void handle_sweep_dig_r(const unsigned char *pt, size_t n)
 	cnt = (unsigned int)pt[6] << 8 | pt[7];
 	if (n < 8 + (size_t)cnt * 2)
 		return;
-	if (rdg_answer(req, pt[5], pt + 8, cnt))
+	if (rdg_answer(req, pt[5], pt + 8, cnt, from))
 		return;                        /* the reconcile's round */
 	for (i = 0; i < PC_CL_MAXPEER; i++) {
 		struct sg_peer *sp = sg_tab[i];
@@ -10097,6 +10296,9 @@ static void handle_sweep_dig_r(const unsigned char *pt, size_t n)
 
 			if (!g || g->st != 1 || g->req != req)
 				continue;
+			if (pt[5] >= g->parts ||
+			        !addr_eq(from, &C.pt.peers[i].addr))
+				return;            /* not a part asked, or not the peer asked */
 			if (SG_BIT(g->got_part, pt[5]))
 				return;            /* a duplicate of an answered part */
 			SG_SET(g->got_part, pt[5]);
@@ -10114,6 +10316,56 @@ static void handle_sweep_dig_r(const unsigned char *pt, size_t n)
 	}
 }
 
+#define DSYNC_ROUNDS 8
+/* a diff round's outcome toward a member back from its WAL: all equal ends it, a round that
+ * does not shrink the differing slots twice running or the last round stops it */
+static void dsync_round(struct peer *pr, int i, int c, int gate)
+{
+	struct sg_col *g;
+	unsigned int s, n = 0;
+
+	if (gate == SG_WAIT)
+		return;
+	if (gate == SG_OFF) {
+		pr->dsync[c] = 0;
+		C.px.dsync_off++;
+		LM_NOTICE("cluster: no diff for node %d (%s) - it does not answer "
+			"digests; it keeps what it recovered\n", pr->node,
+			pc_store_name(c));
+		return;
+	}
+	if (gate == SG_SKIP) {
+		LM_NOTICE("cluster: diff sync with node %d done (%s) after %u "
+			"round(s) - every slot matches\n", pr->node, pc_store_name(c),
+			(unsigned int)pr->dsync[c] - 1);
+		pr->dsync[c] = 0;
+		C.px.dsync_done++;
+		return;
+	}
+	if (!(g = sg_col_of(pr, i, c)))
+		return;
+	for (s = 0; s < PC_SLOTS; s++)
+		if (SG_BIT(g->diff, s))
+			n++;
+	C.px.dsync_rounds++;
+	C.px.dsync_slots += n;
+	if (pr->dsync[c] > 1 && n >= pr->dsync_prev[c])
+		pr->dsync_stall[c]++;
+	else
+		pr->dsync_stall[c] = 0;
+	pr->dsync_prev[c] = n;
+	if (pr->dsync_stall[c] >= 2 || pr->dsync[c] >= DSYNC_ROUNDS) {
+		LM_NOTICE("cluster: diff sync with node %d stopped (%s) after %u "
+			"round(s) - %u slot(s) still differ, newer there or deletes "
+			"its reconcile rules on\n", pr->node, pc_store_name(c),
+			(unsigned int)pr->dsync[c], n);
+		pr->dsync[c] = 0;
+		C.px.dsync_stopped++;
+		return;                        /* this last walk still runs */
+	}
+	pr->dsync[c]++;
+}
+
 static void eager_repl_tick(void)
 {
 	spread_note_set_change();
@@ -10129,7 +10381,7 @@ static void eager_repl_tick(void)
 		for (i = 0; i < C.pt.n_peers; i++) {
 			struct peer *pr = &C.pt.peers[i];
 			unsigned int start, since;
-			int clean = 0, bf, gate;
+			int clean = 0, bf, gate, ds, dswalk;
 			struct sg_col *gc;
 
 			if (!clpeers_live(pr, now))
@@ -10169,20 +10421,33 @@ static void eager_repl_tick(void)
 				pr->repl_cursor[c] = 0;
 			if (!bf)
 				pr->repl_bfcycle[c] = 0;
+			if (pr->dsync[c] && (!pc_sweep_digests || pc_cluster_replicas())) {
+				pr->dsync[c] = 0;
+				C.px.dsync_off++;
+				if (!pc_cluster_replicas())
+					LM_NOTICE("cluster: no diff for node %d (%s) - "
+						"sweep_digests = no; it keeps what it recovered\n",
+						pr->node, pc_store_name(c));
+			}
+			ds = pr->dsync[c] && !bf;
 			/* an ordinary cycle asks first (SKIP matched, WAIT, WALK the diffs, OFF
 			 * the full sweep); a backfill or set repair is never gated */
 			gate = SG_OFF;
 			gc = NULL;
 			if (!bf && pc_sweep_digests) {
 				if (pr->repl_cursor[c] == 0)
-					gate = sg_gate(pr, i, c, now);
+					gate = sg_gate(pr, i, c, now, ds);
 				else if ((gc = sg_col_of(pr, i, c)) && gc->st == 2)
 					gate = SG_WALK;
 			}
+			if (ds && pr->repl_cursor[c] == 0)
+				dsync_round(pr, i, c, gate);
 			if (gate == SG_SKIP || gate == SG_WAIT)
 				continue;
 			if (gate == SG_WALK && !gc)
 				gc = sg_col_of(pr, i, c);
+			/* a diff round's walk sends copies too, in the differing slots only */
+			dswalk = gate == SG_WALK && gc && gc->full;
 			/* one slice of a resumable cycle: the start tick is taken at cursor 0
 			 * only, or records written mid-cycle would fall below the next mark */
 			if (pr->repl_cursor[c] == 0) {
@@ -10210,9 +10475,11 @@ static void eager_repl_tick(void)
 				pc_addr to0 = pr->addr;
 
 				sg_walk_filter = gate == SG_WALK && gc ? gc->diff : NULL;
+				mig_diff_walk = dswalk && !bf;
 				run_migration(pr, 4 << 20, 2, since,
 					pc_store_name(c), &clean,
-					&pr->repl_cursor[c], bf);
+					&pr->repl_cursor[c], bf || dswalk);
+				mig_diff_walk = 0;
 				sg_walk_filter = NULL;
 				/* its pump handed the slot to another node: that one's
 				 * zeroed cursor and marks are no cycle of this run */
@@ -11279,8 +11546,9 @@ static void bulk_pull(void)
 					__ATOMIC_RELEASE);
 				__atomic_store_n(&C.rejoin_src, node[k],
 					__ATOMIC_RELEASE);
-			} else if (pc_node_state() == PC_NST_RECOVERING)
-				pc_node_state_set(PC_NST_READY);
+			} else
+				(void)pc_node_state_move(PC_NST_RECOVERING,
+					PC_NST_READY);
 			return;
 		}
 		__atomic_fetch_add(&C.px.boot_failed, 1, __ATOMIC_RELAXED);
@@ -11509,9 +11777,16 @@ int pc_cluster_stage_relay(const void *data, size_t len,
 			pc_upg_relay_note(m[i].addr.s_addr, PC_UPG_RELAY_OLDER);
 			continue;
 		}
+		/* the copy is the whole build: made only when the queue can take it */
+		if (!clbulk_room(&C.bk)) {
+			pc_upg_relay_note(m[i].addr.s_addr, PC_UPG_RELAY_BUSY);
+			continue;
+		}
 		b = malloc(tot);
-		if (!b)
-			break;
+		if (!b) {                      /* each member still gets its note */
+			pc_upg_relay_note(m[i].addr.s_addr, PC_UPG_RELAY_BUSY);
+			continue;
+		}
 		p64(b, (unsigned long long)len);
 		memcpy(b + 8, sha, 32);
 		b[40] = sig != NULL;
@@ -11793,6 +12068,7 @@ void pc_bulk_thread(volatile int *stop)
 			bulk_pull();
 		if (have_tx)
 			bulk_tx(stop);
+		pcache_arena_flush_if_asked();
 		pc_qs_exit();
 		prc = poll(&pf, 1, 200);
 		pc_qs_enter();
@@ -11831,6 +12107,11 @@ int cl_role(void)       { return C.role; }
 int cl_master_id(void)  { return C.master_id; }
 const char *cl_state_dir(void) { return C.state_dir; }
 int cl_map_usable(void) { return C.map_usable; }
+int pc_cluster_map_usable(void) { return cl_map_usable(); }
+uint64_t pc_cluster_map_place(void)
+{
+	return C.st.map_valid ? __atomic_load_n(&C.map_place, __ATOMIC_RELAXED) : 0;
+}
 const struct pc_clmap *cl_map(void) { return &C.map; }
 unsigned int cl_map_gen(void) { return __atomic_load_n(&C.map_gen, __ATOMIC_ACQUIRE); }
 pc_addr cl_self_addr(void) { return C.self_addr; }
@@ -11878,6 +12159,16 @@ uint32_t cl_pend_alloc(int kind, int expect, int extra_ms,
 		struct pending **out)
 {
 	return pend_alloc(kind, expect, extra_ms, out);
+}
+
+int cl_pend_fill(struct pending *slot, uint32_t req, const struct clpend_fill *f)
+{
+	return clpend_fill(&C.pd, slot, req, f);
+}
+
+int cl_pend_sent(struct pending *slot, uint32_t req, int asked, int sent)
+{
+	return clpend_sent(&C.pd, slot, req, asked, sent);
 }
 
 void cl_pend_release(struct pending *slot)
@@ -11972,6 +12263,17 @@ void cl_st_admission_stuck(unsigned long long n) { C.st.admission_stuck = n; }
 
 /* ---- init / stats ------------------------------------------------------- */
 
+/* a refusal after the sockets opened: neither is left behind */
+static int init_refused(void)
+{
+	if (C.mfd >= 0)
+		close(C.mfd);
+	if (C.fd >= 0)
+		close(C.fd);
+	C.mfd = C.fd = -1;
+	return -1;
+}
+
 int pc_cluster_init(const char *mcast_addr, int mcast_port,
 		const char *advertise, const uint8_t psk[PC_NOISE_KEYLEN],
 		int pull_timeout_ms, int negative_ms, int tombstone_ms,
@@ -11990,6 +12292,7 @@ int pc_cluster_init(const char *mcast_addr, int mcast_port,
 	memset(&C.st, 0, sizeof C.st);
 	/* patterns the peers hold; fixed buckets, read without a lock */
 	clps_init();
+	clps_idle_fn = pcache_arena_flush_if_asked;
 	/* the parked-request table: sized ONCE, clamped not refused (the slot index rides in
 	 * the request id), never resized - clpend_find() hands out raw pointers into it */
 	clpush_init(&C.wp, PC_CL_MAXPEER, MIG_GHDR, MIG_GATHER_CAP,
@@ -12268,7 +12571,7 @@ int pc_cluster_init(const char *mcast_addr, int mcast_port,
 		if (getsockopt(C.fd, SOL_SOCKET, SO_RCVBUF, &got, &gl) == 0) {
 			/* the kernel reports twice the usable payload budget */
 			C.rcvbuf = got;
-			if (got < rb)
+			if ((long long)got < 2LL * rb)
 				LM_WARN("cluster: receive buffer is %d KB, asked "
 					"for %d KB - the kernel clamped it to "
 					"net.core.rmem_max.  Bursts of large "
@@ -12276,7 +12579,7 @@ int pc_cluster_init(const char *mcast_addr, int mcast_port,
 					"writes refused; raise "
 					"net.core.rmem_max to at least %d or "
 					"grant CAP_NET_ADMIN\n",
-					got / 1024, rb / 1024, rb);
+					got / 2 / 1024, rb / 1024, rb);
 		}
 	}
 	/* the mcast rx socket shares this port, so both need REUSEADDR; SO_REUSEPORT is
@@ -12289,7 +12592,7 @@ int pc_cluster_init(const char *mcast_addr, int mcast_port,
 	if (bind(C.fd, &sa.sa, pc_addr_len(&sa)) != 0) {
 		LM_ERR("cluster: cannot bind %s:%d (%s)\n",
 			inet_ntoa(self_ip), mcast_port, strerror(errno));
-		return -1;
+		return init_refused();
 	}
 	C.self_addr = sa;
 	clrpt_set_source(&C.self_addr);    /* the receiver gates on our host */
@@ -12299,7 +12602,7 @@ int pc_cluster_init(const char *mcast_addr, int mcast_port,
 	 * TCP frame lane - nothing fragments */
 	if (cl_unicast && cl_max_dgram > 0) {
 		if (clane_start(&C.self_addr, cl_lane_port - mcast_port) != 0)
-			return -1;
+			return init_refused();
 		clsend_set_lane(clane_send, (size_t)cl_max_dgram, clane_forced);
 		LM_NOTICE("cluster: frames over %d bytes go by the TCP frame lane "
 			"(port %d)\n", cl_max_dgram, cl_lane_port);
@@ -12332,7 +12635,7 @@ int pc_cluster_init(const char *mcast_addr, int mcast_port,
 		goto group_done;
 	C.mfd = socket(AF_INET, SOCK_DGRAM, 0);
 	if (C.mfd < 0)
-		return -1;
+		return init_refused();
 	setsockopt(C.mfd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof one);
 	setsockopt(C.mfd, SOL_SOCKET, SO_RXQ_OVFL, &one, sizeof one);
 #ifdef IP_PKTINFO
@@ -12354,7 +12657,7 @@ int pc_cluster_init(const char *mcast_addr, int mcast_port,
 	if (bind(C.mfd, &sa.sa, pc_addr_len(&sa)) != 0) {
 		LM_ERR("cluster: cannot bind multicast rx port %d (%s)\n",
 			mcast_port, strerror(errno));
-		return -1;
+		return init_refused();
 	}
 	memset(&mreq, 0, sizeof mreq);
 	mreq.imr_multiaddr = C.mcast_dst.in4.sin_addr;
@@ -12363,7 +12666,7 @@ int pc_cluster_init(const char *mcast_addr, int mcast_port,
 	        sizeof mreq) != 0) {
 		LM_ERR("cluster: cannot join group %s (%s)\n", mcast_addr,
 			strerror(errno));
-		return -1;
+		return init_refused();
 	}
 	fcntl(C.mfd, F_SETFL, O_NONBLOCK);
 group_done:
@@ -12407,6 +12710,7 @@ group_done:
 			ack_group, NULL);
 
 		C.ap.clock = cl_now_ms;    /* busy_since_ms stamps at the take */
+		C.ap.idle = pcache_arena_flush_if_asked;
 
 		if (n < 0)
 			LM_ERR("cluster: no memory for %d apply rings - "
@@ -12557,6 +12861,7 @@ void pc_cluster_get_stats(struct pc_cl_stats *out)
 	out->pend_peak = clpend_peak(&C.pd);
 	out->pend_peak_win = clpend_peak_win(&C.pd);
 	out->pend_exhausted = clpend_exhausted(&C.pd);
+	out->pend_cq_dropped = clpend_cq_dropped(&C.pd);
 	out->neg_hits = clloc_neg_hits(&C.lc);
 	out->neg_displaced = clloc_neg_displaced(&C.lc);
 	out->tomb_displaced = clloc_tomb_displaced(&C.lc);

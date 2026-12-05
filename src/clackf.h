@@ -54,13 +54,15 @@ int clackf_moved(const struct clackf *f, uint64_t member, uint64_t oid,
  * 0 for none reported */
 uint64_t clackf_max(const struct clackf *f, uint64_t oid, uint32_t sincarn,
 		const uint64_t *members, int n);
-/* members STUCK on the space: below @head, unmoved since @now - @still_ms while another's mark (or
- * @also, the caller's own) moved later; up to @max into @out, longest-still first, returns how many */
+/* members STUCK on the space: below @head and unmoved since @now - @still_ms, counted from when
+ * this call first saw it below @head, while another's mark (or @also, the caller's own) moved
+ * later; up to @max into @out (moved = since when), longest-still first, returns how many.  A member
+ * heard in its current incarnation for less than @grace_ms is catching up after a restart: never stuck */
 struct clackf_stuck { uint64_t member; uint64_t mark; long long moved; };
-int clackf_stuck(const struct clackf *f, uint64_t oid, uint32_t sincarn,
+int clackf_stuck(struct clackf *f, uint64_t oid, uint32_t sincarn,
 		const uint64_t *members, int n, uint64_t head, long long also,
-		long long now, long long still_ms, struct clackf_stuck *out,
-		int max);
+		long long now, long long still_ms, long long grace_ms,
+		struct clackf_stuck *out, int max);
 
 typedef int (*clackf_each_cb)(uint64_t member, uint32_t incarn,
 		uint64_t oid, uint32_t sincarn, uint64_t mark, void *ctx);

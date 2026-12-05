@@ -83,7 +83,7 @@ static int bfl_cb(uint64_t member, uint32_t incarn, uint64_t oid,
 	return 0;
 }
 
-void acks_boot_floors(const int *ids, int n)
+static void boot_floors(const int *ids, int n)
 {
 	int i, k;
 
@@ -113,17 +113,22 @@ void acks_boot_floors(const int *ids, int n)
 		LM_NOTICE("cluster: %s - %llu numbering space(s) floored at "
 			"what the bootstrap's sources confirmed\n", cl_resync_floor()
 			? "resynced" : "came back empty", cl_st_acks_floors_read());
-	cl_resync_floor_clear();           /* once, at the pick */
+}
+
+void acks_boot_floors(const int *ids, int n)
+{
+	boot_floors(ids, n);
+	cl_resync_floor_clear();           /* once, at the pick - whichever way it returned */
 }
 
 /* a delete is broadcast once: a peer back from a silence gets every one retained after its
  * tomb_mark (when it was last heard) again, as versioned tombstones - a later write survives */
 static unsigned long long tomb_catchup_total;
 /* the members back after a silence the table did not cover - for
- * the alerts (cluster.peer_absent), the last one's line kept */
+ * the alerts (cluster.peer_absent), the last few lines kept */
 static pthread_mutex_t tomb_gap_mx = PTHREAD_MUTEX_INITIALIZER;
 static unsigned long long tomb_gaps;
-static char tomb_gap_text[256];
+static char tomb_gap_text[PC_TOMB_GAP_KEEP][256];
 
 int pc_cluster_tomb_alert(struct pc_tomb_alert *out)
 {
@@ -152,6 +157,19 @@ int pc_cluster_tomb_alert(struct pc_tomb_alert *out)
 static int catchup_by_marks;           /* set each tick */
 
 /* tests only: PERFCACHED_TEST_TOMB_BURST=<n> - the catch-up's per-tick bound (4,000) */
+/* a restarted member catches up for 3 min before it can be stuck; a suite that shortens the stuck
+ * time (PERFCACHED_TEST_ACKS_STUCK_MS) gets none unless PERFCACHED_TEST_ACKS_GRACE_MS */
+long long cl_acks_grace_ms(void)
+{
+	static long long g = -1;
+
+	if (g < 0)
+		g = !getenv("PERFCACHED_TEST_ACKS_STUCK_MS") ? 180000 :
+			getenv("PERFCACHED_TEST_ACKS_GRACE_MS") ?
+			atoll(getenv("PERFCACHED_TEST_ACKS_GRACE_MS")) : 0;
+	return g;
+}
+
 static unsigned int catchup_burst(void)
 {
 	static unsigned int b;
@@ -229,6 +247,9 @@ static pthread_mutex_t hold_mx = PTHREAD_MUTEX_INITIALIZER;
 static struct { uint64_t oid; uint32_t incarn; uint64_t mark; long long ms; }
 	progv[CLACK_SPACES];
 static unsigned int progn;
+/* the spaces this process forgot: an origin still announcing one is no hole to fill */
+static struct { uint64_t oid; uint32_t incarn; } gonev[CLACK_SPACES];
+static unsigned int gonen, gonecur;
 static uint64_t lmembers[PC_CL_MAXPEER];
 
 /* the node id of a member's identity hash: the peer table, then the ids
@@ -308,12 +329,88 @@ static void acks_hold_note(const struct fsp *sp, uint64_t lo, int nm, int nl,
 			}
 		}
 	k = nl ? pc_ack_fleet_stuck(sp->oid, sp->incarn, lmembers, nl, head,
-		also, now, cl_acks_stuck_ms(), sk, 1) : 0;
+		also, now, cl_acks_stuck_ms(), cl_acks_grace_ms(), sk, 1) : 0;
 	if (k > 0) {
 		h->stuck_node = member_node(sk[0].member);
 		h->stuck_mark = sk[0].mark;
 		h->stuck_s = (unsigned int)((now - sk[0].moved) / 1000);
 	}
+}
+
+/* the run that numbered space (oid, incarn) is over: neither this process nor a listed member */
+static int space_run_over(uint64_t oid, uint32_t incarn)
+{
+	int k;
+
+	if (oid == fnv1a64(cl_self_ident(), 16))
+		return incarn != pc_cluster_incarnation();
+	for (k = 0; k < cl_peers()->n_peers; k++) {
+		struct peer *p = &cl_peers()->peers[k];
+
+		if (__atomic_load_n(&p->node, __ATOMIC_ACQUIRE) && p->has_ident &&
+		    fnv1a64(p->ident, sizeof p->ident) == oid)
+			return p->incarn != incarn;
+	}
+	return 1;
+}
+
+static int space_gone(uint64_t oid, uint32_t incarn)
+{
+	unsigned int i;
+
+	for (i = 0; i < gonen; i++)
+		if (gonev[i].oid == oid && gonev[i].incarn == incarn)
+			return 1;
+	return 0;
+}
+
+static void space_gone_note(uint64_t oid, uint32_t incarn)
+{
+	if (space_gone(oid, incarn))
+		return;
+	gonev[gonecur].oid = oid;
+	gonev[gonecur].incarn = incarn;
+	gonecur = (gonecur + 1) % CLACK_SPACES;
+	if (gonen < CLACK_SPACES)
+		gonen++;
+}
+
+/* PERFCACHED_TEST_NO_SPACE_DROP: this node keeps every space, as a member that has not yet dropped one */
+static int space_drop_off(void)
+{
+	static int off = -1;
+
+	if (off < 0)
+		off = getenv("PERFCACHED_TEST_NO_SPACE_DROP") != NULL;
+	return off;
+}
+
+/* a space of a run that is over goes once this node holds all of it, its mark has stood
+ * retain_s, no member that reports it is below it and no retained entry of it is left */
+static int space_drop_ok(const struct fsp *sp, int nm, long long now,
+		long long keep_ms)
+{
+	unsigned int i;
+	int d;
+
+	if (sp->hi > sp->mark || !space_run_over(sp->oid, sp->incarn))
+		return 0;
+	for (i = 0; i < progn; i++)
+		if (progv[i].oid == sp->oid && progv[i].incarn == sp->incarn)
+			break;
+	if (i == progn || now - progv[i].ms < keep_ms)
+		return 0;
+	for (d = 0; d < nm; d++) {
+		uint64_t m;
+
+		if (pc_ack_fleet_mark(fmembers[d], sp->oid, sp->incarn, &m) &&
+		    m < sp->mark)
+			return 0;
+	}
+	if (!clretain_space_drop(sp->oid, sp->incarn))
+		return 0;
+	progv[i] = progv[--progn];
+	return 1;
 }
 
 int pc_cluster_acks_holds(struct pc_ack_hold *out, int max)
@@ -383,6 +480,20 @@ void acks_forget_tick(unsigned int now_s)
 				fspv[i].incarn, lo, now_s));
 		acks_hold_note(&fspv[i], lo, nm, nl, now, hv, &hn);
 	}
+	if (now_s % 10 == 0 && !space_drop_off()) {
+		unsigned int nd = 0;
+
+		for (i = 0; i < fspn; i++)
+			if (space_drop_ok(&fspv[i], nm, now, keep_ms)) {
+				pc_ack_drop(fspv[i].oid, fspv[i].incarn);
+				space_gone_note(fspv[i].oid, fspv[i].incarn);
+				nd++;
+			}
+		if (nd)
+			LM_NOTICE("cluster: %u numbering space(s) of runs that are over "
+				"forgotten - held whole, confirmed by every member that "
+				"reports them, no delete of them retained\n", nd);
+	}
 	clretain_expire_expiries(now_s, PC_TOMB_EXPIRY_HOLD_S);
 	pthread_mutex_lock(&hold_mx);
 	memcpy(holdv, hv, (size_t)hn * sizeof hv[0]);
@@ -397,8 +508,9 @@ void acks_forget_tick(unsigned int now_s)
 #define GAP_SPAN_MAX  4096u                /* seqs a request asks for */
 #define GAP_SEND_MAX  4096u                /* deletes an answer re-sends */
 #define GAP_DEAD_MS   30000                /* asked of the peers this long */
+/* seen_ms: the hole appeared or moved; last_ms: the last tick that still listed it */
 struct gapst { uint64_t oid; uint32_t incarn; uint64_t from;
-	long long seen_ms, asked_ms, over_ms; int tries; };
+	long long seen_ms, last_ms, asked_ms, over_ms; int tries; };
 static struct gapst gapv[64];
 static struct pc_ack_hole holev[64];
 /* an origin's own announced mark of its own space - what it has
@@ -486,6 +598,9 @@ void acks_gap_tick(long long now)
 
 		if (!known && came_back_empty())
 			continue;              /* its floors are its sources' (boot) */
+		/* forgot it held whole: its origin announcing it still is not deletes missed */
+		if (!known && space_gone(ownv[j].oid, ownv[j].incarn))
+			continue;
 		if (known && hi > applied)
 			continue;              /* an inner hole first (above) */
 		if (ownv[j].mark <= applied)
@@ -505,14 +620,19 @@ void acks_gap_tick(long long now)
 				g = &gapv[j];
 				break;
 			}
+		if (g)
+			g->last_ms = now;
 		if (!g || g->from != h->from) {    /* a new hole, or it moved on */
-			if (!g)
-				for (j = 0; j < 64 && !g; j++)
-					if (!gapv[j].seen_ms ||
-					    now - gapv[j].seen_ms > 60000)
-						g = &gapv[j];
+			/* a free slot first, else one no tick has listed for a minute */
+			for (j = 0; j < 64 && !g; j++)
+				if (!gapv[j].seen_ms)
+					g = &gapv[j];
+			for (j = 0; j < 64 && !g; j++)
+				if (now - gapv[j].last_ms > 60000)
+					g = &gapv[j];
 			if (!g)
 				continue;
+			g->last_ms = now;
 			g->oid = h->oid;
 			g->incarn = h->incarn;
 			g->from = h->from;
@@ -771,8 +891,8 @@ void acks_back_check(struct peer *p, uint64_t member,
 		"the cap");
 	/* and to the alerts, with what happens now */
 	pthread_mutex_lock(&tomb_gap_mx);
-	snprintf(tomb_gap_text, sizeof tomb_gap_text, "node %d back after "
-		"%lld s - deletes made meanwhile are no longer all held here, "
+	snprintf(tomb_gap_text[tomb_gaps % PC_TOMB_GAP_KEEP], sizeof tomb_gap_text[0],
+		"node %d back after %lld s - deletes made meanwhile are no longer all held here, "
 		"so it was asked to rebuild: it reconciles what it stored "
 		"before the absence with the fleet", p->node, away_s);
 	tomb_gaps++;
@@ -867,10 +987,10 @@ void tomb_catchup_tick(void)
 						p->node, away, why);
 					/* and to the alerts */
 					pthread_mutex_lock(&tomb_gap_mx);
-					snprintf(tomb_gap_text, sizeof tomb_gap_text,
-						"node %d back after %u s, %s - deletes made "
-						"meanwhile may come back; re-issue the ones "
-						"that matter", p->node, away, why);
+					snprintf(tomb_gap_text[tomb_gaps % PC_TOMB_GAP_KEEP],
+						sizeof tomb_gap_text[0], "node %d back after %u s, "
+						"%s - deletes made meanwhile may come back; "
+						"re-issue the ones that matter", p->node, away, why);
 					tomb_gaps++;
 					pthread_mutex_unlock(&tomb_gap_mx);
 				}
