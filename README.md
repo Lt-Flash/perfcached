@@ -37,7 +37,7 @@ $ redis-cli -p 6380 -a resp-password-example --no-auth-warning GET user:42
 alice
 ```
 
-**Current release: 0.7.5.1** (2026-11-26), with libperfd 0.7.6.1 and
+**Current release: 0.7.5.5** (2026-12-03), with libperfd 0.7.6.3 and
 php-perfcached 0.2.0.  [GUIDE.md](GUIDE.md) shows how to install it,
 build a cluster, take over from Redis, upgrade, back up and watch it,
 with real output.
@@ -171,7 +171,7 @@ to repeat it: [doc/benchmarks.md](doc/benchmarks.md).
   `resp_allow` and `[secrets] resp`, or on TLS.
 - **Upgrading from 0.7.4.x is a whole-fleet stop**: 0.7.5 and later
   speak cluster wire epoch 4 alone and refuse an older node.  Stop
-  every node (`perfcli -E <enable> fleetstop`), install 0.7.5.1, start
+  every node (`perfcli -E <enable> fleetstop`), install 0.7.5.5, start
   them all; the state is kept ([GUIDE.md](GUIDE.md#upgrade)).  Use
   libperfd 0.7.6 or later with it: an older libperfd does not route by
   key against 0.7.5 and later (every request takes a forward hop) and
@@ -192,6 +192,36 @@ top of the [ChangeLog](ChangeLog) before upgrading:
 time is refused as retryable instead of answered absent, and an IPv4
 allow-list entry must be a full dotted quad (`10/8` is refused).
 
+**0.7.5.2** goes on: a node restarted from its write-ahead log now gets
+the records it missed from its peers instead of waiting for them to be
+read, a shard member that fails while it stays up hands its keys to all
+the survivors, `perfcli -E <enable> forget <id>` clears a member removed
+for good, and an async-pool get waits at most `dial_wait_ms` (500 ms)
+for a new connection.  It rolls node by node from 0.7.5 and 0.7.5.1.
+JSON documents are read strictly: one stored before 0.7.5.1 that is not
+valid JSON now fails to read instead of being guessed at.
+
+**0.7.5.3** carries the remaining fixes of that code review.  It rolls
+node by node from any 0.7.5.x, but its config check is stricter: one
+secret shared by two principals, a bad name in `[cluster] collections`,
+`save` given twice or in Redis's one-line form, an unquoted `#` inside
+a secret and a second `unix =` listener are refused at start - run
+`perfcached -C` on each node's config before restarting it.  Under
+`upstream_writes = through` a multi-key write mixing keys inside and
+outside `upstream_prefixes` is refused.
+
+**0.7.5.5** cuts the largest source files into modules, each with its
+own unit test, and carries a handful of small fixes (an IPv6 peer's
+config mismatch logged, a staged build's relay status for every
+member, a node's own old deletes no longer held on its peers for good,
+among others - see the [ChangeLog](ChangeLog)).  A collection's
+`entries` now counts its read-through copies too.  The cluster wire,
+the config and the /stats keys are those of 0.7.5.3, the log text too
+but for the watermarks line at start, and a fleet of the two mixed
+works as one.  It
+rolls node by node from any 0.7.5.x; from 0.7.5, 0.7.5.1 or 0.7.5.2,
+0.7.5.3's stricter config check applies (`perfcached -C` first).
+
 Report anything odd as an
 [issue](https://github.com/Lt-Flash/perfcached/issues), with `perfcached
 -V`, the config (secrets removed) and the log around the event.  A
@@ -206,13 +236,13 @@ security problem goes privately, as [SECURITY.md](SECURITY.md) says.
 node only) - they install the same files and replace each other - and
 `perfcached-dashboard` (Debian 13 and 12, Ubuntu 24.04).  On Alpine all
 three come as signed `.apk` files; a release tarball installs under
-`/opt/perfcached-0.7.5.1`.
+`/opt/perfcached-0.7.5.5`.
 
 ```
-sudo apt install ./perfcached_0.7.5.1-1+deb13_amd64.deb
+sudo apt install ./perfcached_0.7.5.5-1+deb13_amd64.deb
 ```
 
-**libperfd** 0.7.6.1: `libperfd0` (the shared library) and
+**libperfd** 0.7.6.3: `libperfd0` (the shared library) and
 `libperfd-dev` (header, static archive, pkg-config file) as `.deb`,
 `libperfd` / `libperfd-dev` as `.apk`.  A program built against
 `libperfd-dev` links the shared library, so a libperfd update with the
@@ -353,9 +383,11 @@ Every table, its method and how to reproduce it:
 
 ## Upgrading
 
-- **0.7.4.x to 0.7.5.1**: a whole-fleet stop (above).
-- **0.7.5 to 0.7.5.1**: a rolling restart, as below; no collection
-  create, drop or rename while the fleet is mixed.
+- **0.7.4.x to 0.7.5.5**: a whole-fleet stop (above).
+- **0.7.5.x to 0.7.5.5**: a rolling restart, as below; no collection
+  create, drop or rename while the fleet is mixed.  From 0.7.5, 0.7.5.1
+  or 0.7.5.2, check the config with `perfcached -C` first: 0.7.5.3 and
+  later refuse some forms older releases took ([ChangeLog](ChangeLog)).
 - **Within the support window** - from 0.7.5 to a later 0.7.5.x patch or
   to the next minor's releases - a rolling restart: members first, the master last,
   one node at a time, each only once its `stats.cluster.restart.safe`

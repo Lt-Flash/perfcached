@@ -161,13 +161,15 @@ mdata() { # mdata <key> <field> - the fake master's stored entry field, or None
 d=json.load(open(sys.argv[1]+"/data.json")); e=d.get(sys.argv[2])
 print(None if e is None else e.get(sys.argv[3]))' "$D/upm" "$1" "$2" 2>/dev/null
 }
-holders() { # the entries of collection 0 on nodes 1 2 3 (shard: a key sits on its owner only)
+holders() { # the records of collection 0 on nodes 1 2 3 (shard: a key sits on its owner only) -
+	# entries less the read-through copies, which entries counts since 0.7.5.5
 	python3 - <<'PY' 2>&1
 import json, urllib.request
 h = []
 for n in (1, 2, 3):
     s = json.load(urllib.request.urlopen("http://127.0.0.1:1992%d/stats" % n, timeout=5))
-    h.append([c for c in s["collections"] if c["name"] == "0"][0]["entries"])
+    c = [c for c in s["collections"] if c["name"] == "0"][0]
+    h.append(c["entries"] - (c.get("upstream") or {}).get("shadow_entries", 0))
 print(" ".join(str(x) for x in h))
 PY
 }
@@ -242,6 +244,11 @@ grep -q "^SET $WK rv$" "$D/upm/writes" && grep -q "^SET $WK nope NX$" "$D/upm/wr
 ft1=$(st $OWN "s['cluster']['fwd_through']"); fa1=$(st $OWN "s['cluster']['fwd_through_acked']")
 [ "$ft1" = $((ft0 + 5)) ] && [ "$fa1" = "$ft1" ] && ok "9. all five ran through at the owner (node $OWN: fwd_through $ft0 -> $ft1, acked $fa1)" || bad "9. owner $OWN fwd_through $ft0 -> $ft1, acked $fa1 (5 more expected)"
 [ "$(nget 1 $WK)" = 7 ] && ok "9. $WK reads 7 through node 1" || bad "9. $WK via node 1: $(nget 1 $WK)"
+# the smallest increment has no positive twin to send as a DECRBY
+r6=$(rsp 2 INCRBY "$WK" -9223372036854775808)
+[ "$r6" = -9223372036854775801 ] && grep -q "^INCRBY $WK -9223372036854775808$" "$D/upm/writes" &&
+	ok "9. INCRBY -9223372036854775808 runs through as sent: -9223372036854775801" ||
+	bad "9. INCRBY LLONG_MIN: $r6, master writes: $(grep " $WK" "$D/upm/writes" | tail -2 | tr '\n' '|')"
 
 
 # ---- 10. the drain sweep takes over each node's share --------------------------------------

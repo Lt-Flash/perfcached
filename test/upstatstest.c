@@ -133,6 +133,8 @@ int main(void)
 		"B: lag null when not known, a replica's in ms; each shadow's entries");
 	CHK(has("\"connections_up\":5,\"connects\":"), "B: the collection's connections - 2 + 3");
 	CHK(has("\"shadow_entries\":42,\"fetch_us_avg\":"), "B: its shadow entries - 21 + 21");
+	CHK(pc_upstream_copies(uc->name, uc->nlen) == 42 && pc_upstream_copies("nope", 4) == 0,
+		"B: the copies counted into the collection's entries: 42 (21 + 21); 0 for a collection without an upstream");
 	CHK(has("\"tracking\":false,\"server\":\"abc\""),
 		"B: tracking off while an upstream in use is untracked");
 	sstate[1] = PC_UPS_OFF;

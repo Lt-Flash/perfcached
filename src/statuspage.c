@@ -388,7 +388,7 @@ const char pc_status_page[] =
 	"<div id=fleet class=\"fleet cf\"></div>\n"
 	/* under the dashboard tool, the fleet in one table: each member's version, install
 	 * mode, staged builds and its collections' entries (the tool's /fleet) */
-	"<div id=fleetwrap hidden><div class=scroll><table class=coltab id=fleettab></table></div></div>\n"
+	"<div id=fleetwrap hidden><div id=fleetsplit></div><div class=scroll><table class=coltab id=fleettab></table></div></div>\n"
 	/* a build staged on the selected member from the page -
 	 * the file is posted whole, the daemon verifies and keeps it */
 	"<div id=stagewrap class=upw hidden><span class=uk>stage a build</span> on <b id=stagenode></b>: <input type=file id=stagefile> version <input id=stagever size=12 placeholder=\"0.7.0\"> signature <input id=stagesig size=22 placeholder=\"128 hex, optional\"> <button id=stagebtn class=btn>stage</button> <span id=stagemsg class=upn></span></div>\n"
@@ -466,7 +466,10 @@ const char pc_status_page[] =
 	"var CMDSORT='slow',CMDROWS=null,SLN=0,ALN=0,HKN=0;\n"
 	/* the dashboard's /fleet: every member's collections (FLM), the merged sketches' distinct keys
 	 * (FLD), this node's fleet figure and basis per collection (COLF, COLB), open rows (COLOPEN) */
-	"var FLM=null,FLD=null,COLF={},COLB={},COLOPEN={};\n"
+	"var FLM=null,FLD=null,COLF={},COLB={},COLOPEN={},SELFTAG=null;\n"
+	/* a member card's build tag: its own /stats for this node, the dashboard's fleet list for the rest
+	 * (the membership wire carries version and rev only) */
+	"function ntag(d){if(d.self)return SELFTAG;for(var i=0;FLM&&i<FLM.length;i++)if(FLM[i].node===d.node)return FLM[i].build_tag||null;return null;}\n"
 	/* the plane's order is decided once and kept until the SET of cells or the plane's width
 	 * changes, so a card crossing a height step does not move.  Pure, for the page rig. */
 	"var PORD=null,PW=-1;\n"
@@ -495,6 +498,9 @@ const char pc_status_page[] =
 	 * so a value is safe in either attribute quoting (xsstest stores hostile keys) */
 	"function esc(s){return String(s).replace(/[&<>\"']/g,function(c){\n"
 	"return {\"&\":\"&amp;\",\"<\":\"&lt;\",\">\":\"&gt;\",\"\\\"\":\"&quot;\",\"'\":\"&#39;\"}[c];});}\n"
+	/* the build as the operator names it: its tag whole (0.7.5.2-rc18, a fix build's suffix), else the version */
+	"function vtag(v,t){if(!t)return v||\"\";t=String(t);if(t.charAt(0)===\"v\"&&/^v[0-9]/.test(t))t=t.substring(1);\n"
+	"return v&&t.indexOf(v)!==0?v+\" (\"+t+\")\":t;}\n"
 	/* numbers grouped the SI way (a narrow no-break space, from five digits), never by locale:
 	 * "10,134" or "10.134" both read as ten point something */
 	/* RED when the mode blocks growth and the table has too many keys (past grow_at_pct, or
@@ -817,7 +823,7 @@ const char pc_status_page[] =
 	"'<span class=\"st '+(st===\"ready\"?\"ready\":st===\"failed\"?\"failed\":st===\"gone\"?(gr===\"silent\"?\"lost\":\"goner\"):\"attn\")+'\">'+(st===\"gone\"?(gr===\"silent\"?\"silent\":gr===\"forgotten\"?\"dropped\":\"left\"):esc(st))+\n"
 	"'</span><span class=\"role '+role+'\">'+role+'</span></span></div>'+\n"
 	/* the build it runs, beside its address (absent from older builds) */
-	"(d.version?'<div class=addr>v'+esc(d.version)+(d.rev?' ('+esc(d.rev)+')':'')+(d.wire_epochs?' \u00b7 wire '+esc(d.wire_epochs[1]):'')+'</div>':'')+\n"
+	"(d.version?'<div class=addr>v'+esc(vtag(d.version,ntag(d)))+(d.rev?' ('+esc(d.rev)+')':'')+(d.wire_epochs?' \u00b7 wire '+esc(d.wire_epochs[1]):'')+'</div>':'')+\n"
 	"'<div class=addr>'+esc(d.addr)+'</div>'+\n"
 	"'<div class=addr>'+(d.gone_s>=0?'left '+dur(d.gone_s)+' ago':'up '+(d.uptime_s>=0?dur(d.uptime_s):\"\\u2014\"))+'</div>'+\n"
 	"'<div class=hl><span>headroom</span><span class=pct>'+(hp===null?\"-\":hp+\"%\")+'</span></div>'+\n"
@@ -835,7 +841,7 @@ const char pc_status_page[] =
 	"(old?'<div class=why style=\"color:var(--warn)\">runs v'+esc(d.version)+' - the newest in the fleet is v'+esc(vmax)+'</div>':\"\")+\n"
 	"(d.self?'<span class=you>this node</span></div>':\"</a>\");}\n"
 	"el.innerHTML=o;drawHal(m);}\n"
-	"function drawStats(s){\n"
+	"function drawStats(s){SELFTAG=s.build_tag||null;\n"
 	"var c=s.cluster||{},m=s.memory||{},r=s.resp||{},pr=s.process||{},nt=s.native||{},\n"
 	/* the door cards lead with what is open NOW; the totals say
 	 * what they count from - the start, or the last reset */
@@ -852,7 +858,7 @@ const char pc_status_page[] =
 	/* the headline is the CACHES' rate: a read-through collection's misses are answers, so its
 	 * figure is lookups less fetches; with none, all collections.  The hover names each share. */
 	"for(i=0;i<cl.length;i++){var ci=cl[i],h1=ch(ci),m1=cm(ci),w1=wch(ci)||0,x1=wcm(ci)||0,f1=ci.upstream?wv5(ci.upstream,'fetches')||0:0;\n"
-	"ent+=(ci.entries||0)+(ci.upstream?ci.upstream.shadow_entries||0:0);ah+=h1;am+=m1;ah5+=w1;am5+=x1;\n"
+	"ent+=(ci.entries||0);ah+=h1;am+=m1;ah5+=w1;am5+=x1;\n"
 	"if(ci.upstream){nrt++;rl+=w1+x1;rf+=f1;if(w1+x1)tip.push(ci.name+' (read-through): '+(100*w1/(w1+x1)).toFixed(1)+'% found of '+nf(w1+x1)+' lookups, '+Math.max(0,100*(1-f1/(w1+x1))).toFixed(1)+'% answered here');}\n"
 	"else{hits+=h1;mis+=m1;h5+=w1;m5+=x1;if(w1+x1)tip.push(ci.name+': '+(100*w1/(w1+x1)).toFixed(1)+'% of '+nf(w1+x1)+' lookups');}}\n"
 	"if(nrt===cl.length){hits=ah;mis=am;h5=ah5;m5=am5;}\n"
@@ -885,7 +891,7 @@ const char pc_status_page[] =
 	 * its UUID version 8 platform-derived, 7 randomly minted */
 	"(c.identity_uuid?\"<span title='\"+(c.identity_ver===8?\"derived from the platform - a clone of this machine gets a different one\":c.identity_ver===7?\"randomly minted - a CLONE OF THIS DISK WOULD CARRY IT\":\"unknown provenance\")+\"'>identity <b>\"+esc(c.identity_uuid.slice(0,8))+\"</b><span class=s> v\"+esc(c.identity_ver)+\"</span></span>\":\"\")+\n"
 	"\"<span>role <b>\"+esc(c.role||\"standalone\")+\"</b></span>\"+\n"
-	"\"<span>\"+esc(s.version||\"\")+\" <b>\"+esc(s.rev||\"\")+\"</b></span>\"+\n"
+	"\"<span>\"+esc(vtag(s.version,s.build_tag))+\" <b>\"+esc(s.rev||\"\")+\"</b></span>\"+\n"
 	/* the build flavor, only when it is not a release build */
 	"(pr.build&&pr.build!==\"release\"?\"<span class=\\\"bflav\\\" title=\\\"not a release build - slower, for finding faults; replace it with a release build when done\\\">build <b>\"+esc(pr.build)+\"</b></span>\":\"\")+\n"
 	/* where this node's alerts go by mail - its own [mail], "via
@@ -988,9 +994,9 @@ const char pc_status_page[] =
 	"var k=rt===null?\"\":(rt<25?\"crit\":rt<60?\"low\":\"\"),FG=x.fleet&&x.fleet.members>1?x.fleet:null,LB=FG&&FG.basis==='at_least';\n"
 	"o+='<tr'+(x.upstream?' class=grp':'')+'><td><span class=nm>'+esc(x.name)+'</span>'+rmb(x.name)+(TOOL?dbtn('rename',x.name,'rename',x.entries)+dbtn('resize',x.name,'resize',x.entries)+dbtn('map',x.name,'map',x.entries)+dbtn('drop',x.name,'drop',x.entries):'')+\n"
 	"(uni?'':'<span class=md>'+esc(x.mode||\"\")+'</span>')+asc(x)+upmc(x)+mtog(x);\n"
-	/* a read-through collection's entries count the copies it fetched (this node's gauge) */
+	/* a read-through collection's entries include the copies it fetched (0.7.5.5: this node's gauge) */
 	"var cpe=x.upstream?x.upstream.shadow_entries||0:0,et=(FG?(FB[FG.basis]||FG.basis)+' ('+nf(FG.copies)+' copies across '+FG.members+' members)':'')+\n"
-	"(cpe?(FG?' \\u00b7 ':'')+'with '+nf(cpe)+' fetched from the upstream on this node, served like the records':'');\n"
+	"(cpe?(FG?' \\u00b7 ':'')+'of them '+nf(cpe)+' fetched from the upstream on this node, served like the records':'');\n"
 	"o+='</td><td class=n'+(et?' title=\"'+esc(et)+'\"':'')+'>'+entc(x,FG,LB,cpe)+'</td><td class=\"n dim\">'+nf(x.buckets)+\n"
 	"'</td><td class=\"n'+(ldk||' dim')+'\"'+(ld>=70?' title=\"'+(ld>=90?'critical - ':'')+'entries against buckets x slots; past the grow target a bucket miss goes to the overflow leg, one lock for the whole table\"':'')+'>'+(ld<0.01&&!x.entries?\"—\":ld.toFixed(2)+\"%\")+\n"
 	"'</td><td class=\"n'+(x.overflow>0&&x.autoscale&&x.autoscale!=='auto'&&x.autoscale!=='floor'?' b':x.overflow>0&&x.entries&&x.overflow>x.entries/2?' w':' dim')+'\"'+\n"
@@ -1088,17 +1094,17 @@ const char pc_status_page[] =
 	/* /stats collections[].hot_keys.top - a key is bytes, shown
 	 * through esc(); a key the sketch keeps cut says how long it is */
 	/* a collection's entries cell: the fleet's records by the mode's rule (fv) or, in store mode
-	 * under the dashboard, the merged sketches' estimate; then this node's Redis copies */
+	 * under the dashboard, the merged sketches' estimate; then how many of this node's are Redis copies */
 	"function entc(x,FG,LB,cpe){var d=LB?dfull(x.name):null,o;\n"
 	"COLF[x.name]=FG?FG.entries:x.entries;COLB[x.name]=FG?FG.basis:null;\n"
 	"o=d?'<span class=hv><span class=n title=\"estimated distinct keys across the fleet: the members\\' held-walk sketches merged (HyperLogLog, \\u00b11.6%), '+d.members+' of '+d.of+' members, the oldest walk '+d.oldest_walk_s+' s ago\">\\u2248 '+nf(d.estimate)+'</span><span class=hl>'+nf(x.entries)+' here</span></span>':FG?fv(FG.entries,x.entries,LB):nf(x.entries);\n"
-	"if(cpe)o+='<span class=cpl title=\"read-through copies of Redis values this node holds, served like records\">+'+nf(cpe)+' Redis copies here</span>';return o;}\n"
+	"if(cpe)o+='<span class=cpl title=\"read-through copies of Redis values this node holds, served like records - counted in its entries\">of them '+nf(cpe)+' Redis copies here</span>';return o;}\n"
 	/* under the dashboard, each collection's members, one line each */
 	"function memr(x){if(!TOOL||!FLM)return'';var rows='';\n"
 	"FLM.slice().sort(function(a,b){return a.node-b.node;}).forEach(function(m){var c=null;(m.collections||[]).forEach(function(y){if(y.name===x.name)c=y;});\n"
 	"rows+='<tr><td>'+esc(m.node)+'</td><td><span class=nm>'+esc(m.addr)+':'+esc(m.port)+'</span>'+(m.state!=='connected'?' <span style=\"color:var(--bad)\">'+esc(m.state)+'</span>':'')+'</td><td class=n>'+(c&&c.entries>=0?nf(c.entries):'\\u2014')+'</td><td class=n>'+(c&&c.copies!==undefined?nf(c.copies):'\\u2014')+'</td></tr>';});\n"
 	"return '<tr class=\"up mrow\" data-col=\"'+esc(x.name)+'\"'+(COLOPEN[x.name]?'':' hidden')+'><td colspan=13><div class=upw><span class=uk>'+esc(x.name)+' \\u00b7 per member</span>'+\n"
-	"'<table class=mt><thead><tr><th>node</th><th>member</th><th class=n>records</th><th class=n>Redis copies</th></tr></thead><tbody>'+rows+'</tbody></table></div></td></tr>';}\n"
+	"'<table class=mt><thead><tr><th>node</th><th>member</th><th class=n>entries</th><th class=n>of them Redis copies</th></tr></thead><tbody>'+rows+'</tbody></table></div></td></tr>';}\n"
 	"function mtog(x){return TOOL&&FLM?'<span class=mtog role=button tabindex=0 data-col=\"'+esc(x.name)+'\" title=\"each member\\'s records and copies of this collection\">'+(COLOPEN[x.name]?'\\u25be':'\\u25b8')+' members</span>':'';}\n"
 	"function drawHot(s){var cl=s.collections||[],r=[],i,j,h,t,o='',g,w;\n"
 	"for(i=0;i<cl.length;i++){h=cl[i].hot_keys;if(!h||!h.top||!h.sampled)continue;\n"
@@ -1365,13 +1371,21 @@ const char pc_status_page[] =
 	"function dfull(n){var d=FLD&&FLD[n];return d&&d.estimate!=null&&d.members===d.of?d:null;}\n"
 	"function drawFleetTab(ms,dist){var w=document.getElementById(\"fleetwrap\"),t=document.getElementById(\"fleettab\"),cps={},fe=0,fc=0,fhc=false,mark='',seen={};\n"
 	"FLM=ms;FLD=dist||null;\n"
-	"var h='<thead><tr><th>node</th><th>member</th><th>version</th><th>install</th><th>staged</th><th class=n title=\"the records this member holds, over all its collections\">records</th><th class=n title=\"the read-through copies of Redis values this member holds\">Redis copies</th></tr></thead><tbody>';\n"
+	"var h='<thead><tr><th>node</th><th>member</th><th>version</th><th>install</th><th>staged</th><th class=n title=\"the entries this member holds, over all its collections - records and read-through copies\">entries</th><th class=n title=\"the read-through copies of Redis values this member holds, counted in its entries\">of them Redis copies</th></tr></thead><tbody>';\n"
 	"ms.slice().sort(function(a,b){return a.node-b.node;}).forEach(function(m){var e=0,cp=0,hc=false;(m.collections||[]).forEach(function(c){seen[c.name]=1;e+=c.entries>0?c.entries:0;if(c.copies!==undefined){hc=true;cp+=c.copies;cps[c.name]=(cps[c.name]||0)+c.copies;}});fc+=cp;fhc=fhc||hc;\n"
-	"h+='<tr><td>'+esc(m.node)+'</td><td><span class=nm>'+esc(m.addr)+':'+esc(m.port)+'</span>'+(m.state!=='connected'?' <span style=\"color:var(--bad)\">'+esc(m.state)+'</span>':'')+'</td><td>'+esc(m.version||'?')+(m.rev?' <span class=sm>'+esc(m.rev)+'</span>':'')+'</td><td>'+esc(m.install_mode||'?')+'</td><td>'+esc(m.staged||'-')+'</td><td class=n>'+nf(e)+'</td><td class=n>'+(hc?nf(cp):'\\u2014')+'</td></tr>';});\n"
+	"h+='<tr><td>'+esc(m.node)+'</td><td><span class=nm>'+esc(m.addr)+':'+esc(m.port)+'</span>'+(m.state!=='connected'?' <span style=\"color:var(--bad)\">'+esc(m.state)+'</span>':'')+'</td><td>'+esc(vtag(m.version,m.build_tag)||'?')+(m.rev?' <span class=sm>'+esc(m.rev)+'</span>':'')+'</td><td>'+esc(m.install_mode||'?')+'</td><td>'+esc(m.staged||'-')+'</td><td class=n>'+nf(e)+'</td><td class=n>'+(hc?nf(cp):'\\u2014')+'</td></tr>';});\n"
 	"Object.keys(seen).forEach(function(n){var d=dfull(n);\n"
 	"if(COLB[n]==='at_least'&&d){fe+=d.estimate;if(mark!=='\\u2265 ')mark='\\u2248 ';}else{fe+=COLF[n]||0;if(COLB[n]==='at_least')mark='\\u2265 ';}});\n"
 	"h+='<tr class=tot><td></td><td><span class=nm>fleet</span></td><td colspan=3 class=sm>'+ms.length+' members</td><td class=n title=\"each collection by its mode\\'s rule, as the collections table counts it\"><b>'+mark+nf(Math.round(fe))+'</b></td><td class=n><b>'+(fhc?nf(fc):'\\u2014')+'</b></td></tr>';\n"
-	"FLCOPIES={n:ms.length,c:cps};t.innerHTML=h+'</tbody>';w.hidden=false;}\n"
+	"FLCOPIES={n:ms.length,c:cps};t.innerHTML=h+'</tbody>';w.hidden=false;fleetSplit(ms);if(MEM)drawFleet(MEM);}\n"
+	/* the members' own views compared - over HTTP, so a fleet on unicast or in a cloud is judged
+	 * as one on multicast: two masters, members following different ones, a refused master */
+	"function fleetSplit(ms){var c=ms.filter(function(m){return m.state==='connected'&&m.role;}),bad=[],warn=[],mas=c.filter(function(m){return m.role==='master';}),fol={};\n"
+	"c.forEach(function(m){if(m.master)fol[m.master]=(fol[m.master]||[]).concat(m.node);if(m.refused_master)bad.push('node '+m.node+' refuses a master of this cluster');else if(m.refused)warn.push('node '+m.node+' refuses '+m.refused+' peer(s)');\n"
+	"if(m.peers_up!=null&&m.peers_up<c.length-1)warn.push('node '+m.node+' sees '+m.peers_up+' of its '+(c.length-1)+' peers');});\n"
+	"if(mas.length>1)bad.unshift(mas.length+' masters: nodes '+mas.map(function(m){return m.node;}).join(', '));\n"
+	"else if(Object.keys(fol).length>1)bad.unshift('members follow different masters: '+Object.keys(fol).map(function(k){return 'node '+k+' by '+fol[k].join(', ');}).join('; '));\n"
+	"var e=document.getElementById('fleetsplit');e.innerHTML=bad.length?'<p class=err>FLEET SPLIT - '+esc(bad.join('; '))+'</p>':warn.length?'<p style=\"color:var(--warn)\">'+esc(warn.join('; '))+'</p>':'';}\n"
 	"document.getElementById('metrics').addEventListener('click',function(e){var t=e.target;while(t&&t.id!=='clmetric')t=t.parentNode;if(!t)return;\n"
 	"CLOPEN=!CLOPEN;document.getElementById('clpanel').hidden=!CLOPEN;if(CLOPEN)loadClients();});\n"
 	"document.getElementById('clfilter').oninput=function(){drawClients();};\n"

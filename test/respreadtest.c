@@ -229,6 +229,14 @@ int main(int ac, char **av)
 	printf("ADD-NODE\n");
 	fflush(stdout);
 	t0 = now();
+	/* the clock starts once the node serves: its join (a pull under fsync = always) is the disk's
+	 * time, not the handles'; the script touches RSP_READY when the node is ready */
+	if (getenv("RSP_READY")) {
+		while (access(getenv("RSP_READY"), F_OK) != 0 && now() - t0 < 120)
+			sweep();
+		printf("  ..   the fourth node served after %.1f s\n", now() - t0);
+		t0 = now();
+	}
 	while (!all_know(4) && now() - t0 < 45)
 		sweep();
 	OK(all_know(4), "every handle learned the fourth member, in %.1f s", now() - t0);
@@ -237,6 +245,8 @@ int main(int ac, char **av)
 	b = count_on(NEACH, NEACH * 2, p4);
 	OK(a >= 4 && a <= 28, "told by the push: %d of %d moved to the new node (1 in 4 is 15)", a, NEACH);
 	OK(b >= 4 && b <= 28, "told by the list: %d of %d moved to the new node (1 in 4 is 15)", b, NEACH);
+	if (a < 4 || b < 4)
+		views(p4);
 	for (i = j = 0; i < NFO; i++)
 		j += on_port(h[NEACH * 2 + i]) != was[i];
 	OK(j == 0, "the default policy stayed where it was: %d of %d moved", j, NFO);

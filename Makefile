@@ -55,7 +55,7 @@ CLUSTER_OBJS = src/cluster.o src/clmap.o src/clterm.o src/clsync.o src/clhist.o 
 	src/clfleet.o src/clps.o src/clspread.o src/clcid.o \
 	src/clmesh.o src/clane.o src/clorder.o src/clrp.o src/clrpt.o src/clreplay.o \
 	src/clrecv.o src/cltomb.o src/cladmit.o src/clfound.o src/clddl.o src/clconn.o \
-	src/statefile.o
+	src/clrefuse.o src/clunkcmd.o src/clforeign.o src/claskfill.o src/clforget.o src/clmprobe.o src/clhint.o src/cllane.o src/clfigs.o src/cleagercu.o src/clpsprobe.o src/clident.o src/cldigest.o src/clbeat.o src/clfleetop.o src/clreq.o src/cldelete.o src/clholdq.o src/clrdg.o src/clfastp.o src/clresync.o src/clrecwalk.o src/clmigrun.o src/clsweep.o src/clrebal.o src/clspack.o src/clpullsrv.o src/clfwdh.o src/clbulkio.o src/clalive.o src/clpeerg.o src/clbye.o src/cljoin.o src/clmaster.o src/clmember.o src/clinitrun.o
 ifeq ($(PC_EDITION),standalone)
 EDITION_OBJS = src/cluster_stub.o
 CFLAGS += -DPC_EDITION_STANDALONE
@@ -159,11 +159,11 @@ check-standalone: selftest verstamptest perfcached perfcli perfdump perfload pag
 	@grep -vE '^#|^$$' test/standalone.suites | while read -r line; do \
 		echo "== $$line"; sh -c "$$line" || exit 1; done
 
-perfcached: src/main.o src/tls.o src/config.o src/cfgcore.o src/cfgcluster.o src/cfgops.o src/cfgcheck.o src/daemon.o src/doorlive.o src/listenfd.o src/cfgsig.o src/autosize.o src/addrwait.o src/dirlock.o src/proto.o src/httpdoor.o src/respdoor.o src/enumwalk.o src/noisechan.o src/json.o \
-		src/pc_noise.o src/verbs.o src/jsonpath.o src/hashrec.o src/sha1.o src/ptree.o src/store.o src/storage.o \
-		src/walprobe.o src/wal.o src/walscan.o src/crc32c.o src/rdb.o src/recover.o $(EDITION_OBJS) \
+perfcached: src/main.o src/tls.o src/config.o src/cfgcore.o src/cfgcluster.o src/cfgops.o src/cfgcheck.o src/daemon.o src/doorlive.o src/listenfd.o src/cfgsig.o src/autosize.o src/addrwait.o src/dirlock.o src/proto.o src/udppush.o src/uphold.o src/connnotify.o src/connacc.o src/connpause.o src/pulldone.o src/httpdoor.o src/respdoor.o src/enumwalk.o src/noisechan.o src/json.o \
+		src/pc_noise.o src/verbs.o src/opcore.o src/hcmd.o src/verbbin.o src/upgatev.o src/resptab.o src/jsonrmw.o src/slock.o src/rlhit.o src/verbenable.o src/jsonpath.o src/hashrec.o src/sha1.o src/ptree.o src/store.o src/storage.o \
+		src/walprobe.o src/wal.o src/walscan.o src/statefile.o src/crc32c.o src/rdb.o src/recover.o $(EDITION_OBJS) \
 		src/node.o src/clretain.o src/clack.o src/clackf.o src/ackstate.o src/clunk.o src/pcaddr.o \
-		src/obs.o src/metrics.o src/events.o src/quiesce.o src/psindex.o src/pubsub.o src/upstream.o src/upjson.o src/upstats.o src/upconn.o src/upsentinel.o src/upcluster.o src/uptls.o src/uprespc.o src/respout.o src/respcl.o src/resppubsub.o src/respkv.o src/respjson.o src/respscript.o src/respsrv.o src/respscan.o src/pcglob.o src/statstree.o src/statscluster.o src/statsreset.o src/winctr.o src/memguard.o src/mail.o src/alerts.o src/hostmon.o src/hostlink.o src/iostat.o src/uring.o src/busypoll.o src/upgrade.o src/upgverify.o src/logrl.o src/relkey.o src/reload.o src/respmap.o src/mgetfan.o src/presence.o src/keeps.o $(CORE_OBJS) src/compat/compat.o
+		src/obs.o src/metrics.o src/events.o src/quiesce.o src/psindex.o src/pubsub.o src/upstream.o src/upunk.o src/upfcmp.o src/uprewarm.o src/uppass.o src/uppull.o src/upfill.o src/updrain.o src/upwt.o src/upwgate.o src/upwriter.o src/uprtgate.o src/upjson.o src/upstats.o src/upconn.o src/upsentinel.o src/upcluster.o src/uptls.o src/uprespc.o src/respout.o src/respcl.o src/resppubsub.o src/respkv.o src/respjson.o src/respscript.o src/respsrv.o src/respscan.o src/pcglob.o src/statstree.o src/statscluster.o src/statsreset.o src/winctr.o src/memguard.o src/mail.o src/alerts.o src/hostmon.o src/hostlink.o src/iostat.o src/uring.o src/busypoll.o src/upgrade.o src/upgverify.o src/logrl.o src/relkey.o src/reload.o src/respmap.o src/mgetfan.o src/presence.o src/keeps.o $(CORE_OBJS) src/compat/compat.o
 	$(CC) $(CFLAGS) -o $@ $^ $(LDLIBS) $(TLS_LIBS)
 
 # src/core/*.h belongs here: the daemon's sources read the core's constants (VAL_MAX is
@@ -233,6 +233,9 @@ clacktest: test/clacktest.c src/clack.o
 clackftest: test/clackftest.c src/clackf.o
 	$(CC) $(CFLAGS) -o $@ test/clackftest.c src/clackf.o
 
+ackstatetest: test/ackstatetest.c src/ackstate.o src/clack.o src/clackf.o src/crc32c.o
+	$(CC) $(CFLAGS) -o $@ test/ackstatetest.c src/ackstate.o src/clack.o src/clackf.o src/crc32c.o $(LDLIBS)
+
 # the address type
 pcaddrtest: test/pcaddrtest.c src/pcaddr.o
 	$(CC) $(CFLAGS) -o $@ test/pcaddrtest.c src/pcaddr.o $(LDLIBS)
@@ -286,6 +289,82 @@ upstatstest: test/upstatstest.c src/upstats.o src/ptree.o src/json.o src/winctr.
 upconntest: test/upconntest.c src/upconn.o src/uprespc.o src/upstreamint.h
 	$(CC) $(CFLAGS) -Isrc -o $@ test/upconntest.c src/upconn.o src/uprespc.o $(LDLIBS)
 
+# the unknown commands' classes: COMMAND INFO and COMMAND GETKEYS over a stubbed connection
+upunktest: test/upunktest.c src/upunk.o src/uprespc.o src/upunk.h src/upstreamint.h
+	$(CC) $(CFLAGS) -Isrc -o $@ test/upunktest.c src/upunk.o src/uprespc.o $(LDLIBS)
+
+# an upfill's declined NX judged against Redis's read-back, and the hand-off queue
+upfcmptest: test/upfcmptest.c src/upfcmp.o src/upfcmp.h src/upstreamint.h
+	$(CC) $(CFLAGS) -Isrc -o $@ test/upfcmptest.c src/upfcmp.o $(LDLIBS)
+
+# the re-warm: a gap's names queued, the pacer's budget, the held names saved and loaded back
+uprewarmtest: test/uprewarmtest.c src/uprewarm.o src/uprewarm.h src/upstate.h src/upstreamint.h
+	$(CC) $(CFLAGS) -Isrc -o $@ test/uprewarmtest.c src/uprewarm.o $(LDLIBS)
+
+# the pass reader: its queue's bound, and each job's verdict over a stubbed connection
+uppasstest: test/uppasstest.c src/uppass.o src/uppass.h src/upwt.h src/upstreamint.h
+	$(CC) $(CFLAGS) -Isrc -o $@ test/uppasstest.c src/uppass.o $(LDLIBS)
+
+# a peer's pull and forwarded write at the owner: the queues, the op's command, the acks
+uppulltest: test/uppulltest.c src/uppull.o src/uppull.h src/upwgate.h src/upstate.h src/upstreamint.h
+	$(CC) $(CFLAGS) -Isrc -o $@ test/uppulltest.c src/uppull.o $(LDLIBS)
+
+# upfill: the fleet-owned keys picked and counted, the start's refusals, a run's and a check's verdicts
+upfilltest: test/upfilltest.c src/upfill.o src/upfill.h src/upstate.h src/upstreamint.h
+	$(CC) $(CFLAGS) -Isrc -o $@ test/upfilltest.c src/upfill.o $(LDLIBS)
+
+# the drain sweep: its schedule, the start's refusals, a sweep over a scripted upstream
+updraintest: test/updraintest.c src/updrain.o src/updrain.h src/upstate.h src/upstreamint.h
+	$(CC) $(CFLAGS) -Isrc -o $@ test/updraintest.c src/updrain.o $(LDLIBS)
+
+# write-through's helpers: the buffer, the rows and errors, the read-back per type, the master by ROLE
+upwttest: test/upwttest.c src/upwt.o src/uprespc.o src/pcaddr.o src/upwt.h src/upstate.h src/upstreamint.h
+	$(CC) $(CFLAGS) -Isrc -o $@ test/upwttest.c src/upwt.o src/uprespc.o src/pcaddr.o $(LDLIBS)
+
+# the write gate: client writes held, proceeded or answered; unknown commands classed and passed
+upwgatetest: test/upwgatetest.c src/upwgate.o src/upwgate.h src/upstate.h src/upstreamint.h
+	$(CC) $(CFLAGS) -Isrc -o $@ test/upwgatetest.c src/upwgate.o $(LDLIBS)
+
+# the writer's one-job path over a scripted master, and the apply of its read-backs
+upwritertest: test/upwritertest.c src/upwriter.o src/upwt.o src/uprespc.o src/pcaddr.o src/upwriter.h src/upwt.h src/upstreamint.h
+	$(CC) $(CFLAGS) -Isrc -o $@ test/upwritertest.c src/upwriter.o src/upwt.o src/uprespc.o src/pcaddr.o $(LDLIBS)
+
+# the read gate: the command classes, gate_rt's route per key state, the RESP gate, the lost read
+uprtgatetest: test/uprtgatetest.c src/uprtgate.o src/uprtgate.h src/upstate.h src/upstreamint.h
+	$(CC) $(CFLAGS) -Isrc -o $@ test/uprtgatetest.c src/uprtgate.o $(LDLIBS)
+
+# the native doors' upstream gate: each verb and method classed and forwarded as its Redis command
+upgatevtest: test/upgatevtest.c src/upgatev.o src/ptree.o src/json.o src/compat/compat.o src/upgatev.h src/verbsint.h src/hcmd.h
+	$(CC) $(CFLAGS) -Isrc -o $@ test/upgatevtest.c src/upgatev.o src/ptree.o src/json.o src/compat/compat.o $(LDLIBS)
+
+# the data-verb cores against a fake table and a stubbed cluster: set, NX/XX, del, add/sub, IFEQ/IFNE, expire
+opcoretest: test/opcoretest.c src/opcore.o src/opcore.h src/verbsint.h
+	$(CC) $(CFLAGS) -Isrc -o $@ test/opcoretest.c src/opcore.o $(LDLIBS)
+
+# read-through holds: connections held and unheld, the accessors, frames parked and dropped
+upholdtest: test/upholdtest.c src/uphold.o src/uphold.h src/protostate.h src/protoint.h
+	$(CC) $(CFLAGS) -Isrc -o $@ test/upholdtest.c src/uphold.o $(LDLIBS)
+
+# pub/sub pushes and parked handshakes: the NOTIFY frame, the staged list, the note, the run order
+connnotifytest: test/connnotifytest.c src/connnotify.o src/ptree.o src/json.o src/compat/compat.o src/connnotify.h src/protostate.h src/protoint.h
+	$(CC) $(CFLAGS) -Isrc -o $@ test/connnotifytest.c src/connnotify.o src/ptree.o src/json.o src/compat/compat.o $(LDLIBS)
+
+# the held-back connection lists: pause, output pause, WAL pause and sync hold - link, unlink, resume
+connpausetest: test/connpausetest.c src/connpause.o src/connpause.h src/protostate.h src/protoint.h
+	$(CC) $(CFLAGS) -Isrc -o $@ test/connpausetest.c src/connpause.o $(LDLIBS)
+
+# the accept side: door totals across a wrap, the log window, each door's refusals and connections
+connacctest: test/connacctest.c src/connacc.o src/pcaddr.o src/connacc.h src/protostate.h src/protoint.h
+	$(CC) $(CFLAGS) -Isrc -o $@ test/connacctest.c src/connacc.o src/pcaddr.o $(LDLIBS)
+
+# pub/sub pushes over UDP on loopback with a fake clock: start, confirm, ack, messages, sweep
+udppushtest: test/udppushtest.c src/udppush.o src/pcaddr.o src/ptree.o src/json.o src/compat/compat.o src/udppush.h src/psudp.h src/protoint.h
+	$(CC) $(CFLAGS) -Isrc -o $@ test/udppushtest.c src/udppush.o src/pcaddr.o src/ptree.o src/json.o src/compat/compat.o $(LDLIBS)
+
+# completions on the parking worker: held connections and frames, a found pull kept, RESP replies
+pulldonetest: test/pulldonetest.c src/pulldone.o src/uphold.o src/ptree.o src/json.o src/compat/compat.o src/protostate.h src/protoint.h src/uphold.h
+	$(CC) $(CFLAGS) -Isrc -o $@ test/pulldonetest.c src/pulldone.o src/uphold.o src/ptree.o src/json.o src/compat/compat.o $(LDLIBS)
+
 # the reconcile's pacing, pure
 clrecontest: test/clrecontest.c src/clrecon.o src/clrecon.h src/clpeers.h
 	$(CC) $(CFLAGS) -Isrc -o $@ test/clrecontest.c src/clrecon.o
@@ -313,8 +392,8 @@ noisechantest: test/noisechantest.c src/noisechan.o src/pc_noise.o src/pcaddr.o 
 	$(CC) $(CFLAGS) -Isrc -o $@ test/noisechantest.c src/noisechan.o src/pc_noise.o src/pcaddr.o $(LDLIBS)
 
 # the cluster wire epoch, clstate.h stubbed
-clepochtest: test/clepochtest.c src/clepoch.o src/clepoch.h src/clstate.h
-	$(CC) $(CFLAGS) -Isrc -o $@ test/clepochtest.c src/clepoch.o
+clepochtest: test/clepochtest.c src/clepoch.o src/statefile.o src/clepoch.h src/clstate.h
+	$(CC) $(CFLAGS) -Isrc -o $@ test/clepochtest.c src/clepoch.o src/statefile.o -lpthread
 clfoundtest: test/clfoundtest.c src/clfound.o src/pcaddr.o src/clfound.h src/clstate.h
 	$(CC) $(CFLAGS) -Isrc -o $@ test/clfoundtest.c src/clfound.o src/pcaddr.o
 
@@ -324,6 +403,27 @@ clconntest: test/clconntest.c src/clconn.o src/pcaddr.o src/clconn.h
 	$(CC) $(CFLAGS) -Isrc -o $@ test/clconntest.c src/clconn.o src/pcaddr.o
 clddltest: test/clddltest.c src/clddl.o src/clcol.o src/pcaddr.o src/clddl.h src/clstate.h
 	$(CC) $(CFLAGS) -Isrc -o $@ test/clddltest.c src/clddl.o src/clcol.o src/pcaddr.o -lpthread
+
+verbenabletest: test/verbenabletest.c src/verbenable.o src/verbenable.h src/verbsint.h src/rlhit.h
+	$(CC) $(CFLAGS) -Isrc -o $@ test/verbenabletest.c src/verbenable.o -lpthread
+
+rlhittest: test/rlhittest.c src/rlhit.o src/rlhit.h src/verbsint.h
+	$(CC) $(CFLAGS) -Isrc -o $@ test/rlhittest.c src/rlhit.o -lpthread
+
+slocktest: test/slocktest.c src/slock.o src/slock.h src/rlhit.h src/verbsint.h
+	$(CC) $(CFLAGS) -Isrc -o $@ test/slocktest.c src/slock.o -lpthread
+
+jsonrmwtest: test/jsonrmwtest.c src/jsonrmw.o src/jsonpath.o src/json.o src/jsonrmw.h src/verbsint.h src/hcmd.h
+	$(CC) $(CFLAGS) -Isrc -o $@ test/jsonrmwtest.c src/jsonrmw.o src/jsonpath.o src/json.o $(LDLIBS)
+
+resptabtest: test/resptabtest.c src/resptab.o src/respout.o src/json.o src/compat/compat.o src/verbsint.h src/hcmd.h
+	$(CC) $(CFLAGS) -Isrc -o $@ test/resptabtest.c src/resptab.o src/respout.o src/json.o src/compat/compat.o $(LDLIBS)
+
+verbbintest: test/verbbintest.c src/verbbin.o src/ptree.o src/json.o src/compat/compat.o src/verbsint.h src/upgatev.h src/hcmd.h
+	$(CC) $(CFLAGS) -Isrc -o $@ test/verbbintest.c src/verbbin.o src/ptree.o src/json.o src/compat/compat.o $(LDLIBS)
+
+hcmdtest: test/hcmdtest.c src/hcmd.o src/hashrec.o src/ptree.o src/json.o src/respout.o src/pcglob.o src/compat/compat.o src/hcmd.h src/verbsint.h src/jsonrmw.h
+	$(CC) $(CFLAGS) -Isrc -o $@ test/hcmdtest.c src/hcmd.o src/hashrec.o src/ptree.o src/json.o src/respout.o src/pcglob.o src/compat/compat.o $(LDLIBS) -lm
 
 cfgkvtest: test/cfgkvtest.c src/config.o src/cfgcore.o src/cfgcluster.o src/cfgops.o src/cfgcheck.o src/pcaddr.o src/relkey.o src/compat/compat.o src/configint.h
 	$(CC) $(CFLAGS) -Isrc -o $@ test/cfgkvtest.c src/config.o src/cfgcore.o src/cfgcluster.o src/cfgops.o src/cfgcheck.o src/pcaddr.o src/relkey.o src/compat/compat.o $(LDLIBS)
@@ -388,6 +488,42 @@ clmembtest: test/clmembtest.c src/clmemb.o src/clmemb.h src/clcodec.h
 # the unknown-command table, its frame and the fleet fold
 clunktest: test/clunktest.c src/clunk.o src/clunk.h src/clcodec.h
 	$(CC) $(CFLAGS) -o $@ test/clunktest.c src/clunk.o
+clrefusetest: test/clrefusetest.c src/clrefuse.o src/pcaddr.o src/clrefuse.h src/cluster.h
+	$(CC) $(CFLAGS) -Isrc -o $@ test/clrefusetest.c src/clrefuse.o src/pcaddr.o -lpthread
+cltombtest: test/cltombtest.c src/cltomb.o src/clpeers.o src/pcaddr.o src/clretain.o src/ackstate.o src/clack.o src/clackf.o src/crc32c.o src/clfwd.o src/logrl.o src/cltomb.h src/clstate.h
+	$(CC) $(CFLAGS) -Isrc -o $@ test/cltombtest.c src/cltomb.o src/clpeers.o src/pcaddr.o src/clretain.o src/ackstate.o src/clack.o src/clackf.o src/crc32c.o src/clfwd.o src/logrl.o $(LDLIBS)
+clrecvtest: test/clrecvtest.c src/clrecv.o src/clmig.o src/clloc.o src/clrecv.h src/clstate.h
+	$(CC) $(CFLAGS) -Isrc -o $@ test/clrecvtest.c src/clrecv.o src/clmig.o src/clloc.o
+clunkcmdtest: test/clunkcmdtest.c src/clunkcmd.o src/clunk.o src/clpeers.o src/pcaddr.o src/clunkcmd.h src/clstate.h
+	$(CC) $(CFLAGS) -Isrc -o $@ test/clunkcmdtest.c src/clunkcmd.o src/clunk.o src/clpeers.o src/pcaddr.o -lpthread
+clforeigntest: test/clforeigntest.c src/clforeign.o src/pcaddr.o src/clforeign.h src/clstate.h
+	$(CC) $(CFLAGS) -Isrc -o $@ test/clforeigntest.c src/clforeign.o src/pcaddr.o -lpthread
+claskfilltest: test/claskfilltest.c src/claskfill.o src/clpeers.o src/pcaddr.o src/claskfill.h src/clstate.h
+	$(CC) $(CFLAGS) -Isrc -o $@ test/claskfilltest.c src/claskfill.o src/clpeers.o src/pcaddr.o
+clforgettest: test/clforgettest.c src/clforget.o src/clres.o src/clforget.h src/clstate.h
+	$(CC) $(CFLAGS) -Isrc -o $@ test/clforgettest.c src/clforget.o src/clres.o
+clmprobetest: test/clmprobetest.c src/clmprobe.o src/clpeers.o src/pcaddr.o src/clmprobe.h src/clstate.h
+	$(CC) $(CFLAGS) -Isrc -o $@ test/clmprobetest.c src/clmprobe.o src/clpeers.o src/pcaddr.o
+clhinttest: test/clhinttest.c src/clhint.o src/clmesh.o src/pcaddr.o src/clhint.h src/clstate.h
+	$(CC) $(CFLAGS) -Isrc -o $@ test/clhinttest.c src/clhint.o src/clmesh.o src/pcaddr.o -lpthread
+cllanetest: test/cllanetest.c src/cllane.o src/clpeers.o src/pcaddr.o src/cllane.h src/clprobe.h src/clstate.h
+	$(CC) $(CFLAGS) -Isrc -o $@ test/cllanetest.c src/cllane.o src/clpeers.o src/pcaddr.o
+clfigstest: test/clfigstest.c src/clfigs.o src/clfleet.o src/clpeers.o src/pcaddr.o src/clfigs.h src/clstate.h
+	$(CC) $(CFLAGS) -Isrc -o $@ test/clfigstest.c src/clfigs.o src/clfleet.o src/clpeers.o src/pcaddr.o
+cleagercutest: test/cleagercutest.c src/cleagercu.o src/clpeers.o src/pcaddr.o src/cleagercu.h src/clstate.h
+	$(CC) $(CFLAGS) -Isrc -o $@ test/cleagercutest.c src/cleagercu.o src/clpeers.o src/pcaddr.o
+clpsprobetest: test/clpsprobetest.c src/clpsprobe.o src/pcaddr.o src/clpsprobe.h src/clstate.h
+	$(CC) $(CFLAGS) -Isrc -o $@ test/clpsprobetest.c src/clpsprobe.o src/pcaddr.o
+clidenttest: test/clidenttest.c src/clident.o src/clinit.o src/statefile.o src/clident.h src/clstate.h
+	$(CC) $(CFLAGS) -Isrc -o $@ test/clidenttest.c src/clident.o src/clinit.o src/statefile.o $(LDLIBS)
+cldigesttest: test/cldigesttest.c src/cldigest.o src/clinit.o src/clrefuse.o src/pcaddr.o src/cldigest.h src/clstate.h
+	$(CC) $(CFLAGS) -Isrc -o $@ test/cldigesttest.c src/cldigest.o src/clinit.o src/clrefuse.o src/pcaddr.o -lpthread
+clbeattest: test/clbeattest.c src/clbeat.o src/clbeat.h src/clstate.h
+	$(CC) $(CFLAGS) -Isrc -o $@ test/clbeattest.c src/clbeat.o
+clfleetoptest: test/clfleetoptest.c src/clfleetop.o src/clpeers.o src/pcaddr.o src/clterm.o src/statefile.o src/clfleetop.h src/clstate.h
+	$(CC) $(CFLAGS) -Isrc -o $@ test/clfleetoptest.c src/clfleetop.o src/clpeers.o src/pcaddr.o src/clterm.o src/statefile.o
+clreqtest: test/clreqtest.c src/clreq.o src/clloc.o src/clpend.o src/clretain.o src/compat/compat.o src/clreq.h src/clstate.h
+	$(CC) $(CFLAGS) -Isrc -o $@ test/clreqtest.c src/clreq.o src/clloc.o src/clpend.o src/clretain.o src/compat/compat.o $(LDLIBS)
 
 # the fleet's collection figures, the rules without the peer table
 clfleettest: test/clfleettest.c src/clfleet.o src/clfleet.h src/clmemb.h
@@ -428,6 +564,83 @@ clcoltest: test/clcoltest.c src/clcol.o src/clcol.h src/clcodec.h
 # platform-derived identity: a clone must not inherit a member's identity
 clplattest: test/clplattest.c src/clplat.o src/clplat.h
 	$(CC) $(CFLAGS) -o $@ test/clplattest.c src/clplat.o -lsodium
+
+# the deletes: numbering, the group or per-peer send, a tombstone applied
+cldeletetest: test/cldeletetest.c src/cldelete.o src/clfwd.o src/pcaddr.o src/cldelete.h src/clstate.h
+	$(CC) $(CFLAGS) -Isrc -o $@ test/cldeletetest.c src/cldelete.o src/clfwd.o src/pcaddr.o
+
+# the hold-check: the batch on a fake clock, a batch answered, answers dispatched
+clholdqtest: test/clholdqtest.c src/clholdq.o src/clhold.o src/pcaddr.o src/clholdq.h src/clstate.h
+	$(CC) $(CFLAGS) -Isrc -o $@ test/clholdqtest.c src/clholdq.o src/clhold.o src/pcaddr.o
+
+# the reconcile's digest round: asked, answered, narrowed, the deadline's fallback
+clrdgtest: test/clrdgtest.c src/clrdg.o src/pcaddr.o src/clrdg.h src/clstate.h
+	$(CC) $(CFLAGS) -Isrc -o $@ test/clrdgtest.c src/clrdg.o src/pcaddr.o
+
+# the reconcile's fast path: ask, wait, replay, verdict; the witness's vouch and paced replay
+clfastptest: test/clfastptest.c src/clfastp.o src/clrecon.o src/clpeers.o src/clfwd.o src/pcaddr.o src/clfastp.h src/clstate.h
+	$(CC) $(CFLAGS) -Isrc -o $@ test/clfastptest.c src/clfastp.o src/clrecon.o src/clpeers.o src/clfwd.o src/pcaddr.o
+
+# resync and rejoin: the source, short of deletes, the survivor pick, the copy verified, the sliced drop
+clresynctest: test/clresynctest.c src/clresync.o src/clrecon.o src/clpeers.o src/pcaddr.o src/clresync.h src/clstate.h
+	$(CC) $(CFLAGS) -Isrc -o $@ test/clresynctest.c src/clresync.o src/clrecon.o src/clpeers.o src/pcaddr.o
+
+# the push's ack: only a full ack drops; the next holder's order; the flush timer
+clspacktest: test/clspacktest.c src/clspack.o src/clpeers.o src/pcaddr.o src/clspack.h src/clstate.h
+	$(CC) $(CFLAGS) -Isrc -o $@ test/clspacktest.c src/clspack.o src/clpeers.o src/pcaddr.o
+
+# the migration's walk: the coldest-first threshold, the shard cursor, the repair filters, the bulk offer
+clmigruntest: test/clmigruntest.c src/clmigrun.o src/clmig.o src/clpeers.o src/pcaddr.o src/clmigrun.h src/clstate.h
+	$(CC) $(CFLAGS) -Isrc -o $@ test/clmigruntest.c src/clmigrun.o src/clmig.o src/clpeers.o src/pcaddr.o
+
+# the eager sweep: the backfill's one sender, the digest gate, the peer side's answer
+clsweeptest: test/clsweeptest.c src/clsweep.o src/clpeers.o src/clmap.o src/crc32c.o src/pcaddr.o src/clsweep.h src/clstate.h
+	$(CC) $(CFLAGS) -Isrc -o $@ test/clsweeptest.c src/clsweep.o src/clpeers.o src/clmap.o src/crc32c.o src/pcaddr.o
+
+# placement maintenance: the rebalancer's verdict, the reshard walk, the possess probe
+clrebaltest: test/clrebaltest.c src/clrebal.o src/clpeers.o src/pcaddr.o src/clrebal.h src/clstate.h
+	$(CC) $(CFLAGS) -Isrc -o $@ test/clrebaltest.c src/clrebal.o src/clpeers.o src/pcaddr.o
+
+# the goodbyes: which one is taken, the ring and bye_since's mark
+clbyetest: test/clbyetest.c src/clbye.o src/clmemb.o src/pcaddr.o src/clbye.h src/clstate.h
+	$(CC) $(CFLAGS) -Isrc -o $@ test/clbyetest.c src/clbye.o src/clmemb.o src/pcaddr.o
+
+# the peer table's glue: the gates, the preference, a peer gone and published, the member digest
+clpeergtest: test/clpeergtest.c src/clpeerg.o src/clpeers.o src/clres.o src/pcaddr.o src/clpeerg.h src/clstate.h
+	$(CC) $(CFLAGS) -Isrc -o $@ test/clpeergtest.c src/clpeerg.o src/clpeers.o src/clres.o src/pcaddr.o
+
+# mastership: the sender gate, an identity elsewhere, the term claim, becoming master, the handover
+clmastertest: test/clmastertest.c src/clmaster.o src/clpeers.o src/clsync.o src/pcaddr.o src/clmaster.h src/clstate.h
+	$(CC) $(CFLAGS) -Isrc -o $@ test/clmastertest.c src/clmaster.o src/clpeers.o src/clsync.o src/pcaddr.o -lpthread
+
+# forwarded writes: op 0-9 to the store and the ack, through, demote, the JSON forward
+clfwdhtest: test/clfwdhtest.c src/clfwdh.o src/clfwd.o src/pcaddr.o src/clfwdh.h src/clstate.h
+	$(CC) $(CFLAGS) -Isrc -o $@ test/clfwdhtest.c src/clfwdh.o src/clfwd.o src/pcaddr.o
+
+# the PULL plane: a pull served, the through copy, each answer kind's effects
+clpullsrvtest: test/clpullsrvtest.c src/clpullsrv.o src/clpull.o src/clfwd.o src/crc32c.o src/pcaddr.o src/clpullsrv.h src/clstate.h
+	$(CC) $(CFLAGS) -Isrc -o $@ test/clpullsrvtest.c src/clpullsrv.o src/clpull.o src/clfwd.o src/crc32c.o src/pcaddr.o
+
+# joining: the id handed out, assign, reject and wait on crafted frames, the member limit, an ASSIGN taken
+cljointest: test/cljointest.c src/cljoin.o src/clmemb.o src/clpeers.o src/clres.o src/pcaddr.o src/cljoin.h src/clstate.h
+	$(CC) $(CFLAGS) -Isrc -o $@ test/cljointest.c src/cljoin.o src/clmemb.o src/clpeers.o src/clres.o src/pcaddr.o
+
+# what this node says: the feature bits, the facts, the start kind, the ALIVE and the other frames read back
+clalivetest: test/clalivetest.c src/clalive.o src/clmemb.o src/clpeers.o src/pcaddr.o src/clalive.h src/clstate.h
+	$(CC) $(CFLAGS) -Isrc -o $@ test/clalivetest.c src/clalive.o src/clmemb.o src/clpeers.o src/pcaddr.o
+
+# the reconcile's gates: a held record, the witnesses, a drop, what a pass does and a resync's end
+clrecwalktest: test/clrecwalktest.c src/clrecwalk.o src/clrecon.o src/clpeers.o src/pcaddr.o src/clrecwalk.h src/clstate.h
+	$(CC) $(CFLAGS) -Isrc -o $@ test/clrecwalktest.c src/clrecwalk.o src/clrecon.o src/clpeers.o src/pcaddr.o
+
+clmembertest: test/clmembertest.c src/clmember.o src/clpeers.o src/pcaddr.o src/clmember.h src/clstate.h
+	$(CC) $(CFLAGS) -Isrc -o $@ test/clmembertest.c src/clmember.o src/clpeers.o src/pcaddr.o
+
+clinitruntest: test/clinitruntest.c src/clinitrun.o src/pcaddr.o src/clstate.h
+	$(CC) $(CFLAGS) -Isrc -o $@ test/clinitruntest.c src/clinitrun.o src/pcaddr.o
+
+clbulkiotest: test/clbulkiotest.c src/clbulkio.o src/clpeers.o src/pcaddr.o src/clbulkio.h src/clstate.h
+	$(CC) $(CFLAGS) -Isrc -o $@ test/clbulkiotest.c src/clbulkio.o src/clpeers.o src/pcaddr.o -lpthread -Wl,--wrap=malloc
 
 # the bootstrap decision: rounds, deadlines, the handoff
 clboottest: test/clboottest.c src/pcaddr.o src/clboot.o
@@ -602,7 +815,7 @@ check-g-fault2: perfcached perfcli
 # must pass; `check` in full rides tag pushes.
 check-fast: pagedump $(DASH_BIN) $(DASH_TEST) selftest selftest_broken memprobe noisetest noiseboundtest wipetest perfcached pubsubcli udppushcli \
 		perfcli pcbench clmaptest cltermtest clsynctest clhisttest \
-		clplacetest clseltest clpeerstest clpendtest clloctest clretaintest clacktest clackftest pcaddrtest uprespctest respouttest respcltest resppubsubtest respkvtest mgetaggtest respjsontest respscripttest respsrvtest respscantest pcglobtest upstatstest upconntest clrecontest httpdoortest respdoortest enumwalktest noisechantest clepochtest clfoundtest cladmittest clddltest clconntest perfdkindtest cfgkvtest cfgchecktest doorlivetest listenfdtest cfgsigtest autosizetest hostmontest hostlinktest crc32ctest walscantest upgverifytest clanetest logrltest clmeshtest statsresettest clboottest clpushtest clwiretest clreplaytest clrpttest clbulktest clmigtest clfwdtest clinittest clrestest clmembtest clunktest clsendtest clfleettest clworktest clpstest clspreadtest clpulltest clholdtest clcoltest clplattest natbench slottest jwtest ptreetest hashrectest walringtest rpcqtest clprobetest nodetest asyncbintest routedpairtest movedhinttest hinttest workerbaltest respreadtest frozentest quietlinktest asyncstatetest libperfd.a thrtabtest promlabeltest obstest upjsontest perfdlinktest apooltest perfdurltest perfdexectest cliupgtest dumpreadytest dumpchunktest loadrefusetest \
+		clplacetest clseltest clpeerstest clpendtest clloctest clretaintest clacktest clackftest ackstatetest pcaddrtest uprespctest respouttest respcltest resppubsubtest respkvtest mgetaggtest respjsontest respscripttest respsrvtest respscantest pcglobtest upstatstest upconntest upunktest upfcmptest clrecontest httpdoortest respdoortest enumwalktest noisechantest clepochtest clfoundtest cladmittest clddltest hcmdtest verbbintest resptabtest jsonrmwtest slocktest rlhittest verbenabletest clconntest perfdkindtest cfgkvtest cfgchecktest doorlivetest listenfdtest cfgsigtest autosizetest hostmontest hostlinktest crc32ctest walscantest upgverifytest clanetest logrltest clmeshtest statsresettest clboottest clpushtest clwiretest clreplaytest clrpttest clbulktest clmigtest clfwdtest clinittest clrestest clmembtest clunktest clrefusetest cltombtest clrecvtest clunkcmdtest clforeigntest claskfilltest clforgettest clmprobetest clhinttest cllanetest clfigstest cleagercutest clpsprobetest clidenttest cldigesttest clbeattest clfleetoptest clreqtest clsendtest clfleettest clworktest clpstest clspreadtest clpulltest clholdtest clcoltest clplattest natbench slottest jwtest ptreetest hashrectest walringtest rpcqtest clprobetest nodetest asyncbintest routedpairtest movedhinttest hinttest workerbaltest respreadtest frozentest quietlinktest asyncstatetest libperfd.a thrtabtest promlabeltest obstest upjsontest perfdlinktest apooltest perfdurltest perfdexectest cliupgtest dumpreadytest dumpchunktest loadrefusetest uprewarmtest uppasstest uppulltest upfilltest updraintest upwttest upwgatetest upwritertest uprtgatetest upgatevtest opcoretest upholdtest connnotifytest connpausetest connacctest udppushtest pulldonetest cldeletetest clholdqtest clrdgtest clfastptest clresynctest clspacktest clmigruntest clsweeptest clrebaltest clbyetest clpeergtest clmastertest clfwdhtest clpullsrvtest cljointest clalivetest clrecwalktest clmembertest clinitruntest clbulkiotest \
 		clustersim psrelaytest psindextest psqueuetest psinteresttest psudptest rpsbench legmetatest legwalkremovetest htfuzztest cellpoisontest chainhinttest clordertest draincarrytest chainwalktest wintest scanremovetest histtest capracetest verstamptest arenadbgtest syncfailshim.so slowlistenshim.so fopenmapshim.so allocshim.so liballoc threadfreeze clapplytest evactest arenacaptest addexptest respmaptest
 	./clustersim 500
 	./clapplytest
@@ -645,6 +858,8 @@ check-fast: pagedump $(DASH_BIN) $(DASH_TEST) selftest selftest_broken memprobe 
 	sh test/readmetest.sh
 	# cluster.c, upstream.c and verbs.c within their line budgets
 	sh test/sizeratchet.sh
+	python3 tools/split-guard.py
+	sh test/splittarget.sh
 	sh test/readytest.sh ./perfcached ./slowlistenshim.so
 	sh test/cleardoortest.sh ./perfcached ./perfcli ./fopenmapshim.so
 	sh test/standalonetest.sh ./perfcached ./noisetest
@@ -724,6 +939,7 @@ check-fast: pagedump $(DASH_BIN) $(DASH_TEST) selftest selftest_broken memprobe 
 	./clretaintest
 	./clacktest
 	./clackftest
+	./ackstatetest
 	./pcaddrtest
 	./uprespctest
 	./respouttest
@@ -738,6 +954,25 @@ check-fast: pagedump $(DASH_BIN) $(DASH_TEST) selftest selftest_broken memprobe 
 	./pcglobtest
 	./upstatstest
 	./upconntest
+	./upunktest
+	./upfcmptest
+	./uprewarmtest
+	./uppasstest
+	./uppulltest
+	./upfilltest
+	./updraintest
+	./upwttest
+	./upwgatetest
+	./upwritertest
+	./uprtgatetest
+	./upgatevtest
+	./opcoretest
+	./upholdtest
+	./connnotifytest
+	./connpausetest
+	./connacctest
+	./udppushtest
+	./pulldonetest
 	./clrecontest
 	./httpdoortest
 	./respdoortest
@@ -747,6 +982,13 @@ check-fast: pagedump $(DASH_BIN) $(DASH_TEST) selftest selftest_broken memprobe 
 	./clfoundtest
 	./cladmittest
 	./clddltest
+	./hcmdtest
+	./verbbintest
+	./resptabtest
+	./jsonrmwtest
+	./slocktest
+	./rlhittest
+	./verbenabletest
 	./clconntest
 	./perfdkindtest
 	./perfdlinktest
@@ -775,6 +1017,24 @@ check-fast: pagedump $(DASH_BIN) $(DASH_TEST) selftest selftest_broken memprobe 
 	./clrestest
 	./clmembtest
 	./clunktest
+	./clrefusetest
+	./cltombtest
+	./clrecvtest
+	./clunkcmdtest
+	./clforeigntest
+	./claskfilltest
+	./clforgettest
+	./clmprobetest
+	./clhinttest
+	./cllanetest
+	./clfigstest
+	./cleagercutest
+	./clpsprobetest
+	./clidenttest
+	./cldigesttest
+	./clbeattest
+	./clfleetoptest
+	./clreqtest
 	./clsendtest
 	./clfleettest
 	./clworktest
@@ -784,6 +1044,26 @@ check-fast: pagedump $(DASH_BIN) $(DASH_TEST) selftest selftest_broken memprobe 
 	./clholdtest
 	./clcoltest
 	./clplattest
+	./cldeletetest
+	./clholdqtest
+	./clrdgtest
+	./clfastptest
+	./clresynctest
+	./clspacktest
+	./clmigruntest
+	./clsweeptest
+	./clrebaltest
+	./clbyetest
+	./clpeergtest
+	./clmastertest
+	./clfwdhtest
+	./clpullsrvtest
+	./cljointest
+	./clalivetest
+	./clrecwalktest
+	./clmembertest
+	./clinitruntest
+	./clbulkiotest
 	./clboottest
 	./clpushtest
 	./clwiretest
@@ -994,10 +1274,10 @@ CHECK_BINS = $(DASH_BIN) $(DASH_TEST) pagedump rollload selftest selftest_broken
 	wipetest perfcached perfcli perfdump perfload pcbench libtest execcmp failovertest \
 	routedpairtest movedhinttest hinttest workerbaltest respreadtest privmovetest frozentest quietlinktest asyncstatetest mgetextest wedgetest asynctest asyncbintest clmaptest \
 	cltermtest clsynctest clhisttest clplacetest clseltest clpeerstest \
-	clpendtest clloctest clretaintest clacktest clackftest pcaddrtest uprespctest respouttest respcltest resppubsubtest respkvtest mgetaggtest respjsontest respscripttest respsrvtest respscantest pcglobtest upstatstest upconntest clrecontest httpdoortest respdoortest enumwalktest noisechantest clepochtest clfoundtest cladmittest clddltest clconntest perfdkindtest perfdlinktest perfdurltest perfdexectest cliupgtest dumpreadytest dumpchunktest loadrefusetest cfgkvtest cfgchecktest doorlivetest listenfdtest cfgsigtest autosizetest hostmontest hostlinktest crc32ctest walscantest upgverifytest clanetest logrltest clmeshtest statsresettest clboottest clpushtest clwiretest clreplaytest clrpttest \
-	clbulktest clmigtest clfwdtest clinittest clrestest clmembtest clunktest \
+	clpendtest clloctest clretaintest clacktest clackftest ackstatetest pcaddrtest uprespctest respouttest respcltest resppubsubtest respkvtest mgetaggtest respjsontest respscripttest respsrvtest respscantest pcglobtest upstatstest upconntest upunktest upfcmptest clrecontest httpdoortest respdoortest enumwalktest noisechantest clepochtest clfoundtest cladmittest clddltest hcmdtest verbbintest resptabtest jsonrmwtest slocktest rlhittest verbenabletest clconntest perfdkindtest perfdlinktest perfdurltest perfdexectest cliupgtest dumpreadytest dumpchunktest loadrefusetest cfgkvtest cfgchecktest doorlivetest listenfdtest cfgsigtest autosizetest hostmontest hostlinktest crc32ctest walscantest upgverifytest clanetest logrltest clmeshtest statsresettest clboottest clpushtest clwiretest clreplaytest clrpttest uprewarmtest uppasstest uppulltest upfilltest updraintest upwttest upwgatetest upwritertest uprtgatetest upgatevtest opcoretest upholdtest connnotifytest connpausetest connacctest udppushtest pulldonetest \
+	clbulktest clmigtest clfwdtest clinittest clrestest clmembtest clunktest clrefusetest cltombtest clrecvtest clunkcmdtest clforeigntest claskfilltest clforgettest clmprobetest clhinttest cllanetest clfigstest cleagercutest clpsprobetest clidenttest cldigesttest clbeattest clfleetoptest clreqtest \
 	clsendtest clfleettest clworktest clpstest clspreadtest clpulltest clholdtest \
-	clcoltest clplattest natbench slottest jwtest ptreetest hashrectest walringtest rpcqtest apooltest apoollivetest nodetest clprobetest thrtabtest promlabeltest obstest clustersim upjsontest \
+	clcoltest clplattest cldeletetest clholdqtest clrdgtest clfastptest clresynctest clspacktest clmigruntest clsweeptest clrebaltest clbyetest clpeergtest clmastertest clfwdhtest clpullsrvtest cljointest clalivetest clrecwalktest clmembertest clinitruntest clbulkiotest natbench slottest jwtest ptreetest hashrectest walringtest rpcqtest apooltest apoollivetest nodetest clprobetest thrtabtest promlabeltest obstest clustersim upjsontest \
 	reachtest origintest indextest quiesctest regiontest tailflighttest legmetatest \
 	legwalkremovetest htfuzztest cellpoisontest chainhinttest clordertest draincarrytest chainwalktest wintest scanremovetest histtest capracetest verstamptest \
 	arenadbgtest syncfailshim.so slowlistenshim.so fopenmapshim.so allocshim.so liballoc netcutshim.so lingershim.so threadfreeze clinject getbusy clapplytest threadfailshim.so \
@@ -1067,6 +1347,7 @@ check-g-core1: check-edition-guard $(CHECK_BINS)
 	./clretaintest
 	./clacktest
 	./clackftest
+	./ackstatetest
 	./pcaddrtest
 	./uprespctest
 	./respouttest
@@ -1081,6 +1362,25 @@ check-g-core1: check-edition-guard $(CHECK_BINS)
 	./pcglobtest
 	./upstatstest
 	./upconntest
+	./upunktest
+	./upfcmptest
+	./uprewarmtest
+	./uppasstest
+	./uppulltest
+	./upfilltest
+	./updraintest
+	./upwttest
+	./upwgatetest
+	./upwritertest
+	./uprtgatetest
+	./upgatevtest
+	./opcoretest
+	./upholdtest
+	./connnotifytest
+	./connpausetest
+	./connacctest
+	./udppushtest
+	./pulldonetest
 	./clrecontest
 	./httpdoortest
 	./respdoortest
@@ -1090,6 +1390,13 @@ check-g-core1: check-edition-guard $(CHECK_BINS)
 	./clfoundtest
 	./cladmittest
 	./clddltest
+	./hcmdtest
+	./verbbintest
+	./resptabtest
+	./jsonrmwtest
+	./slocktest
+	./rlhittest
+	./verbenabletest
 	./clconntest
 	./perfdkindtest
 	./perfdlinktest
@@ -1118,6 +1425,24 @@ check-g-core1: check-edition-guard $(CHECK_BINS)
 	./clrestest
 	./clmembtest
 	./clunktest
+	./clrefusetest
+	./cltombtest
+	./clrecvtest
+	./clunkcmdtest
+	./clforeigntest
+	./claskfilltest
+	./clforgettest
+	./clmprobetest
+	./clhinttest
+	./cllanetest
+	./clfigstest
+	./cleagercutest
+	./clpsprobetest
+	./clidenttest
+	./cldigesttest
+	./clbeattest
+	./clfleetoptest
+	./clreqtest
 	sh test/hashtest.sh ./perfcached
 	sh test/hashfwdtest.sh ./perfcached
 	sh test/cmptest.sh ./perfcached
@@ -1176,6 +1501,26 @@ check-g-core1: check-edition-guard $(CHECK_BINS)
 	./clholdtest
 	./clcoltest
 	./clplattest
+	./cldeletetest
+	./clholdqtest
+	./clrdgtest
+	./clfastptest
+	./clresynctest
+	./clspacktest
+	./clmigruntest
+	./clsweeptest
+	./clrebaltest
+	./clbyetest
+	./clpeergtest
+	./clmastertest
+	./clfwdhtest
+	./clpullsrvtest
+	./cljointest
+	./clalivetest
+	./clrecwalktest
+	./clmembertest
+	./clinitruntest
+	./clbulkiotest
 	./clboottest
 	./clpushtest
 	./clwiretest
@@ -1266,6 +1611,7 @@ check-g-core2: check-edition-guard $(CHECK_BINS)
 	sh test/tombsupertest.sh ./perfcached ./netcutshim.so
 	# a delete forgotten once every member holds it; a frozen member keeps what it missed
 	sh test/tombforgettest.sh ./perfcached
+	sh test/tombspacetest.sh ./perfcached
 	# a lost delete is a hole the member asks for
 	sh test/tombholetest.sh ./perfcached ./netcutshim.so
 	# a joiner floors its spaces at what its bootstrap's sources confirmed
@@ -1325,7 +1671,13 @@ check-g-durability: check-edition-guard $(CHECK_BINS)
 	sh test/walprobetest.sh ./perfcached
 	sh test/waltest.sh ./perfcached
 	sh test/walmarktest.sh ./perfcached
+	# a start that restored nothing resumes the WAL sequence above the snapshot's marker
+	sh test/walmarkertest.sh ./perfcached
+	# a durable file's directory is synced: the WAL's new segments, the collections file
+	sh test/dirsynctest.sh ./perfcached ./syncfailshim.so ./perfcli
 	sh test/waldroptest.sh ./perfcached ./pcbench ./perfcli ./syncfailshim.so
+	# fsync = sync: a reply waits for its write's sync, on both doors, in order; always does not
+	sh test/walsynctest.sh ./perfcached ./syncfailshim.so
 	# a full log waits - no overwrite, no heal - and /stats answers while writers are held
 	sh test/walfulltest.sh ./perfcached ./pcbench ./perfcli ./syncfailshim.so
 	# the segments follow the load - grow under a fill, kept across a restart, given back when quiet
@@ -1351,7 +1703,7 @@ check-g-durability: check-edition-guard $(CHECK_BINS)
 	sh test/emptywraptest.sh ./perfcached
 	sh test/walobstest.sh ./perfcached
 	sh test/waldisktest.sh ./perfcached
-	sh test/backupsynctest.sh ./perfcached ./perfcli
+	sh test/backupsynctest.sh ./perfcached ./perfcli ./clinject
 	sh test/dirlocktest.sh ./perfcached
 	sh test/loadfactortest.sh ./perfcached
 	sh test/restarttest.sh ./perfcached
@@ -1459,10 +1811,10 @@ check-g-cluster2: check-edition-guard $(CHECK_BINS) perfcached.release
 	sh test/standbypassovertest.sh ./perfcached ./netcutshim.so
 	sh test/colsfleettest.sh ./perfcached
 	sh test/fleetcolstest.sh ./perfcached
-	sh test/gonecardtest.sh ./perfcached
+	sh test/gonecardtest.sh ./perfcached ./perfcli
 
 # cluster2's second half, its own group since 2026-11-25: one job was the longest of every pipeline
-check-g-cluster3: check-edition-guard $(CHECK_BINS) perfcached.release
+check-g-cluster3: check-edition-guard $(CHECK_BINS) perfcached.release perfcached.ref
 	sh test/clustercfgtest.sh ./perfcached
 	sh test/mcastttltest.sh ./perfcached
 	sh test/unicasttest.sh ./perfcached
@@ -1503,6 +1855,8 @@ check-g-cluster3: check-edition-guard $(CHECK_BINS) perfcached.release
 	sh test/stallmastertest.sh ./perfcached ./threadfreeze ./perfcli
 	sh test/bulkgatetest.sh ./perfcached ./perfcli
 	sh test/eagerdoubttest.sh ./perfcached ./perfcli
+	# a fleet of this build and the released reference ($(MIXED_REF)) cannot tell them apart
+	sh test/mixedfleettest.sh ./perfcached ./perfcached.ref
 
 check-g-repl1: check-edition-guard $(CHECK_BINS)
 	sh test/eagerparttest.sh ./perfcached ./netcutshim.so
@@ -1585,6 +1939,7 @@ check-g-repl3: check-edition-guard $(CHECK_BINS)
 	sh test/eagerrestarttest.sh ./perfcached
 	# T600: a peer ahead for good - the pulls' empty answers settle the returning node
 	sh test/eagercatchuptest.sh ./perfcached
+	sh test/recovereddifftest.sh ./perfcached
 	sh test/stalebackfilltest.sh ./perfcached
 	sh test/fwdtest.sh ./perfcached
 	sh test/routedpairtest.sh ./perfcached ./routedpairtest
@@ -1859,17 +2214,17 @@ threadfreeze: test/threadfreeze.c
 
 # a cluster frame sealed as a node seals it, from an address
 # the suite picks - the gates' suites play a sender the fleet does not know
-clinject: test/clinject.c src/clwire.o src/pc_noise.o src/clmemb.o src/clpull.o src/clfwd.o src/clinit.o src/pcaddr.o src/compat/compat.o
-	$(CC) $(CFLAGS) -Isrc -o $@ test/clinject.c src/clwire.o src/pc_noise.o src/clmemb.o src/clpull.o src/clfwd.o src/clinit.o src/pcaddr.o src/compat/compat.o $(LDLIBS)
+clinject: test/clinject.c src/clwire.o src/pc_noise.o src/clmemb.o src/clpull.o src/clfwd.o src/clinit.o src/pcaddr.o src/clmap.o src/clhist.o src/clsync.o src/compat/compat.o
+	$(CC) $(CFLAGS) -Isrc -o $@ test/clinject.c src/clwire.o src/pc_noise.o src/clmemb.o src/clpull.o src/clfwd.o src/clinit.o src/pcaddr.o src/clmap.o src/clhist.o src/clsync.o src/compat/compat.o $(LDLIBS)
 
 clean:
 	rm -rf lib/obj lib/obj-pic
 	-[ ! -f lang/php/configure ] || (cd lang/php && $(PHPIZE) --clean >/dev/null)
-	rm -f perfcached.release perfcached.release.tmp
+	rm -f perfcached.release perfcached.release.tmp perfcached.ref perfcached.ref.tmp
 	rm -f libperfd.so libperfd.so.* libtest-so abicaller src/*.o src/compat/*.o src/core/*.o lib/*.o perfcached \
 		perfcli perfdump perfload libperfd.a libtest execcmp failovertest routedpairtest apooltest apoollivetest movedhinttest hinttest workerbaltest respreadtest privmovetest frozentest quietlinktest asyncstatetest clordertest draincarrytest mgetextest htfuzztest cellpoisontest capracetest verstamptest arenadbgtest noiseboundtest syncfailshim.so slowlistenshim.so fopenmapshim.so allocshim.so liballoc netcutshim.so lingershim.so threadfreeze clinject getbusy clapplytest evactest arenacaptest addexptest respmaptest wedgetest selftest selftest_broken threadfailshim.so \
 		memprobe noisetest pcbench routebench mmclient policybench concbench \
-		asynctest clmaptest cltermtest clsynctest clhisttest clplacetest clseltest clpeerstest clpendtest clloctest clretaintest clacktest clackftest pcaddrtest uprespctest respouttest respcltest resppubsubtest respkvtest mgetaggtest respjsontest respscripttest respsrvtest respscantest pcglobtest upstatstest upconntest clrecontest httpdoortest respdoortest enumwalktest noisechantest clepochtest clfoundtest cladmittest clddltest clconntest perfdkindtest perfdlinktest perfdurltest perfdexectest cliupgtest dumpreadytest dumpchunktest dashlocktest loadrefusetest cfgkvtest cfgchecktest doorlivetest listenfdtest cfgsigtest autosizetest hostmontest hostlinktest crc32ctest walscantest upgverifytest clanetest logrltest clmeshtest statsresettest clboottest clpushtest clwiretest clreplaytest clrpttest clbulktest clrestest clmembtest clunktest clsendtest clfleettest clworktest clpstest clspreadtest clpulltest clholdtest clcoltest clplattest
+		asynctest clmaptest cltermtest clsynctest clhisttest clplacetest clseltest clpeerstest clpendtest clloctest clretaintest clacktest clackftest ackstatetest pcaddrtest uprespctest respouttest respcltest resppubsubtest respkvtest mgetaggtest respjsontest respscripttest respsrvtest respscantest pcglobtest upstatstest upconntest upunktest upfcmptest clrecontest httpdoortest respdoortest enumwalktest noisechantest clepochtest clfoundtest cladmittest clddltest hcmdtest verbbintest resptabtest jsonrmwtest slocktest rlhittest verbenabletest clconntest perfdkindtest perfdlinktest perfdurltest perfdexectest cliupgtest dumpreadytest dumpchunktest dashlocktest loadrefusetest cfgkvtest cfgchecktest doorlivetest listenfdtest cfgsigtest autosizetest hostmontest hostlinktest crc32ctest walscantest upgverifytest clanetest logrltest clmeshtest statsresettest clboottest clpushtest clwiretest clreplaytest clrpttest clbulktest clrestest clmembtest clunktest clrefusetest cltombtest clrecvtest clunkcmdtest clforeigntest claskfilltest clforgettest clmprobetest clhinttest cllanetest clfigstest cleagercutest clpsprobetest clidenttest cldigesttest clbeattest clfleetoptest clreqtest clsendtest clfleettest clworktest clpstest clspreadtest clpulltest clholdtest clcoltest clplattest uprewarmtest uppasstest uppulltest upfilltest updraintest upwttest upwgatetest upwritertest uprtgatetest upgatevtest opcoretest upholdtest connnotifytest connpausetest connacctest udppushtest pulldonetest cldeletetest clholdqtest clrdgtest clfastptest clresynctest clspacktest clmigruntest clsweeptest clrebaltest clbyetest clpeergtest clmastertest clfwdhtest clpullsrvtest cljointest clalivetest clrecwalktest clmembertest clinitruntest clbulkiotest
 
 # install: binary + annotated example config + systemd unit.
 # The live config is NEVER written - only the .example is refreshed.
@@ -1883,6 +2238,11 @@ perfcached.release: src/version.h src/cluster.h src/clmemb.h
 	[ $$(grep -cE '^(version=[0-9][^=]*|wire_epoch_min=[0-9]+|wire_epoch_max=[0-9]+)$$' $@.tmp) = 3 ] \
 		|| { echo "perfcached.release: could not read the version and epochs:"; cat $@.tmp; rm -f $@.tmp; exit 1; }
 	mv $@.tmp $@
+
+# the mixed-fleet suite's reference: the released build this one must interwork with, built from its tag
+MIXED_REF ?= v0.7.5.3-rc8
+perfcached.ref:
+	sh test/buildref.sh $(MIXED_REF) $@
 
 install-lib: libperfd.a libperfd.so
 	install -D -m 644 lib/perfd.h $(DESTDIR)$(PREFIX)/include/perfd.h

@@ -1,4 +1,5 @@
 # OM2-2: <file> <most lines it may have> - lowered by each extraction
-src/cluster.c 13619
-src/upstream.c 8159
-src/verbs.c 8114
+src/cluster.c 1973
+src/upstream.c 3231
+src/verbs.c 3128
+src/proto.c 1847

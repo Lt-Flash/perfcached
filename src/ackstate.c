@@ -28,6 +28,9 @@ static pthread_mutex_t A_mx = PTHREAD_MUTEX_INITIALIZER;
 static struct cap capv[CLACK_SPACES];
 static unsigned int capn;
 static int cap_valid;
+/* the recovery's: the file loaded was the snapshot's own, captured at load_marker */
+static int load_matched;
+static uint64_t load_marker;
 /* the keepalive's slice - the cluster thread's alone */
 static struct cap slv[CLACK_SPACES];
 static unsigned int sln, slcur;
@@ -123,9 +126,10 @@ int pc_ack_save(const char *dir, uint64_t marker)
 	snprintf(fin, sizeof fin, "%s/" PC_ACK_FILE, dir);
 	fd = open(tmp, O_CREAT | O_TRUNC | O_WRONLY, 0600);
 	if (fd >= 0) {
-		if (write(fd, buf, len) == (ssize_t)len && fdatasync(fd) == 0 &&
-		    close(fd) == 0) {
-			fd = -1;
+		int ok = write(fd, buf, len) == (ssize_t)len && fdatasync(fd) == 0;
+
+		/* a failed close has still released the number: never close it twice */
+		if (close(fd) == 0 && ok) {
 			if (rename(tmp, fin) == 0) {
 				dfd = open(dir, O_RDONLY | O_DIRECTORY);
 				if (dfd >= 0 && fsync(dfd) == 0)
@@ -134,8 +138,6 @@ int pc_ack_save(const char *dir, uint64_t marker)
 					close(dfd);
 			}
 		}
-		if (fd >= 0)
-			close(fd);
 		if (rc)
 			unlink(tmp);
 	}
@@ -185,9 +187,37 @@ int pc_ack_load(const char *dir, uint64_t marker)
 		if (clack_restore(A, r64(buf + off), r32(buf + off + 8),
 		        r64(buf + off + 12)) == CLACK_NEW)
 			done++;
+	load_matched = 1;
+	load_marker = marker;
 	pthread_mutex_unlock(&A_mx);
 	free(buf);
 	return (int)done;
+}
+
+int pc_ack_replayed(uint64_t oid, uint32_t incarn, uint64_t seq,
+		uint64_t recseq)
+{
+	int rc;
+
+	if (!A)
+		return CLACK_FULL;
+	pthread_mutex_lock(&A_mx);
+	/* under the file's marker every space then held is in the file: one missing from
+	 * it was dropped before the capture, and its old records may not bring it back */
+	if (load_matched && recseq <= load_marker && !clack_known(A, oid, incarn))
+		rc = PC_ACK_GONE;
+	else
+		rc = clack_applied(A, oid, incarn, seq, 0);
+	pthread_mutex_unlock(&A_mx);
+	return rc;
+}
+
+void pc_ack_replay_done(void)
+{
+	pthread_mutex_lock(&A_mx);
+	load_matched = 0;
+	load_marker = 0;
+	pthread_mutex_unlock(&A_mx);
 }
 
 static int slice_cb(uint64_t oid, uint32_t incarn, uint64_t mark,
@@ -330,6 +360,27 @@ int pc_ack_fleet_report(uint64_t member, uint64_t oid, uint32_t sincarn,
 	return rc;
 }
 
+void pc_ack_fleet_beat(uint64_t member, unsigned int nspaces)
+{
+	if (!F)
+		return;
+	pthread_mutex_lock(&A_mx);
+	clackf_beat(F, member, nspaces);
+	pthread_mutex_unlock(&A_mx);
+}
+
+int pc_ack_fleet_rotated(uint64_t member, unsigned int slice)
+{
+	int rc;
+
+	if (!F)
+		return 0;
+	pthread_mutex_lock(&A_mx);
+	rc = clackf_rotated(F, member, slice);
+	pthread_mutex_unlock(&A_mx);
+	return rc;
+}
+
 void pc_ack_fleet_clear(uint64_t member)
 {
 	if (!F)
@@ -376,7 +427,7 @@ uint64_t pc_ack_fleet_max(uint64_t oid, uint32_t sincarn,
 
 int pc_ack_fleet_stuck(uint64_t oid, uint32_t sincarn, const uint64_t *members,
 		int n, uint64_t head, long long also, long long now,
-		long long still_ms, struct clackf_stuck *out, int max)
+		long long still_ms, long long grace_ms, struct clackf_stuck *out, int max)
 {
 	int k;
 
@@ -384,7 +435,7 @@ int pc_ack_fleet_stuck(uint64_t oid, uint32_t sincarn, const uint64_t *members,
 		return 0;
 	pthread_mutex_lock(&A_mx);
 	k = clackf_stuck(F, oid, sincarn, members, n, head, also, now,
-		still_ms, out, max);
+		still_ms, grace_ms, out, max);
 	pthread_mutex_unlock(&A_mx);
 	return k;
 }
@@ -564,5 +615,14 @@ void pc_ack_get_stats(struct clack_stats *st)
 		return;
 	pthread_mutex_lock(&A_mx);
 	clack_get_stats(A, st);
+	pthread_mutex_unlock(&A_mx);
+}
+
+void pc_ack_drop(uint64_t oid, uint32_t incarn)
+{
+	if (!A)
+		return;
+	pthread_mutex_lock(&A_mx);
+	clack_drop(A, oid, incarn);
 	pthread_mutex_unlock(&A_mx);
 }

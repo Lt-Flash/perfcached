@@ -69,10 +69,24 @@ int main(void)
 			"{\"name\":\"b\",\"entries\":7,\"t\":[1,{\"entries\":9}]}],"
 			"\"cluster\":{\"peers_up\":2},\"negative\":{\"entries\":40}}";
 
-		CHK(jcollections(st, NULL) == 12, "A1 5 + 7 from the two collections (got %lld)",
-			jcollections(st, NULL));
-		CHK(jcollections("{\"collections\":[]}", NULL) == 0, "A2 no collection: 0");
-		CHK(jcollections("{\"state\":\"ready\"}", NULL) == 0, "A3 no collections key: 0");
+		CHK(jcollections(st, NULL, 0) == 12, "A1 5 + 7 from the two collections (got %lld)",
+			jcollections(st, NULL, 0));
+		CHK(jcollections("{\"collections\":[]}", NULL, 0) == 0, "A2 no collection: 0");
+		CHK(jcollections("{\"state\":\"ready\"}", NULL, 0) == 0, "A3 no collections key: 0");
+	}
+	{
+		/* 0.7.5.5 counts a read-through collection's copies in its entries: the gate takes them
+		 * out again (they come back as read, not at a restart); an older build's entries are records */
+		static const char rt[] = "{\"collections\":[{\"name\":\"r\",\"entries\":58,"
+			"\"upstream\":{\"shadow_entries\":48,\"upstreams\":[{\"shadow_entries\":48}]}},"
+			"{\"name\":\"p\",\"entries\":5}]}";
+
+		CHK(jcollections(rt, NULL, 1) == 15, "A4 0.7.5.5: 58 - 48 copies + 5 = 15 records (got %lld)",
+			jcollections(rt, NULL, 1));
+		CHK(jcollections(rt, NULL, 0) == 63, "A5 an older build: entries as they are, 63");
+		CHK(ver_counts_copies("0.7.5.5") && ver_counts_copies("0.7.6") && ver_counts_copies("0.8.0.1") &&
+			!ver_counts_copies("0.7.5.4") && !ver_counts_copies("0.7.5") && !ver_counts_copies("0.7.4.9") &&
+			!ver_counts_copies(""), "A6 0.7.5.5, 0.7.6 and 0.8.0.1 count copies; 0.7.5.4, 0.7.5, 0.7.4.9 and none do not");
 	}
 
 	printf("--- A'. shard: one peer's count moves, only the fleet's sum must hold\n");
@@ -85,10 +99,10 @@ int main(void)
 		char why[512];
 		int sh = 0;
 
-		jcollections("{\"collections\":[{\"name\":\"a\",\"mode\":\"shard\",\"entries\":3}]}", &sh);
+		jcollections("{\"collections\":[{\"name\":\"a\",\"mode\":\"shard\",\"entries\":3}]}", &sh, 0);
 		CHK(sh == 1, "A'1 a shard collection is seen");
 		jcollections("{\"collections\":[{\"name\":\"a\",\"mode\":\"eager\",\"entries\":3,"
-			"\"t\":{\"mode\":\"shard\"}}]}", &sh);
+			"\"t\":{\"mode\":\"shard\"}}]}", &sh, 0);
 		CHK(sh == 0, "A'2 eager, and a nested mode is not the collection's");
 		memcpy(a, b, sizeof a);
 		a[0].entries = 1433; a[2].entries = 1318;

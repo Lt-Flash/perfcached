@@ -29,6 +29,12 @@ int clackf_report(struct clackf *f, uint64_t member, uint64_t oid,
 		uint32_t sincarn, uint64_t mark, long long now);
 /* every mark it reported forgotten (a keepalive without the group) */
 void clackf_clear(struct clackf *f, uint64_t member);
+/* a keepalive of its carrying a slice of its marks (@nspaces: how many it holds) was heard */
+void clackf_beat(struct clackf *f, uint64_t member, unsigned int nspaces);
+/* 1 once this incarnation of it has sent twice the beats a full rotation of its marks takes, in
+ * slices of @slice, plus two: a space it does not report by then is one it does not hold (a slice
+ * lost, or the rotation shifted by a space added or dropped, is covered by the second round) */
+int clackf_rotated(const struct clackf *f, uint64_t member, unsigned int slice);
 /* the member left the fleet: it is not counted any more */
 void clackf_forget(struct clackf *f, uint64_t member);
 /* its keepalive was heard at @now (ms): returns the one before (0: first, or unknown); a long gap with
@@ -54,13 +60,15 @@ int clackf_moved(const struct clackf *f, uint64_t member, uint64_t oid,
  * 0 for none reported */
 uint64_t clackf_max(const struct clackf *f, uint64_t oid, uint32_t sincarn,
 		const uint64_t *members, int n);
-/* members STUCK on the space: below @head, unmoved since @now - @still_ms while another's mark (or
- * @also, the caller's own) moved later; up to @max into @out, longest-still first, returns how many */
+/* members STUCK on the space: below @head and unmoved since @now - @still_ms, counted from when
+ * this call first saw it below @head, while another's mark (or @also, the caller's own) moved
+ * later; up to @max into @out (moved = since when), longest-still first, returns how many.  A member
+ * heard in its current incarnation for less than @grace_ms is catching up after a restart: never stuck */
 struct clackf_stuck { uint64_t member; uint64_t mark; long long moved; };
-int clackf_stuck(const struct clackf *f, uint64_t oid, uint32_t sincarn,
+int clackf_stuck(struct clackf *f, uint64_t oid, uint32_t sincarn,
 		const uint64_t *members, int n, uint64_t head, long long also,
-		long long now, long long still_ms, struct clackf_stuck *out,
-		int max);
+		long long now, long long still_ms, long long grace_ms,
+		struct clackf_stuck *out, int max);
 
 typedef int (*clackf_each_cb)(uint64_t member, uint32_t incarn,
 		uint64_t oid, uint32_t sincarn, uint64_t mark, void *ctx);

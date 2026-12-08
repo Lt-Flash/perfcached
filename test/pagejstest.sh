@@ -1124,10 +1124,10 @@ quiet45 = rate_cell(q, "quiet")
 (ok if "hit rate <span class=s>(30 s)</span>" in page and "hit rate <span class=s>(now)</span>" not in page else bad)(
     "the column says what it is: hit rate (30 s)")
 ctx.execute("Date.now=__d30;")
-# 2. the entries cell: records, then the fetched copies on their own line; 3. a .nofall
+# 2. the entries cell: records and copies (0.7.5.5), how many are copies on their own line; 3. a .nofall
 # companion is named on its parent's read-through line, not a row (unless orphaned)
 rq = json.loads(stats); rq["since"] = {"reset_at": 40404, "s": 100, "win_s": 300}
-pc_ = json.loads(json.dumps(cbase)); pc_["name"] = "rt"; pc_["entries"] = 10; pc_.pop("fleet", None)
+pc_ = json.loads(json.dumps(cbase)); pc_["name"] = "rt"; pc_["entries"] = 58; pc_.pop("fleet", None)
 pc_["upstream"] = {"host": "10.9.9.13", "port": 6379, "tracking": True, "fetches": 5, "absent": 1, "fill_string": 4,
                    "shadow_hits": 3, "negative_hits": 1, "shadow_entries": 48, "errors": 0, "timeouts": 0,
                    "win_fetches": 5, "win_absent": 1, "win_fill_string": 4, "win_shadow_hits": 3, "win_negative_hits": 1}
@@ -1138,9 +1138,9 @@ ctx.execute("__els['cols']&&(__els['cols'].innerHTML=''); __els['metrics']&&(__e
 e9 = ctx.eval("__e"); h9 = ctx.eval("__els['cols']?__els['cols'].innerHTML:''") or ""
 r9 = re.search(r"<tr(?: class=grp)?><td><span class=nm>rt</span>.*?</tr>", h9)
 r9 = r9.group(0) if r9 else ""
-ec = re.search(r"<td class=n title=\"([^\"]*)\">(10)<span class=cpl[^>]*>(\+48 Redis copies here)</span></td>", r9)
-(ok if not e9 and ec and "48 fetched from the upstream on this node" in ec.group(1) else bad)(
-    "entries: the records (10), the fetched copies on their own line ('+48 Redis copies here'), the hover says so (%s; %s)"
+ec = re.search(r"<td class=n title=\"([^\"]*)\">(58)<span class=cpl[^>]*>(of them 48 Redis copies here)</span></td>", r9)
+(ok if not e9 and ec and "of them 48 fetched from the upstream on this node" in ec.group(1) else bad)(
+    "entries: 58 (10 records + 48 copies, counted together since 0.7.5.5), 'of them 48 Redis copies here' below, the hover says so (%s; %s)"
     % (e9 or "clean", ec.groups()[1:] if ec else r9[:400]))
 (ok if "<span class=nm>rt.nofall</span>" not in h9 and "<b>1726</b> keys written here, never read from the upstream again" in h9 else bad)(
     "rt.nofall is no row of its own: its 1,726 markers are on rt's read-through line")
@@ -1148,7 +1148,7 @@ ec = re.search(r"<td class=n title=\"([^\"]*)\">(10)<span class=cpl[^>]*>(\+48 R
 m9 = ctx.eval("__els['metrics']?__els['metrics'].innerHTML:''") or ""
 em = re.search(r"<div class=k>entries</div><div class=v>([^<]*)</div><div class=s>across ([0-9]+) collection", m9)
 (ok if em and em.groups() == ("63", "2") else bad)(
-    "the entries card: 10 + 48 copies + plain.nofall's 5 = 63 across 2 collections - the companion is not one (%s)" % (em.groups() if em else None,))
+    "the entries card: rt's 58 (copies included) + plain.nofall's 5 = 63 across 2 collections - the companion is not one (%s)" % (em.groups() if em else None,))
 # a write-through collection's line says where the writes go
 # and the last 5 min of them; the master's link row says "writes".
 wq = json.loads(stats); wq["since"] = {"reset_at": 50505, "s": 100, "win_s": 300}

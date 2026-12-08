@@ -6,7 +6,8 @@
 #include "clackf.h"
 
 struct fmark { uint64_t oid; uint32_t sincarn; uint64_t mark;
-	long long moved; };                /* when it last changed */
+	long long moved;                   /* when it last changed */
+	long long behind; };               /* first seen below the head since then, 0 none */
 
 struct fmember {
 	uint64_t member;
@@ -14,6 +15,9 @@ struct fmember {
 	unsigned int n, cap;
 	struct fmark *m;
 	long long heard;               /* its last keepalive */
+	long long born;                /* its current incarnation first heard, 0 not yet */
+	unsigned int beats;            /* keepalives with marks heard in this incarnation */
+	unsigned int nspaces;          /* the spaces the last one said it holds */
 };
 
 struct clackf {
@@ -78,6 +82,8 @@ int clackf_member(struct clackf *f, uint64_t member, uint32_t incarn)
 		return 0;
 	m->incarn = incarn;            /* another state: nothing it said holds */
 	m->n = 0;
+	m->born = 0;
+	m->beats = m->nspaces = 0;
 	f->resets++;
 	return 1;
 }
@@ -91,6 +97,8 @@ long long clackf_heard(struct clackf *f, uint64_t member, long long now)
 		return 0;
 	was = m->heard;
 	m->heard = now;
+	if (!m->born)
+		m->born = now;
 	return was;
 }
 
@@ -106,8 +114,10 @@ int clackf_report(struct clackf *f, uint64_t member, uint64_t oid,
 	if ((s = sfind(m, oid, sincarn))) {
 		int down = mark < s->mark;
 
-		if (mark != s->mark)
+		if (mark != s->mark) {
 			s->moved = now;
+			s->behind = 0;
+		}
 		s->mark = mark;
 		f->lowered += (unsigned long long)down;
 		return down;
@@ -128,6 +138,7 @@ int clackf_report(struct clackf *f, uint64_t member, uint64_t oid,
 	m->m[m->n].oid = oid;
 	m->m[m->n].sincarn = sincarn;
 	m->m[m->n].moved = now;
+	m->m[m->n].behind = 0;
 	m->m[m->n++].mark = mark;
 	return 0;
 }
@@ -136,8 +147,32 @@ void clackf_clear(struct clackf *f, uint64_t member)
 {
 	struct fmember *m = mfind(f, member);
 
-	if (m)
+	if (m) {
 		m->n = 0;
+		m->beats = m->nspaces = 0;
+	}
+}
+
+void clackf_beat(struct clackf *f, uint64_t member, unsigned int nspaces)
+{
+	struct fmember *m = mfind(f, member);
+
+	if (!m)
+		return;
+	if (m->beats < 0xffffffffu)
+		m->beats++;
+	m->nspaces = nspaces;
+}
+
+int clackf_rotated(const struct clackf *f, uint64_t member, unsigned int slice)
+{
+	const struct fmember *m = mfind(f, member);
+	unsigned int rot;
+
+	if (!m || !slice)
+		return 0;
+	rot = (m->nspaces + slice - 1) / slice;
+	return m->beats >= 2 * rot + 2;
 }
 
 void clackf_forget(struct clackf *f, uint64_t member)
@@ -247,13 +282,13 @@ uint64_t clackf_max(const struct clackf *f, uint64_t oid, uint32_t sincarn,
 	return hi;
 }
 
-int clackf_stuck(const struct clackf *f, uint64_t oid, uint32_t sincarn,
+int clackf_stuck(struct clackf *f, uint64_t oid, uint32_t sincarn,
 		const uint64_t *members, int n, uint64_t head, long long also,
-		long long now, long long still_ms, struct clackf_stuck *out,
-		int max)
+		long long now, long long still_ms, long long grace_ms,
+		struct clackf_stuck *out, int max)
 {
-	const struct fmark *s;
-	long long latest = also;
+	struct fmark *s;
+	long long latest = also, since;
 	int i, k = 0;
 
 	/* the latest any of them moved: the others' progress */
@@ -267,23 +302,36 @@ int clackf_stuck(const struct clackf *f, uint64_t oid, uint32_t sincarn,
 		const struct fmember *m = mfind(f, members[i]);
 		int j;
 
-		if (!m || !(s = sfind(m, oid, sincarn)) || s->mark >= head ||
-		    !s->moved || s->moved > now - still_ms || latest <= s->moved)
+		if (!m || !(s = sfind(m, oid, sincarn)))
+			continue;
+		if (grace_ms > 0 && (!m->born || now - m->born < grace_ms)) {
+			s->behind = 0;             /* its catching-up does not count */
+			continue;
+		}
+		if (s->mark >= head) {
+			s->behind = 0;
+			continue;
+		}
+		/* the clock runs from when it fell behind: a quiet space's last move may be long past */
+		if (!s->behind)
+			s->behind = now;
+		since = s->behind > s->moved ? s->behind : s->moved;
+		if (!s->moved || since > now - still_ms || latest <= s->moved)
 			continue;
 		/* kept in order, the longest-still first; a full list keeps
 		 * only one stiller than its last */
 		j = k < max ? k : max;
 		k++;
 		if (j == max) {
-			if (max <= 0 || out[max - 1].moved <= s->moved)
+			if (max <= 0 || out[max - 1].moved <= since)
 				continue;
 			j = max - 1;
 		}
-		for (; j > 0 && out[j - 1].moved > s->moved; j--)
+		for (; j > 0 && out[j - 1].moved > since; j--)
 			out[j] = out[j - 1];
 		out[j].member = members[i];
 		out[j].mark = s->mark;
-		out[j].moved = s->moved;
+		out[j].moved = since;
 	}
 	return k;
 }

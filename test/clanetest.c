@@ -125,7 +125,8 @@ static int state_after(int pt, int ms)
 }
 
 /* the fd in this process whose local port is @lp and peer port @rp; -1 if none */
-static int fd_by_ports(int lp, int rp)
+/* addresses too: the test's own lane from 127.0.0.2 can draw the lane port as its source */
+static int fd_by_ends(int lh, int lp, int rh, int rp)
 {
 	struct sockaddr_in l, r;
 	socklen_t ll, rl;
@@ -136,7 +137,8 @@ static int fd_by_ports(int lp, int rp)
 		rl = sizeof r;
 		if (getsockname(fd, (struct sockaddr *)&l, &ll) == 0 && l.sin_family == AF_INET &&
 		    getpeername(fd, (struct sockaddr *)&r, &rl) == 0 &&
-		    ntohs(l.sin_port) == lp && ntohs(r.sin_port) == rp)
+		    l.sin_addr.s_addr == htonl(0x7f000000u | (unsigned)lh) && ntohs(l.sin_port) == lp &&
+		    r.sin_addr.s_addr == htonl(0x7f000000u | (unsigned)rh) && ntohs(r.sin_port) == rp)
 			return fd;
 	}
 	return -1;
@@ -290,11 +292,11 @@ int main(void)
 			acc = state_after(lpt, 3000) == CLANE_TCP_UP ?
 				accept(live, (struct sockaddr *)&pa, &pl) : -1;
 		}
-		CHK(acc >= 0 && dead_peer_bounded(fd_by_ports(ntohs(pa.sin_port), lpt)),
+		CHK(acc >= 0 && dead_peer_bounded(fd_by_ends(1, ntohs(pa.sin_port), 1, lpt)),
 			"F: the outbound lane socket - keepalive and a user timeout of seconds");
 		pl = sizeof pa;
 		CHK(lane >= 0 && getsockname(lane, (struct sockaddr *)&pa, &pl) == 0 &&
-			dead_peer_bounded(fd_by_ports(port, ntohs(pa.sin_port))),
+			dead_peer_bounded(fd_by_ends(1, port, 2, ntohs(pa.sin_port))),
 			"F: the inbound lane socket - keepalive and a user timeout of seconds");
 	}
 
@@ -304,7 +306,7 @@ int main(void)
 		struct sockaddr_in cs;
 		socklen_t cl = sizeof cs;
 		int closed = socket(AF_INET, SOCK_STREAM, 0), queued = 0, again = -1, k;
-		unsigned long long stale0 = figs().dropped_stale, c1, c2;
+		unsigned long long stale0 = figs().dropped_stale, cf0 = figs().connect_fail, c1, c2;
 		unsigned char fr[32];
 		pc_addr to;
 
@@ -327,6 +329,9 @@ int main(void)
 			queued, figs().dropped_stale - stale0);
 		CHK(n && c2 == c1, "G: and with nothing left for them, no more connects (%llu in 6 s)",
 			c2 - c1);
+		CHK(n && figs().connect_fail - cf0 >= (unsigned long long)queued,
+			"G: each refused connect is counted as a connect failure (%llu for %d peers)",
+			figs().connect_fail - cf0, queued);
 		if (n) {
 			pc_addr_from_v4(&to, htonl(0x7f020001u), ntohs(cs.sin_port));
 			again = clane_send(&to, fr, sizeof fr);

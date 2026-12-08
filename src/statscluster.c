@@ -445,6 +445,37 @@ void stats_tree_cluster(struct pc_tw *out)
 		pc_tw_i64(out, cs.master_id);
 		pc_tw_key(out, "peers_up");
 		pc_tw_i64(out, cs.peers_up);
+		/* the peers refused at the door in the last minute; a master among them = a split fleet */
+		{
+			struct pc_refused_peer rv[PC_REFUSED_MAX];
+			int rn = pc_cluster_refused(rv, PC_REFUSED_MAX, 60000), j;
+
+			pc_tw_key(out, "refused");
+			pc_tw_arr(out);
+			for (j = 0; j < rn; j++) {
+				char d[20];
+
+				pc_tw_map(out);
+				pc_tw_key(out, "addr");
+				pc_tw_str(out, rv[j].addr);
+				pc_tw_key(out, "master");
+				pc_tw_bool(out, rv[j].master);
+				pc_tw_key(out, "for_s");
+				pc_tw_i64(out, rv[j].since_ms / 1000);
+				pc_tw_key(out, "ago_s");
+				pc_tw_i64(out, rv[j].last_ms / 1000);
+				pc_tw_key(out, "theirs");
+				snprintf(d, sizeof d, "%016llx", (unsigned long long)rv[j].theirs);
+				pc_tw_str(out, d);
+				pc_tw_key(out, "ours");
+				snprintf(d, sizeof d, "%016llx", (unsigned long long)rv[j].ours);
+				pc_tw_str(out, d);
+				pc_tw_key(out, "frames");
+				pc_tw_i64(out, (long long)rv[j].frames);
+				pc_tw_end(out);
+			}
+			pc_tw_end(out);
+		}
 		pc_tw_key(out, "replicas_short");
 		pc_tw_i64(out, cs.replicas_short);
 		/* a master change is the event most worth dating */
@@ -655,6 +686,9 @@ void stats_tree_cluster(struct pc_tw *out)
 			pc_tw_i64(out, (long long)ak.far);
 			pc_tw_key(out, "full");
 			pc_tw_i64(out, (long long)ak.full);
+			/* spaces of runs that are over, forgotten whole */
+			pc_tw_key(out, "dropped");
+			pc_tw_i64(out, (long long)ak.dropped);
 			/* the holes asked for, and the asks answered here */
 			pc_tw_key(out, "gap_asked");
 			pc_tw_i64(out, (long long)cs.gap_asked);
@@ -883,6 +917,22 @@ void stats_tree_cluster(struct pc_tw *out)
 		pc_tw_key(out, "walks");
 		pc_tw_i64(out, (long long)px.sweep_gate_walks);
 		pc_tw_end(out);
+		/* the diff toward members back from their WAL */
+		pc_tw_key(out, "diff_sync");
+		pc_tw_map(out);
+		pc_tw_key(out, "armed");
+		pc_tw_i64(out, (long long)px.dsync_armed);
+		pc_tw_key(out, "rounds");
+		pc_tw_i64(out, (long long)px.dsync_rounds);
+		pc_tw_key(out, "slots");
+		pc_tw_i64(out, (long long)px.dsync_slots);
+		pc_tw_key(out, "done");
+		pc_tw_i64(out, (long long)px.dsync_done);
+		pc_tw_key(out, "stopped");
+		pc_tw_i64(out, (long long)px.dsync_stopped);
+		pc_tw_key(out, "off");
+		pc_tw_i64(out, (long long)px.dsync_off);
+		pc_tw_end(out);
 		pc_tw_key(out, "spread_gap_repaired");
 		pc_tw_i64(out, (long long)px.spread_gap_repaired);
 		/* fwd_fails: forwards that could not be sent */
@@ -970,6 +1020,7 @@ void stats_tree_cluster(struct pc_tw *out)
 			pc_tw_key(out, "pend_used");
 			pc_tw_i64(out, (long long)cs.pend_used);
 			pc_tw_ctr(out, "cluster.pend_exhausted", "pend_exhausted", (unsigned long long)(cs.pend_exhausted));
+			pc_tw_ctr(out, "cluster.pend_cq_dropped", "pend_cq_dropped", (unsigned long long)(cs.pend_cq_dropped));
 			/* the other two refusal causes, split so "forward
 			 * failed" does not point at a healthy network */
 			pc_tw_ctr(out, "cluster.fwd_no_route", "fwd_no_route", (unsigned long long)(cs.fwd_no_route));

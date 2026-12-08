@@ -101,6 +101,7 @@ pcache_htable_t *pc_store_resize_shadow(pcache_htable_t *ht);
  * table's bucket lock), then the other: returns the first, *@second the other or NULL */
 pcache_htable_t *pc_store_del_order(pcache_htable_t *ht, pcache_htable_t **second);
 void pc_store_test_del_pause(const str *key);
+void pc_store_test_set_pause(const str *key);
 /* pcache_ht_scan_ex for a CLIENT cursor that survives a resize: a swap restarts the walk (SCAN may
  * repeat, never skip) and a draining resize walks the old table first.  0 = start / complete */
 int pc_store_scan(pcache_htable_t *ht, unsigned int *cursor,
@@ -163,6 +164,8 @@ pcache_htable_t *pc_store_ht(int i);
  * (or NULL), held so until pc_store_walk_end - the old one is walked first */
 void pc_store_walk_begin(int i, pcache_htable_t **live, pcache_htable_t **old);
 void pc_store_walk_end(void);
+/* the old table a swapped resize of @ht still drains, or NULL; valid inside a quiescent turn */
+pcache_htable_t *pc_store_draining(pcache_htable_t *ht);
 int pc_store_slot_of(pcache_htable_t *ht);
 /* key + value bytes a collection holds, from a walk the maintenance thread repeats; *age_s =
  * seconds since it was taken, (unsigned)-1 before the first walk */

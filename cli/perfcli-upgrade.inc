@@ -98,10 +98,26 @@ static const char *jobj(const char *res, const char *key)   /* "key":{ ... */
 	return *p == '{' ? p : NULL;
 }
 
+/* does a build of @ver count its read-through copies in a collection's "entries" (0.7.5.5 on) */
+static int ver_counts_copies(const char *ver)
+{
+	int v[4] = { 0, 0, 0, 0 }, k;
+	static const int from[4] = { 0, 7, 5, 5 };
+
+	if (sscanf(ver, "%d.%d.%d.%d", &v[0], &v[1], &v[2], &v[3]) < 3)
+		return 0;
+	for (k = 0; k < 4; k++)
+		if (v[k] != from[k])
+			return v[k] > from[k];
+	return 1;
+}
+
 /* the records a node holds: the top-level "entries" of each object in its stats' "collections",
  * summed - not every "entries" in the text, which mixes in the fleet's and the negative cache's;
+ * less the read-through copies when @copies_in (0.7.5.5 on counts them in entries): those come
+ * back as they are read, not at a restart, so they are no measure of what a restart kept;
  * @shard (may be NULL) is set when one of them is in shard mode */
-static long long jcollections(const char *res, int *shard)
+static long long jcollections(const char *res, int *shard, int copies_in)
 {
 	static const char pat[] = "\"collections\":[";
 	const char *p = res ? strstr(res, pat) : NULL;
@@ -125,6 +141,12 @@ static long long jcollections(const char *res, int *shard)
 
 				if (e)
 					sum += strtoll(e, NULL, 10);
+				e = copies_in ? jtop(p, "upstream") : NULL;
+				while (e && *e == ' ')
+					e++;
+				e = e && *e == '{' ? jtop(e, "shadow_entries") : NULL;
+				if (e)
+					sum -= strtoll(e, NULL, 10);
 				e = jtop(p, "mode");
 				if (shard && e && !strncmp(e, "\"shard\"", 7))
 					*shard = 1;
@@ -251,7 +273,7 @@ static int unode_read(struct unode *n)
 			n->ecommit = n->emin = n->emax = 0;
 		}
 	}
-	n->entries = jcollections(r, &n->shard);
+	n->entries = jcollections(r, &n->shard, ver_counts_copies(n->ver));
 	n->reach = 1;
 	perfd_free_value(r);
 	perfd_free(h);
@@ -861,7 +883,7 @@ static int uroll(struct uplan *pl, int resume)
 		struct unode *u = NULL, cur;
 		char from[sizeof cur.ver];
 		long long old_pid;
-		int rc, is_gated, nsw;
+		int rc, is_gated, nsw, owned;
 		struct uswitch sw[UP_MAX_NODES];
 		const struct uswitch *was;
 
@@ -904,12 +926,19 @@ static int uroll(struct uplan *pl, int resume)
 		memcpy(from, u->ver, sizeof from);
 		nsw = ujournal_switched(pl, sw, UP_MAX_NODES);
 		was = uswitch_find(sw, nsw, u->node);
-		if (was && was->open && was->pid != u->pid && !strcmp(u->ver, pl->version)) {
-			/* switched by an earlier run that stopped before its gate: on to the gates */
-			ujournal_line(pl, "node=%d addr=%s:%d event=switched-before version=%s pid=%lld "
-				"(pid %lld at the journal's switch) - not switched again", u->node, u->addr,
-				u->port, u->ver, u->pid, was->pid);
-			snprintf(from, sizeof from, "%s", was->from);
+		owned = was && was->open && was->pid != u->pid;
+		if (!strcmp(u->ver, pl->version) && (owned || !pl->switch_cmd[0])) {
+			/* already on the target: the helper would answer "already running" and the
+			 * restart waited for would never come; on to the gates (a hook decides itself) */
+			if (owned)
+				ujournal_line(pl, "node=%d addr=%s:%d event=switched-before version=%s "
+					"pid=%lld (pid %lld at the journal's switch) - not switched again",
+					u->node, u->addr, u->port, u->ver, u->pid, was->pid);
+			else
+				ujournal_line(pl, "node=%d addr=%s:%d event=on-target version=%s pid=%lld "
+					"- not switched by this roll, not switched again", u->node, u->addr,
+					u->port, u->ver, u->pid);
+			snprintf(from, sizeof from, "%s", owned ? was->from : "");
 			old_pid = -1;
 			goto gates;
 		}
@@ -944,9 +973,12 @@ gates:
 		if (rc != 0) {
 			ujournal_line(pl, "node=%d addr=%s:%d event=failed reason=%s", u->node,
 				u->addr, u->port, rc == -1 ? "not-up-in-time" : "not-ready-in-time");
+			if (!from[0])
+				ujournal_line(pl, "stop reason=node-%d-on-target-not-switched-here - "
+					"nothing reverted; see it", u->node);
 			/* still on the build it ran: the switch did not take (refused, or undone by the
 			 * helper), and a revert would go to the build before that one */
-			if (rc == -1 && u->reach && !strcmp(u->ver, from))
+			else if (rc == -1 && u->reach && !strcmp(u->ver, from))
 				ujournal_line(pl, "stop reason=node-%d-not-switched - it runs %s (pid %lld), "
 					"nothing reverted; see its upgrade_status", u->node, u->ver, u->pid);
 			/* revert THAT node, verify the old build, stop */
@@ -973,7 +1005,10 @@ gates:
 			if (lost) {
 				ujournal_line(pl, "node=%d addr=%s:%d event=failed reason=peers-lost-records",
 					u->node, u->addr, u->port);
-				if (urevert_ready(pl, u) == 0) {
+				if (!from[0])
+					ujournal_line(pl, "stop reason=node-%d-on-target-not-switched-here - "
+						"nothing reverted; see it", u->node);
+				else if (urevert_ready(pl, u) == 0) {
 					if (urevert_node(pl, u, peers) == 0)
 						ujournal_line(pl, "stop reason=node-%d-reverted after the gate",
 							u->node);
