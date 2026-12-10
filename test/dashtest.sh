@@ -183,6 +183,9 @@ BV=$("$BIN" -V | head -1 | awk '{print $2}')      # the version this tree builds
 	bad "/fleet collections after a write-through: $(jq1 "$D/body" "[[(c['name'], c['entries']) for c in m['collections']] for m in d['members']]")"
 # the through copies each member holds (wt has an upstream: its shadow_entries)
 [ "$(jq1 "$D/body" "all(isinstance([c for c in m['collections'] if c['name']=='wt'][0].get('copies'), int) for m in d['members'] if m['state']=='connected')")" = True ] && ok "/fleet: the through copies held per member (wt.copies)" || bad "/fleet copies: $(jq1 "$D/body" "[[c for c in m['collections'] if c['name']=='wt'] for m in d['members']]")"
+# each member's own peers_up, not its lane's (multicast with no lane_port: the lane's reads 0) - PROD 12-11: every
+# dashboard said "node N sees 0 of its 2 peers" for every node of a healthy fleet
+[ "$(jq1 "$D/body" "sorted(m['peers_up'] for m in d['members'] if m['state']=='connected')")" = "[1, 1]" ] && ok "/fleet: each member sees its 1 peer (the cluster's peers_up, not the lane's)" || bad "/fleet peers_up: $(jq1 "$D/body" "[(m['node'], m['peers_up']) for m in d['members']]")"
 req GET /members
 [ "$(jq1 "$D/body" "len(d['members'])")" = 2 ] && ok "/members has two entries" || bad "/members: $(head -c 300 "$D/body")"
 SELF1=$(jq1 "$D/body" "[m['node'] for m in d['members'] if m.get('self')][0]")
@@ -429,21 +432,39 @@ else
 	echo "  ..   4c. SKIPPED: this libmicrohttpd has no TLS ($("$DASH" -V))"
 fi
 
-echo "--- 5. a member gone, the tool stopped"
+echo "--- 5. a member restarted, a member gone, the tool stopped"
+# a restart is pushed to every other member's clients as a member that joined: the tool's per-member
+# handles learned the fleet from it, and the next dead link moved a handle to another member, whose
+# figures then stood in the gone member's row (PROD 12-11: every row read one node's version)
 kill -9 $PB 2>/dev/null; wait $PB 2>/dev/null; PB=
+start 2 B
 i=0
-while [ $i -lt 40 ]; do
-	req GET "/stats?node=$OTHER"
-	[ "$ST" = 502 ] && break
+while [ $i -lt 300 ] && { [ "$(st 1 $TCP1)" != "ready 1" ] || [ "$(st 2 $TCP2)" != "ready 1" ]; }; do
+	sleep 0.1; i=$((i+1))
+done
+i=0
+while [ $i -lt 80 ]; do
+	req GET /fleet
+	[ "$ST" = 200 ] && [ "$(jq1 "$D/body" "len([m for m in d['members'] if m['state']=='connected'])")" = 2 ] && break
 	sleep 0.25; i=$((i+1))
 done
-[ "$ST" = 502 ] && ok "the gone member is 502: $(jq1 "$D/body" "d['error']" | cut -c1-70)" || bad "gone member: $ST"
+[ "$ST" = 200 ] && ok "the restarted member is connected again" || bad "after the restart: $ST $(head -c 200 "$D/body")"
+kill -9 $PA 2>/dev/null; wait $PA 2>/dev/null; PA=
+i=0 MOVED=
+while [ $i -lt 40 ]; do
+	req GET "/members?node=$N1"
+	[ "$ST" = 502 ] && break
+	[ "$ST" = 200 ] && MOVED=$(jq1 "$D/body" "[m['node'] for m in d['members'] if m.get('self')][0]")
+	sleep 0.25; i=$((i+1))
+done
+[ "$ST" = 502 ] && [ -z "$MOVED" -o "$MOVED" = "$N1" ] && ok "the gone member is 502, never answered by another: $(jq1 "$D/body" "d['error']" | cut -c1-60)" ||
+	bad "gone member node $N1: $ST, answered by node ${MOVED:-?}"
 req GET /stats
 [ "$ST" = 200 ] && ok "the other member still answers" || bad "survivor $ST"
 req GET /health
 [ "$ST" = 200 ] && [ "$(jq1 "$D/body" "d['connected']")" = 1 ] && ok "/health 200 with one member connected" || bad "/health after one member gone: $ST $(cat "$D/body")"
 # no member at all -> 503, what a load balancer's check needs
-kill -9 $PA 2>/dev/null; wait $PA 2>/dev/null; PA=
+kill -9 $PB 2>/dev/null; wait $PB 2>/dev/null; PB=
 i=0
 while [ $i -lt 40 ]; do
 	req GET /health

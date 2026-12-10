@@ -302,6 +302,10 @@ static perfd_t *dial_io(const char *host, int port, char *err, size_t ecap,
 	po.io_timeout_ms = io_ms;
 	po.spares = PERFD_SPARES_NONE;   /* this node's trees, nobody else's */
 	po.policy = PERFD_POLICY_FAILOVER;
+	/* and only this node's: a bare handle still learns the fleet from membership pushes
+	 * (a member that restarted is one), and a dead link moved it to another member, whose
+	 * figures then stood in this member's row */
+	po.pin = 1;
 	if (CF.secret[0])
 		po.secrets = SECRETS;
 	po.name = CONN_NAME;
@@ -758,6 +762,37 @@ static void sb_jstr(struct sb *b, const char *s)
 
 /* the value of "key" in a flat JSON body: a string (unescaped into @out) or a number; 1 found,
  * 0 absent, -1 malformed - bodies are three keys deep at most, so no full parser */
+/* where @key stands as a member of the object that opens at the first '{' of @at itself, not
+ * of an object nested in it: the cluster tree's "lane" has its own peers_up (0 with no lane),
+ * which a plain search found first, so every node read as seeing none of its peers; NULL if absent */
+static const char *jtop(const char *at, const char *key)
+{
+	size_t kl = strlen(key);
+	int depth = 0, str = 0;
+	const char *p = strchr(at, '{');
+
+	for (; p && *p; p++) {
+		if (str) {
+			if (*p == '\\' && p[1])
+				p++;
+			else if (*p == '"')
+				str = 0;
+			continue;
+		}
+		if (*p == '{' || *p == '[')
+			depth++;
+		else if (*p == '}' || *p == ']') {
+			if (--depth == 0)
+				return NULL;
+		} else if (*p == '"') {
+			if (depth == 1 && !strncmp(p + 1, key, kl) && p[1 + kl] == '"')
+				return p;
+			str = 1;
+		}
+	}
+	return NULL;
+}
+
 static int jget(const char *body, const char *key, char *out, size_t cap)
 {
 	char pat[80];
@@ -1327,13 +1362,17 @@ static MHD_RESULT route_fleet(struct MHD_Connection *c)
 			/* the node's own view of the fleet: two masters, or members following
 			 * different ones, is a split the page shows in red */
 			{
-				const char *cl = strstr(st, "\"cluster\":"), *rf, *re, *x;
+				const char *cl = strstr(st, "\"cluster\":"), *rf, *re, *x, *k;
 
 				if (cl) {
-					jget(cl, "role", role, sizeof role);
-					jget(cl, "master", mst, sizeof mst);
-					jget(cl, "peers_up", pup, sizeof pup);
-					if ((rf = strstr(cl, "\"refused\":")) && (re = strchr(rf, ']')))
+					/* the cluster object's own keys - nested trees carry some of the same names */
+					if ((k = jtop(cl + 10, "role")))
+						jget(k, "role", role, sizeof role);
+					if ((k = jtop(cl + 10, "master")))
+						jget(k, "master", mst, sizeof mst);
+					if ((k = jtop(cl + 10, "peers_up")))
+						jget(k, "peers_up", pup, sizeof pup);
+					if ((rf = jtop(cl + 10, "refused")) && (re = strchr(rf, ']')))
 						for (x = rf; (x = strstr(x + 1, "\"addr\"")) && x < re; ) {
 							const char *mm = strstr(x, "\"master\":");
 

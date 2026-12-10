@@ -85,7 +85,7 @@ field left 0 takes its default.
 | `io_timeout_ms` | 5000 | each send and receive |
 | `call_timeout_ms` | 4 x `io_timeout_ms` (-1 none) | one blocking call's whole reply: a reply that trickles in, or notifications arriving on a subscribed handle, cannot hold a call longer; past it the link is given up as a lost reply (`PERFD_E_TRANSPORT`): on a fleet handle a read is tried on another member, a write is not sent again (0.7.6.3) |
 | `policy` | `PERFD_POLICY_FAILOVER` | where the handle works: `FAILOVER` stays where it connected; `ROUND_ROBIN` (random start per client), `LEAST_CONN` (most free arena) and `WEIGHTED` (random by free bytes) spread, and move one handle in N to a member that comes up, at its next call |
-| `spares` | 0 = one standby per other member (at most 8) | standby connections; `PERFD_SPARES_NONE` = a bare handle that learns no fleet |
+| `spares` | 0 = one standby per other member (at most 8) | standby connections; `PERFD_SPARES_NONE` = no standbys and no member list at connect (pushes still teach it the fleet and a dead link can move it: add `pin` to keep it on its node) |
 | `refresh_ms` | 30000 | how often the member list is learned again |
 | `route_keys` | 0 | 1 = send each request to the node that holds its key (`shard`, `spread`, `store`) |
 | `route_hints` | 0 | 1 = in `proxy` mode, remember which node answered each key |

@@ -467,6 +467,8 @@ const char pc_status_page[] =
 	/* the dashboard's /fleet: every member's collections (FLM), the merged sketches' distinct keys
 	 * (FLD), this node's fleet figure and basis per collection (COLF, COLB), open rows (COLOPEN) */
 	"var FLM=null,FLD=null,COLF={},COLB={},COLOPEN={},SELFTAG=null;\n"
+	/* fleetSplit's verdict per node (FLSB red, FLSW amber) and its words (FLSX), read by drawHal and the cards */
+	"var FLSB={},FLSW={},FLSX=[],FLSR=false;\n"
 	/* a member card's build tag: its own /stats for this node, the dashboard's fleet list for the rest
 	 * (the membership wire carries version and rev only) */
 	"function ntag(d){if(d.self)return SELFTAG;for(var i=0;FLM&&i<FLM.length;i++)if(FLM[i].node===d.node)return FLM[i].build_tag||null;return null;}\n"
@@ -763,6 +765,7 @@ const char pc_status_page[] =
 	"for(i=0;m&&i<m.length;i++){var d=m[i],v=sev(d.state,d.gone_reason||\"\");if(d.self||!v)continue;\n"
 	"if(v===\"red\")w=\"red\";else if(!w)w=\"amber\";\n"
 	"bad.push(\"node \"+d.node+\" \"+(d.state===\"gone\"?\"silent\":d.state));}\n"
+	"if(FLSX.length){if(FLSR)w=\"red\";else if(!w)w=\"amber\";bad=FLSX.concat(bad);}\n"
 	"el.hidden=!bad.length;el.className=\"hal\"+(w?\" \"+w:\"\");\n"
 	"el.textContent=bad.length?\"fleet: \"+(bad.length>3?bad.slice(0,3).join(\", \")+\" +\"+(bad.length-3)+\" more\":bad.join(\", \")):\"\";drawFl(m);}\n"
 	/* the FLEET in the header: members ready of the fleet's size ([cluster] expect, else
@@ -817,7 +820,7 @@ const char pc_status_page[] =
 	"hp=(d.total_mb?Math.round(100*d.free_mb/d.total_mb):null),\n"
 	"tk=hp===null?\"\":(hp<15?\"crit\":hp<35?\"low\":\"\"),\n"
 	"u=TOOL?\"?node=\"+Number(d.node):\"http://\"+esc(d.addr)+\":\"+(d.http||HP)+\"/\";\n"
-	"o+=(d.self?\"<div\":'<a href=\"'+u+'\"')+' class=\"node '+esc(st)+attn+(nw?\" nowit\":lka===\"critical\"?\" linkcrit\":rcn||((old||cdf||lka)&&!attn)?\" attn\":\"\")+(d.self?\" self\":\"\")+\n"
+	"o+=(d.self?\"<div\":'<a href=\"'+u+'\"')+' class=\"node '+esc(st)+attn+(nw?\" nowit\":lka===\"critical\"||FLSB[d.node]?\" linkcrit\":rcn||((old||cdf||lka||FLSW[d.node])&&!attn)?\" attn\":\"\")+(d.self?\" self\":\"\")+\n"
 	"'\" title=\"node '+esc(d.node)+\" — \"+esc(d.addr)+\":\"+esc(d.port)+\" — \"+esc(st)+'\">'+\n"
 	"'<div class=top><span class=id>'+esc(d.node)+'</span><span class=chips>'+\n"
 	"'<span class=\"st '+(st===\"ready\"?\"ready\":st===\"failed\"?\"failed\":st===\"gone\"?(gr===\"silent\"?\"lost\":\"goner\"):\"attn\")+'\">'+(st===\"gone\"?(gr===\"silent\"?\"silent\":gr===\"forgotten\"?\"dropped\":\"left\"):esc(st))+\n"
@@ -1380,11 +1383,14 @@ const char pc_status_page[] =
 	"FLCOPIES={n:ms.length,c:cps};t.innerHTML=h+'</tbody>';w.hidden=false;fleetSplit(ms);if(MEM)drawFleet(MEM);}\n"
 	/* the members' own views compared - over HTTP, so a fleet on unicast or in a cloud is judged
 	 * as one on multicast: two masters, members following different ones, a refused master */
-	"function fleetSplit(ms){var c=ms.filter(function(m){return m.state==='connected'&&m.role;}),bad=[],warn=[],mas=c.filter(function(m){return m.role==='master';}),fol={};\n"
-	"c.forEach(function(m){if(m.master)fol[m.master]=(fol[m.master]||[]).concat(m.node);if(m.refused_master)bad.push('node '+m.node+' refuses a master of this cluster');else if(m.refused)warn.push('node '+m.node+' refuses '+m.refused+' peer(s)');\n"
-	"if(m.peers_up!=null&&m.peers_up<c.length-1)warn.push('node '+m.node+' sees '+m.peers_up+' of its '+(c.length-1)+' peers');});\n"
-	"if(mas.length>1)bad.unshift(mas.length+' masters: nodes '+mas.map(function(m){return m.node;}).join(', '));\n"
-	"else if(Object.keys(fol).length>1)bad.unshift('members follow different masters: '+Object.keys(fol).map(function(k){return 'node '+k+' by '+fol[k].join(', ');}).join('; '));\n"
+	"function fleetSplit(ms){var c=ms.filter(function(m){return m.state==='connected'&&m.role;}),bad=[],warn=[],mas=c.filter(function(m){return m.role==='master';}),fol={},sb={},sw={};\n"
+	"c.forEach(function(m){if(m.master)fol[m.master]=(fol[m.master]||[]).concat(m.node);if(m.refused_master){sb[m.node]=1;bad.push('node '+m.node+' refuses a master of this cluster');}else if(m.refused){sw[m.node]=1;warn.push('node '+m.node+' refuses '+m.refused+' peer(s)');}\n"
+	"if(m.peers_up!=null&&m.peers_up<c.length-1){sw[m.node]=1;warn.push('node '+m.node+' sees '+m.peers_up+' of its '+(c.length-1)+' peers');}});\n"
+	"if(mas.length>1){mas.forEach(function(m){sb[m.node]=1;});bad.unshift(mas.length+' masters: nodes '+mas.map(function(m){return m.node;}).join(', '));}\n"
+	"else if(Object.keys(fol).length>1){c.forEach(function(m){sb[m.node]=1;});bad.unshift('members follow different masters: '+Object.keys(fol).map(function(k){return 'node '+k+' by '+fol[k].join(', ');}).join('; '));}\n"
+	/* what the text says, the header chip and the cards say too: red for a split, amber for a warning (12-11: the
+	 * warning stood under calm cards and a calm header) */
+	"FLSB=sb;FLSW=sw;FLSX=bad.length?bad:warn;FLSR=bad.length>0;\n"
 	"var e=document.getElementById('fleetsplit');e.innerHTML=bad.length?'<p class=err>FLEET SPLIT - '+esc(bad.join('; '))+'</p>':warn.length?'<p style=\"color:var(--warn)\">'+esc(warn.join('; '))+'</p>':'';}\n"
 	"document.getElementById('metrics').addEventListener('click',function(e){var t=e.target;while(t&&t.id!=='clmetric')t=t.parentNode;if(!t)return;\n"
 	"CLOPEN=!CLOPEN;document.getElementById('clpanel').hidden=!CLOPEN;if(CLOPEN)loadClients();});\n"

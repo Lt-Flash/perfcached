@@ -37,7 +37,7 @@ $ redis-cli -p 6380 -a resp-password-example --no-auth-warning GET user:42
 alice
 ```
 
-**Current release: 0.7.5.5** (2026-12-03), with libperfd 0.7.6.3 and
+**Current release: 0.7.5.6** (2026-12-11), with libperfd 0.7.6.3 and
 php-perfcached 0.2.0.  [GUIDE.md](GUIDE.md) shows how to install it,
 build a cluster, take over from Redis, upgrade, back up and watch it,
 with real output.
@@ -171,7 +171,7 @@ to repeat it: [doc/benchmarks.md](doc/benchmarks.md).
   `resp_allow` and `[secrets] resp`, or on TLS.
 - **Upgrading from 0.7.4.x is a whole-fleet stop**: 0.7.5 and later
   speak cluster wire epoch 4 alone and refuse an older node.  Stop
-  every node (`perfcli -E <enable> fleetstop`), install 0.7.5.5, start
+  every node (`perfcli -E <enable> fleetstop`), install 0.7.5.6, start
   them all; the state is kept ([GUIDE.md](GUIDE.md#upgrade)).  Use
   libperfd 0.7.6 or later with it: an older libperfd does not route by
   key against 0.7.5 and later (every request takes a forward hop) and
@@ -222,6 +222,12 @@ works as one.  It
 rolls node by node from any 0.7.5.x; from 0.7.5, 0.7.5.1 or 0.7.5.2,
 0.7.5.3's stricter config check applies (`perfcached -C` first).
 
+**0.7.5.6** fixes the dashboard: its fleet table could show one node's
+figures in every row after a member restarted, and its fleet check read
+every node of a healthy fleet as seeing none of its peers.  The cards a
+fleet warning names now blink.  The daemon is that of 0.7.5.5; it rolls
+node by node from any 0.7.5.x.
+
 Report anything odd as an
 [issue](https://github.com/Lt-Flash/perfcached/issues), with `perfcached
 -V`, the config (secrets removed) and the log around the event.  A
@@ -236,10 +242,10 @@ security problem goes privately, as [SECURITY.md](SECURITY.md) says.
 node only) - they install the same files and replace each other - and
 `perfcached-dashboard` (Debian 13 and 12, Ubuntu 24.04).  On Alpine all
 three come as signed `.apk` files; a release tarball installs under
-`/opt/perfcached-0.7.5.5`.
+`/opt/perfcached-0.7.5.6`.
 
 ```
-sudo apt install ./perfcached_0.7.5.5-1+deb13_amd64.deb
+sudo apt install ./perfcached_0.7.5.6-1+deb13_amd64.deb
 ```
 
 **libperfd** 0.7.6.3: `libperfd0` (the shared library) and
@@ -383,8 +389,8 @@ Every table, its method and how to reproduce it:
 
 ## Upgrading
 
-- **0.7.4.x to 0.7.5.5**: a whole-fleet stop (above).
-- **0.7.5.x to 0.7.5.5**: a rolling restart, as below; no collection
+- **0.7.4.x to 0.7.5.6**: a whole-fleet stop (above).
+- **0.7.5.x to 0.7.5.6**: a rolling restart, as below; no collection
   create, drop or rename while the fleet is mixed.  From 0.7.5, 0.7.5.1
   or 0.7.5.2, check the config with `perfcached -C` first: 0.7.5.3 and
   later refuse some forms older releases took ([ChangeLog](ChangeLog)).
