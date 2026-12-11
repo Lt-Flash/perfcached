@@ -27,7 +27,7 @@ jobs:
   # In the full ladder the startup check is told to refuse it, so the same suites run
   # on the epoll fallback: each release is green on BOTH backends.
   check:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 60
     env:
       PERFCACHED_URING_DENY: ${{ github.event_name == 'workflow_dispatch' && '1' || '' }}
@@ -51,7 +51,7 @@ jobs:
   # shardhandovertest puts a node's WAL on a dm-delay disk (losetup,
   # dmsetup, mount).
   check-fault:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 60
     strategy:
       fail-fast: false
@@ -73,7 +73,7 @@ jobs:
   # job, so the fleet's fixed names cannot collide.
   check-fleet:
     if: github.event_name == 'workflow_dispatch'
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 45
     strategy:
       fail-fast: false
@@ -97,7 +97,7 @@ jobs:
   # router mcastttltest needs (its system service off - the test runs its
   # own router in a namespace)
   check-root:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
@@ -122,7 +122,7 @@ jobs:
 
   # the standalone edition - no cluster code, its own gate
   check-standalone:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 60
     steps:
       - uses: actions/checkout@v4
@@ -152,7 +152,7 @@ jobs:
 
   # php8.3-perfcached built and proven in throwaway Debian 13 containers
   phpdeb:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@v4
@@ -161,7 +161,7 @@ jobs:
 
   alpine:
     if: github.event_name == 'workflow_dispatch'
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 60
     steps:
       - uses: actions/checkout@v4
@@ -172,7 +172,7 @@ jobs:
   # per group as check above (`make check-asan` still runs them all).
   check-asan:
     if: github.event_name == 'workflow_dispatch'
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 60
     strategy:
       fail-fast: false
@@ -188,7 +188,7 @@ jobs:
   # GATING since the 2026-09-01 triage took the baseline to ZERO: a
   # red tidy job now means a real finding, so it is allowed to gate.
   clang-tidy:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@v4

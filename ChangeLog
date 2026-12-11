@@ -1,3 +1,37 @@
+========================== Release 0.7.5.6 =============================
+
+2026-12-11  Yury Kirsanov
+        * [upgrade] 0.7.5.x to 0.7.5.6 is a rolling restart: members
+          first, the master last, one node at a time, each once its
+          stats.cluster.restart.safe says so.  The daemon is that of
+          0.7.5.5; the fixes are in the dashboard and its page.
+          libperfd stays 0.7.6.3.
+        * [dashboard] The fleet table could show one node's version,
+          rev and entries in every row.  A member that restarted is
+          pushed to the other members' clients as one that joined, so
+          the dashboard's per-member handles learned the fleet, and the
+          next dead link (that member's own restart) moved its handle
+          to another member, which then answered for it until the
+          dashboard restarted.  Each handle now stays on its own node
+          (opts.pin): a gone member is shown gone, and its row comes
+          back with its own figures once it answers again.
+        * [dashboard] Every node of a healthy fleet read "node N sees 0
+          of its 2 peers": the fleet check took the peers_up of the
+          node's cluster lane (0 without one) for the node's own.  The
+          cluster's own role, master, peers_up and refused peers are
+          read now.
+        * [dashboard] A fleet warning or split stood as text under calm
+          cards: the cards it names now blink, amber for a warning (a
+          node that sees fewer peers or refuses one) and red for a split
+          (two masters, members following different masters, a refused
+          master), and the header's fleet chip says so.  The text itself
+          does not blink.
+        * [libperfd] The header and lib/README said PERFD_SPARES_NONE
+          learns no fleet; it asks for no member list at connect, but
+          membership pushes still teach it one and a dead link can move
+          it.  opts.pin keeps a handle on its node.  Documentation
+          only; no behaviour change.
+
 ========================== Release 0.7.5.5 =============================
 
 2026-12-03  Yury Kirsanov

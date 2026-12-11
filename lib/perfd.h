@@ -50,8 +50,11 @@ enum perfd_policy {
 	PERFD_POLICY_WEIGHTED          /* random, weighted by free bytes */
 };
 
-#define PERFD_SPARES_NONE (-2)         /* opts.spares: no standbys, no
-                                        * fleet learned - the bare handle */
+#define PERFD_SPARES_NONE (-2)         /* opts.spares: no standbys and no
+                                        * member list asked for at connect - the bare
+                                        * handle.  Membership pushes still teach it the
+                                        * fleet, and a dead link moves it to a member it
+                                        * learned; set opts.pin to keep it on its node */
 
 /* the options carry their own size so a shared libperfd can be replaced under an older program:
  * set it with PERFD_OPTS_INIT; 0 = this header's layout (a static caller only) */
