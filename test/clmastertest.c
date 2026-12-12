@@ -289,6 +289,23 @@ int main(void)
 	C.map.backup_id = 2;
 	handle_handover(m, sizeof m, &master);
 	CHK(C.role == PC_ROLE_MEMBER, "not this node's standby map: ignored");
+	/* S537: a lossy master's broadcast of the map naming this standby is lost, its sync got
+	 * through - the acked map counts, unless a later broadcast at that term names another */
+	C.held_term = 77;
+	C.held_seq = 5;
+	C.held_map.backup_id = 4;
+	C.map.seq = 6;
+	handle_handover(m, sizeof m, &master);
+	CHK(C.role == PC_ROLE_MEMBER, "a later broadcast names another standby: ignored");
+	C.map.seq = 4;
+	handle_handover(m, sizeof m, &master);
+	CHK(C.role == PC_ROLE_MASTER && C.master_id == 4, "the broadcast it holds is older, the sync "
+		"it acked names it: it takes mastership");
+	C.role = PC_ROLE_MEMBER;
+	C.master_id = 5;
+	C.master_addr = master;
+	C.held_map.backup_id = 0;
+	C.map.seq = 0;
 	C.map.backup_id = 4;
 	/* S537: the first M_HANDOVER often arrives before the next term is on disk; the master's
 	 * re-sends ride a lossy link and none may follow before its 20 s give-up */

@@ -219,6 +219,11 @@ if mode == "eager":
     t, _ = wait(lambda: all(verdict_on(i, ID[L]) for i in obs), 60)
     chk(t is not None, "node %d loses 30%% at its end: its %d peers give the DEGRADED verdict within the "
         "window (%s s)" % (L, len(obs), "%.0f" % t if t is not None else "never"))
+    # the verdict needs a majority, not obs[0]'s own pair: its 30 s window still holds the clean
+    # beats from before the loss, so its own share can sit under 10% a few seconds longer (6%
+    # on CI's unicast run) - and rule 6 lets only that pair, not the verdict, stop its waits.
+    # Its pair must enter within the window
+    t, _ = wait(lambda: peer(obs[0], ID[L]).get("degraded"), 30)
     p = peer(obs[0], ID[L])
     chk(p.get("degraded") is True and (p.get("beats_lost_pct") or 0) >= 10 and p.get("degraded_since", 0) > 0,
         "its observer's /stats: degraded, beats_lost_pct %s, answers_lost_pct %s, degraded_since set"
