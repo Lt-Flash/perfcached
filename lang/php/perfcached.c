@@ -1365,8 +1365,10 @@ static perfd_t *pc_sub_dial(pc_conn *c, char *err, size_t errcap, int *kind)
 			while (perfd_state(sp) == PERFD_ST_CONNECTING && pc_now_ms() < until)
 				if ((rc = pc_sub_step(sp, (int)pc_sub_left(until))) < 0)
 					break;
-			if (perfd_state(sp) == PERFD_ST_READY)
+			if (perfd_state(sp) == PERFD_ST_READY) {
+				*kind = PERFD_E_NONE;      /* no failure: the delivery loop reads it */
 				return sp;
+			}
 			if (rc == -2) {        /* a signal: PHP's to handle, not a seed that timed out */
 				perfd_free(sp);
 				*kind = PERFD_E_NONE;

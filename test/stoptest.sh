@@ -37,9 +37,9 @@ make -C "$D/t" -j"$(nproc 2>/dev/null || echo 4)" perfcached > "$D/build2.log" 2
 	echo "the S233 variant did not build:"; tail -5 "$D/build2.log"; exit 1; }
 cp "$D/t/perfcached" "$D/perfcached.s233old"
 # and perfcli reverted: resends anything after a redial, 30 s timeout for all
-sed -i 's/if (unsafe_twice(method)) {/if (0 \&\& unsafe_twice(method)) {/' "$D/t/cli/perfcli.c"
+sed -i 's/if (!resend_safe(method)) {/if (0 \&\& !resend_safe(method)) {/' "$D/t/cli/perfcli.c"
 sed -i 's/o.io_timeout_ms = 125000;/o.io_timeout_ms = 30000;/' "$D/t/cli/perfcli.c"
-grep -q "if (0 && unsafe_twice(method)) {" "$D/t/cli/perfcli.c" && grep -q "o.io_timeout_ms = 30000;$" "$D/t/cli/perfcli.c" ||
+grep -q "if (0 && !resend_safe(method)) {" "$D/t/cli/perfcli.c" && grep -q "o.io_timeout_ms = 30000;$" "$D/t/cli/perfcli.c" ||
 	{ echo "the perfcli sed missed"; exit 1; }
 make -C "$D/t" perfcli > "$D/build3.log" 2>&1 || {
 	echo "the perfcli variant did not build:"; tail -5 "$D/build3.log"; exit 1; }
