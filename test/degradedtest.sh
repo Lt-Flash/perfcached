@@ -83,11 +83,12 @@ start() { # start <n>: every node under the shim, its control file empty
 	LD_PRELOAD="$PRELOAD${PC_NOSYNC_LIB:+ $PC_NOSYNC_LIB}" PC_NETCUT_CTL="$D/cut$1" PC_NETCUT_LOG="$D/cutlog$1" \
 		"$BIN" -f "$D/n$1.conf" >> "$D/n$1.log" 2>&1 &
 	echo $! > "$D/n$1.pid"
-	i=0
-	while [ $i -lt $((300 * SLOW)) ]; do
+	# its own counter: sh has no locals, and run() counts the nodes in i
+	sw=0
+	while [ $sw -lt $((300 * SLOW)) ]; do
 		grep -q "perfcached ready" "$D/n$1.log" && return 0
 		kill -0 "$(cat "$D/n$1.pid")" 2>/dev/null || break
-		sleep 0.1; i=$((i+1))
+		sleep 0.1; sw=$((sw+1))
 	done
 	echo "    node $1 did not start: $(tail -3 "$D/n$1.log" | tr '\n' ' ')"; return 1
 }
@@ -96,13 +97,13 @@ stop_all() {
 	for p in $OLD; do kill -9 "$p" 2>/dev/null; done
 	rm -f "$D"/n?.pid
 	# every listener is SO_REUSEPORT: the next fleet must not bind beside a dying one
-	i=0; while [ $i -lt 150 ]; do
+	sa=0; while [ $sa -lt 150 ]; do
 		busy=0
 		for p in $OLD; do s=$(awk '{print $3}' "/proc/$p/stat" 2>/dev/null)
 			[ -n "$s" ] && [ "$s" != Z ] && busy=1; done
 		ss -ltn 2>/dev/null | grep -qE ":1866[1-4][[:space:]]" && busy=1
 		[ $busy = 0 ] && return 0
-		sleep 0.1; i=$((i+1)); done
+		sleep 0.1; sa=$((sa+1)); done
 }
 
 # the driver: every phase's waits and checks, against the fleet the shell started

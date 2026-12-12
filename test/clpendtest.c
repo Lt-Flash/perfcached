@@ -770,6 +770,44 @@ int main(void)
 		chk(clpend_retire(&P, req, 1, &w, &k) == 0 && P.retired_node == 0,
 			"L4 a stray second ack retires nothing and names nobody");
 	}
+	printf("--- M. S536: a node that stops serving holds no request\n");
+	{
+		struct pending *sl;
+		uint64_t ask[CLPEND_NODE_WORDS];
+		uint32_t req;
+
+		/* asked 5 and 9, both awaited: 9 leaves - 5 is still waited for, 9 no longer */
+		req = park(2, 0, 0, 9000, &sl);
+		memset(ask, 0, sizeof ask);
+		ask[0] = (1ull << 5) | (1ull << 9);
+		clpend_asked(&P, sl, req, ask, 0);
+		chk(clpend_node_gone(&P, 9, 9010) == 1 && sl->expect == 1 &&
+			(sl->nowait[0] & (1ull << 9)) && sl->deadline_ms > 9010,
+			"M1 one of two awaited leaves: it no longer counts, the request waits for the other");
+		/* now 5 leaves too: nobody else is awaited - the request ends at the next sweep */
+		chk(clpend_node_gone(&P, 5, 9020) == 1 && sl->deadline_ms == 9020,
+			"M2 the last awaited node leaves: the request's deadline is now");
+		chk(clpend_node_gone(&P, 5, 9030) == 0 && clpend_node_gone(&P, 11, 9030) == 0,
+			"M3 a node already released, or never asked, changes nothing");
+		(void)clpend_expire(&P, 9020);
+		chk(!clpend_find(&P, req), "M4 the sweep ends it then - not after the pull timeout");
+		{
+			struct pc_pull_done md[4];
+
+			while (clpend_cq_drain(&P, 0, md, 4) > 0)
+				;
+		}
+		/* an answered node is not released again */
+		req = park(2, 0, 0, 9100, &sl);
+		memset(ask, 0, sizeof ask);
+		ask[0] = (1ull << 5) | (1ull << 9);
+		clpend_asked(&P, sl, req, ask, 0);
+		sl->neg_from[0] |= 1ull << 9;
+		sl->expect = 1;
+		chk(clpend_node_gone(&P, 9, 9110) == 0 && sl->expect == 1 && sl->deadline_ms > 9110,
+			"M5 a node that already said no is not counted twice");
+		clpend_release(&P, sl);
+	}
 	clpend_fini(&P);
 
 	printf("clpendtest: %d passed, %d failed\n", pass, fail);

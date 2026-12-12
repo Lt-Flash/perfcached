@@ -178,6 +178,9 @@ void handle_alive(const unsigned char *pt, size_t n,
 			 * ends the mark an unanswered request left (S536) */
 			if (ns == PC_NST_READY || ns != p->nstate)
 				clpeers_mark_clear(p);
+			/* it stopped serving (draining, healing, failed ...): nothing waits for it */
+			if (clpeers_state_serves(p->nstate) && !clpeers_state_serves(ns))
+				clpend_node_gone(cl_pend(), p->node, cl_now_ms());
 			p->nstate = ns;
 		}
 		/* S537: its beat counted by number, its loss list kept */

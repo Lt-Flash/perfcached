@@ -86,6 +86,16 @@ static long long back_was;
 static char client_ev[16];
 
 long long cl_now_ms(void) { return now; }
+/* S536: who stopped serving, as clpend_node_gone was told */
+static int gone_node, gone_calls;
+struct clpend *cl_pend(void) { return NULL; }
+int clpend_node_gone(struct clpend *pd, int node, long long at)
+{
+	(void)pd; (void)at;
+	gone_node = node;
+	gone_calls++;
+	return 0;
+}
 void compat_log(int level, const char *tag, const char *fmt, ...) { (void)level; (void)tag; (void)fmt; }
 int pc_logrl_ok(int reason, const pc_addr *src) { (void)reason; (void)src; return 0; }
 int addr_eq(const pc_addr *a, const pc_addr *b) { return !memcmp(a, b, sizeof *a); }
@@ -465,14 +475,19 @@ int main(void)
 
 	next_a.nstate = PC_NST_RECOVERING;
 	counters_reset();
+	gone_calls = gone_node = 0;
 	handle_alive(frame, sizeof frame, &from3);
 	CHK(clients == 1 && !strcmp(client_ev, "state") && p->told_state == PC_NST_RECOVERING &&
 		holders == 0, "RECOVERING: clients told the state, holders kept");
+	CHK(gone_calls == 1 && gone_node == 3,
+		"READY -> RECOVERING: no request waits for node 3 any more (S536; %d call(s), node %d)",
+		gone_calls, gone_node);
 	next_a.nstate = PC_NST_READY;
 	counters_reset();
 	handle_alive(frame, sizeof frame, &from3);
 	CHK(holders == 1 && clients == 1 && !strcmp(client_ev, "state"),
 		"back to READY: holders forgotten, the state told again");
+	CHK(gone_calls == 1, "back to READY: nothing more released (%d call(s))", gone_calls);
 
 	C.cfg_eager = 1;
 	heard_ret = now - PEER_PURGE_MS - 1000;

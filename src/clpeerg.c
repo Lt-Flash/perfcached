@@ -311,6 +311,8 @@ void peer_gone(struct peer *p, int why)
 				"reserved for it for %lld s\n", p->node,
 				pc_addr_str(&p->addr), RESERVE_MS / 1000);
 	}
+	/* S536: nothing waits for it any more - its goodbye or its purge answers for it */
+	clpend_node_gone(cl_pend(), p->node, now);
 	/* stamp BEFORE clearing the id - the spread grace reads this
 	 * to keep the departed node's placement slots for a while longer */
 	p->gone_ms = cl_now_ms();

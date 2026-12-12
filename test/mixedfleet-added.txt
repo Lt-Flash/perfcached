@@ -9,6 +9,10 @@ cluster.peers[].unavailable_why
 cluster.peers[].pull_unanswered
 cluster.pull_unanswered
 cluster.state_told_now
+cluster.peers[].state
+cluster.unavailable_fail_fast
+cluster.win_pull_unanswered
+cluster.win_unavailable_fail_fast
 # S537 (0.7.5.8): degraded links
 cluster.degraded
 cluster.degraded.enter_pct

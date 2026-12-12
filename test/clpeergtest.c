@@ -49,6 +49,16 @@ static unsigned int ticks = 4321;
 static char notified[512];
 
 long long cl_now_ms(void) { return now; }
+/* S536: who stopped serving, as clpend_node_gone was told */
+static int gone_node, gone_calls;
+struct clpend *cl_pend(void) { return NULL; }
+int clpend_node_gone(struct clpend *pd, int node, long long at)
+{
+	(void)pd; (void)at;
+	gone_node = node;
+	gone_calls++;
+	return 0;
+}
 /* the loop's other duties, counted (S536 rule 2: a new state is told at once) */
 static int link_ticks, alives;
 void cladmit_link_tick(long long t) { (void)t; link_ticks++; }
@@ -205,7 +215,11 @@ int main(void)
 	q->client_port = 7000;
 	forced = 1;
 	notes = 0;
+	gone_calls = gone_node = 0;
 	peer_gone(q, CLRES_GONE_SILENT);
+	CHK(gone_calls == 1 && gone_node == 3,
+		"no request waits for it any more - released before its id is cleared (S536; %d call(s), node %d)",
+		gone_calls, gone_node);
 	CHK(q->node == 0 && q->gone_ms == now && prefer_id == 0 && unforced == 1 && ps_forgets == 1 &&
 		notes == 1, "cleared, stamped, the preference dropped, its forced lane released");
 	CHK(clres_holds(&reserved, 3, now) && notifies == 1 && strstr(notified, "event=expelled;") &&

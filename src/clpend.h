@@ -238,6 +238,8 @@ int clpend_answer(struct clpend *p, uint32_t req, int positive, int from_node,
 
 /* sweep deadlines at or before `now`: release each slot, free its probe stash, post a timeout
  * completion for any not already answered; returns how many timed out.  Peer thread. */
+/* S536: @node no longer serves - no request waits for it any more (see clpend.c) */
+int clpend_node_gone(struct clpend *p, int node, long long now);
 int clpend_expire(struct clpend *p, long long now);
 /* the same, and @silent(node, ctx) once for each node an expiring request was sent to that
  * did not answer (S536's mark); the timeout completion names the lowest such node, else the

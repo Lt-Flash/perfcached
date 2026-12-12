@@ -247,7 +247,9 @@ int main(int argc, char **argv)
 					sby_left++;
 				if (node == killed_node) {
 					gone = 0;
-					if (!strcmp(st, "down")) {
+					/* S536: the fleet's mark of silence ("unavailable") is shown before
+					 * the handle's own "down" - both say it is out of every route */
+					if (!strcmp(st, "down") || !strcmp(st, "unavailable")) {
 						down = 1;
 						snprintf(down_why, sizeof down_why, "%s", why);
 					}
@@ -256,7 +258,7 @@ int main(int argc, char **argv)
 			if ((down || gone) && sby_left == 1 && perfd_spare_count(p) == 1 &&
 			        perfd_pings_failed(p) >= 1)
 				okf("the dead standby was retired by the idle ping, not by a failover (%s%s)",
-					gone ? "and the fleet's push has already expelled it" : "still listed, down: ",
+					gone ? "and the fleet's push has already expelled it" : "still listed, down or unavailable: ",
 					gone ? "" : down_why);
 			else {
 				bad("dead standby not retired (down=%d gone=%d standby_left=%d spares=%d pings_failed=%llu)",

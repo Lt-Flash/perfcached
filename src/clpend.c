@@ -548,6 +548,49 @@ int clpend_answer(struct clpend *p, uint32_t req, int positive, int from_node,
 	return r;
 }
 
+/* S536: @node stopped serving (it said goodbye, was purged, or announced a state other than READY):
+ * no request may go on waiting for it.  A request still waiting on @node alone ends at the next
+ * sweep exactly as a silence would - @node the one named unavailable; one waiting on others too
+ * stops counting @node (its "no" never came, so a miss it was asked about stays unconfirmed, as
+ * for a node not waited for).  Returns how many requests it changed. */
+int clpend_node_gone(struct clpend *p, int node, long long now)
+{
+	uint64_t bit;
+	int i, w, n = 0;
+
+	if (node <= 0 || node >= CLPEND_NODE_WORDS * 64)
+		return 0;
+	w = node >> 6;
+	bit = 1ull << (node & 63);
+	pthread_mutex_lock(&p->mx);
+	for (i = 0; i < p->cap; i++) {
+		struct pending *s = &p->pend[i];
+		int k, others = 0;
+
+		if (!s->req || s->answered || !(s->asked[w] & bit) ||
+		    ((s->neg_from[w] | s->pos_from[w] | s->nowait[w]) & bit))
+			continue;
+		/* is anyone else still awaited? */
+		for (k = 0; k < CLPEND_NODE_WORDS && !others; k++) {
+			uint64_t m = s->asked[k] & ~(s->neg_from[k] | s->pos_from[k] | s->nowait[k]);
+
+			if (k == w)
+				m &= ~bit;
+			others = m != 0;
+		}
+		if (others && s->expect > 1) {
+			s->nowait[w] |= bit;
+			s->expect--;
+			n++;
+		} else if (s->deadline_ms > now) {
+			s->deadline_ms = now;
+			n++;
+		}
+	}
+	pthread_mutex_unlock(&p->mx);
+	return n;
+}
+
 int clpend_expire(struct clpend *p, long long now)
 {
 	return clpend_expire_cb(p, now, NULL, NULL);
