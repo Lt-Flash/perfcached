@@ -186,7 +186,7 @@ arm() {
 	M=3
 	[ "$(stats $A 3 'c.get("role")')" = master ] && M=2
 	S1=1; S2=$((5 - M))                  # the survivors: 1, and 2 or 3
-	MID=$(stats $A $M 'c.get("node_id")')
+	MID=$(stats $A $M 'c.get("node")')
 	R=$(python3 "$DRV" fill 296$A$S1 h 60)
 	[ "$R" = 0 ] && ok "$NAME: 60 keys written through node $S1" || bad "$NAME: the fill: $R refused"
 	sleep 1
@@ -202,7 +202,7 @@ arm() {
 	# its READY, and when the survivors list it READY: told at once, not on a later beat
 	i=0; while [ $i -lt 600 ] && [ "$(stats $A $M 'r["state"]')" != ready ]; do sleep 0.05; i=$((i+1)); done
 	T0=$(date +%s%N)
-	MID=$(stats $A $M 'c.get("node_id")')
+	MID=$(stats $A $M 'c.get("node")')
 	j=0; while [ $j -lt 60 ]; do
 		[ "$(stats $A $S1 '[p["state"] for p in c.get("peers", []) if p["node"] == '"${MID:-0}"']')" = "['ready']" ] && break
 		sleep 0.02; j=$((j+1))
@@ -225,7 +225,7 @@ arm() {
 		bad "$NAME: across the restart: $L - a read refused as busy or waiting on the returning node"
 	fi
 	formed $A || { bad "$NAME: the fleet did not re-form"; stop_arm $A; return; }
-	MID=$(stats $A $M 'c.get("node_id")')
+	MID=$(stats $A $M 'c.get("node")')
 
 	# ---- the member stopped: its heartbeats stop, and nobody waits for it
 	case $NAME in

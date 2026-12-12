@@ -347,6 +347,14 @@ run() { # run <mcast|unicast> <eager|shard> <n> <pull_timeout_ms>
 	i=1; while [ $i -le "$3" ]; do start $i || { bad "$1/$2: node $i did not start"; return; }; [ $i = 1 ] && sleep 1; i=$((i+1)); done
 	out=$(SLOW=$SLOW timeout $((1500 * SLOW)) python3 "$D/drv.py" "$D" "$1" "$2" "$3" 2>&1)
 	echo "$out" | grep -v '^DRV '
+	# a fleet that did not form: say which nodes still run and what each last logged
+	if echo "$out" | grep -q "did not form"; then
+		i=1; while [ $i -le "$3" ]; do
+			p=$(cat "$D/n$i.pid" 2>/dev/null)
+			echo "    node $i (pid ${p:-?}) $(kill -0 "${p:-0}" 2>/dev/null && echo running || echo GONE):"
+			grep -v '^[[:space:]]*$' "$D/n$i.log" | tail -8 | cut -c1-220 | sed 's/^/      /'
+			i=$((i+1)); done
+	fi
 	set -- $(echo "$out" | sed -n 's/^DRV //p')
 	[ $# = 2 ] || { bad "the driver did not finish: $(echo "$out" | tail -3 | tr '\n' ' ')"; return; }
 	pass=$((pass + $1)); fail=$((fail + $2))

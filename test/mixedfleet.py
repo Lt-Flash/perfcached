@@ -8,6 +8,7 @@
   alert <port> <key>         the active alert <key>'s text, "" when none
 """
 import json
+import os
 import re
 import socket
 import sys
@@ -94,12 +95,20 @@ def main(a):
                     return True
                 i = x.find("[]", i + 2)
             return False
+        # the paths this build adds on purpose (mixedfleet-added.txt): only an addition is excused
+        added = set()
+        try:
+            with open(os.path.join(os.path.dirname(os.path.abspath(__file__)),
+                                   "mixedfleet-added.txt")) as f:
+                added = {ln.strip() for ln in f if ln.strip() and not ln.startswith("#")}
+        except OSError:
+            pass
         print(len(ka & kb))
         for x in sorted(ka - kb):
             if not excused(x, kb):
                 print("- " + x)
         for x in sorted(kb - ka):
-            if not excused(x, ka):
+            if not excused(x, ka) and x not in added:
                 print("+ " + x)
     elif a[0] == "alert":
         try:

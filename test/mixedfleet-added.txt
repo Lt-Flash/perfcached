@@ -1,0 +1,34 @@
+# /stats paths this build adds on purpose since the mixed-fleet reference (MIXED_REF): keydiff
+# excuses them when only this build has them; any other difference still fails.  When MIXED_REF
+# moves past the release that added a path, its line goes.
+# S536 (0.7.5.8): a node is asked only when READY - the per-peer unavailable mark
+cluster.peers[].unavailable
+cluster.peers[].unavailable_ms
+cluster.peers[].unavailable_until_ms
+cluster.peers[].unavailable_why
+cluster.peers[].pull_unanswered
+cluster.pull_unanswered
+cluster.state_told_now
+# S537 (0.7.5.8): degraded links
+cluster.degraded
+cluster.degraded.enter_pct
+cluster.degraded.handovers
+cluster.degraded.leave_pct
+cluster.degraded.lossy_paths
+cluster.degraded.network_lossy
+cluster.degraded.no_healthy_standby
+cluster.degraded.nodes
+cluster.degraded.pair_entered
+cluster.degraded.pair_left
+cluster.degraded.reports
+cluster.degraded.self
+cluster.degraded.self_reported_by
+cluster.degraded.self_since
+cluster.degraded.timeout_ms
+cluster.peers[].answers_lost_pct
+cluster.peers[].beats_lost_pct
+cluster.peers[].degraded
+cluster.peers[].degraded_since
+cluster.peers[].degraded_verdict
+cluster.peers[].degraded_verdict_since
+cluster.peers[].lossy_reported_by
