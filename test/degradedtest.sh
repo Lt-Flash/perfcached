@@ -270,6 +270,11 @@ if mode == "eager":
     chk(t is not None, "node %d loses 70%%: DEGRADED from every peer (%s s)" % (ID[L7], "%.0f" % t if t is not None else "never"))
     clear(L7)
     wait(lambda: not any(peer(i, ID[j]).get("degraded") for i in IDX for j in others(i)), 90)
+    # E asserts no cluster.peer_degraded: D's must be gone first - the verdict outlives the last
+    # pair by its 5 s grace and the alert the verdict by its 30 s clear, so checking E inside that
+    # read D's leftover as E's
+    wait(lambda: not any(deg(i).get("self") or deg(i).get("nodes") or
+                         active_alerts(i).get("cluster.peer_degraded") for i in IDX), 90)
     # ---- E: one PATH, 1<->3 - no node degraded, the path named ----
     a, b = IDX[0], IDX[2]
     lossy(a, 30, [b]); lossy(b, 30, [a])

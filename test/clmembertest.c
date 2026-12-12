@@ -244,6 +244,7 @@ struct peer *peer_by_node(int node) { return clpeers_by_id_live(&C.pt, node, now
 void col_sync_peer(struct peer *p) { (void)p; col_syncs++; }
 void clmap_tick(long long t) { (void)t; }
 void handover_tick(long long t) { (void)t; }
+void handover_taken_tick(long long t) { (void)t; }
 int clmap_membership_moved(void) { return 0; }
 void clmap_stage(void) { stages++; }
 void clmap_recheck_usable(void) {}

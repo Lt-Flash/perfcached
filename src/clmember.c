@@ -570,6 +570,9 @@ void membership_tick(void)
 	case PC_ROLE_MEMBER:
 		send_alive();
 		boot_tick(now);
+		handover_taken_tick(now);
+		if (C.role != PC_ROLE_MEMBER)
+			break;                 /* it took the handover: a master from the next tick */
 		if (now - C.master_seen_ms < MASTER_DEAD_MS)
 			mprobe_first_ms = 0;          /* heard again */
 		/* never admitted, so no candidate: an admitted member elects the next master, which

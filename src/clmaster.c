@@ -320,6 +320,29 @@ void handover_tick(long long now)
 			"standby (term %u)\n", id, C.map.term);
 }
 
+/* a handover taken while become_master() waited for its term on disk: kept until it takes, the
+ * map moves on, or the master's own give-up passes.  Dropping it left the promotion to the next
+ * M_HANDOVER - under S537's loss, often none arrived before the 20 s give-up (degradedtest,
+ * unicast: one heard, the master stayed) */
+static uint32_t taken_term;
+static pc_addr taken_from;
+static long long taken_until_ms;
+
+void handover_taken_tick(long long now)
+{
+	if (!taken_until_ms)
+		return;
+	if (now > taken_until_ms || C.role != PC_ROLE_MEMBER ||
+	    !addr_eq(&taken_from, &C.master_addr) || !C.map_valid ||
+	    C.map.backup_id != C.node_id || C.map.term != taken_term) {
+		taken_until_ms = 0;
+		return;
+	}
+	become_master(0);
+	if (C.role == PC_ROLE_MASTER)
+		taken_until_ms = 0;
+}
+
 void handle_handover(const unsigned char *pt, size_t n,
 		const pc_addr *from)
 {
@@ -335,5 +358,8 @@ void handle_handover(const unsigned char *pt, size_t n,
 		return;                        /* a replay from an older map */
 	LM_NOTICE("cluster: node %d hands mastership to this node, its standby\n",
 		C.master_id);
-	become_master(0);
+	taken_term = C.map.term;
+	taken_from = *from;
+	taken_until_ms = cl_now_ms() + HANDOVER_GIVEUP_MS;
+	handover_taken_tick(cl_now_ms());
 }
