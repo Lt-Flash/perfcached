@@ -72,7 +72,7 @@ def until(pred, secs):
         time.sleep(0.2)
     return -1
 
-until(lambda: role(M) == "master" and role(A) == "member", 40)
+until(lambda: role(M) == "master" and role(A) in ("member", "backup"), 40)
 until(lambda: cl(M).get("hb_sent", 0) >= 2, 10)
 c0 = cl(M)
 out("ROLES0", "%s/%s" % (c0.get("role"), role(A)))
@@ -92,7 +92,7 @@ while time.time() - t0 < 6:
 out("JOINING_6S", joining)
 out("WATCHDOG", "%s->%s" % (w0, w1))
 out("SENT", "%s->%s" % (s0, s1))
-one = until(lambda: sorted([role(M), role(A)]) == ["master", "member"] and cl(M).get("master") == cl(A).get("master"), 30)
+one = until(lambda: role(M) != role(A) and {role(M), role(A)} <= {"master", "backup", "member"} and "master" in (role(M), role(A)) and cl(M).get("master") == cl(A).get("master"), 30)
 out("ONE_MASTER", int(one) if one >= 0 else -1)
 EOF
 
@@ -110,7 +110,7 @@ python3 "$DRV" "$CLI" "$SEC" "$INJ" > "$D/out" 2>&1
 val() { sed -n "s/^$1=//p" "$D/out" | head -1; }
 num() { case "${1:-}" in ''|*[!0-9]*) echo -1;; *) echo "$1";; esac; }
 
-[ "$(val ROLES0)" = "master/member" ] && [ "$(num "$(val SENT0)")" -ge 2 ] \
+val ROLES0 | grep -qxE 'master/(member|backup)' && [ "$(num "$(val SENT0)")" -ge 2 ] \
 	&& ok "the pair formed: the founder is master, $(val SENT0) ALIVEs sent (frames for the watchdog)" \
 	|| bad "the pair: $(val ROLES0), the master's ALIVEs $(val SENT0); $(tail -1 "$D/out")"
 [ "$(val YIELDED)" = True ] && [ "$(val DEMOTIONS)" = 1 ] \

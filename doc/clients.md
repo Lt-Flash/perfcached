@@ -25,7 +25,15 @@ actions - the write-through line's **check**, **upfill** and **stop**,
 the read-through line's **drain** and **stop drain** (0.7.0; the line
 shows the sweep's figures while it runs), and **reset stats** - ask for the fleet's enable secret once per browser
 page; the tool keeps it in memory for its session and never writes it
-anywhere.  Wrong secrets are counted per address and lock it out.
+anywhere.  Wrong secrets are counted per address: `lockout_after` (5) of
+them lock that address out for `lockout_s` (60).  They are counted over all
+addresses too: 8 x `lockout_after` within `lockout_s`, from anyone, lock
+every address out of a new session for `lockout_s`, so a client spread over
+many addresses gets no more guesses.  That lockout spares this host (a
+loopback connection that is not a `trusted_proxy`) and any address that
+opened a session within the last 10 x `lockout_s`; their own per-address
+lockout still holds.  A try while no member is reachable is answered 503
+and is not counted as a wrong secret.  Sessions already open keep working.
 The collections table carries the live DDL too (0.7.0): **+ new
 collection**, and **rename**, **resize** (a background migration the
 row shows) and **drop** (the confirmation names the entry count) on
@@ -122,7 +130,9 @@ certificate (plain 8080) serves the page but opens no session.
 dashboard, perfcli and nginx in front (`tools/image-admin.sh`, podman or
 docker): `podman run -p 8080:8080
 -e PCD_SEEDS=10.0.0.1:6479 -e PCD_SECRET_FILE=/run/secrets/pcd -v
-./pcd:/run/secrets/pcd:ro perfcached-admin`; mount
+./pcd:/run/secrets/pcd:ro perfcached-admin` (the secret is written to the
+config quoted and read whole; one with a line break or over 255 bytes is
+refused); mount
 `/etc/perfcached/tls/{cert,key}.pem` and it serves 8443 with TLS and
 HTTP/2 instead.  The dashboard inside listens on the container's loopback
 only; `perfcli` is there for the shell.  `contrib/docker/admin/compose.yml`

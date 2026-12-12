@@ -114,6 +114,24 @@ static int parse_hostport(const char *s, char *host, size_t hcap, int *port)
 	return pc_hostport_split(s, host, hcap, port);
 }
 
+/* an integer setting: the whole value a number in [@lo, @hi] - atoi read "10x" as 10 and "-5"
+ * as a limit libmicrohttpd then took as huge; 0 ok */
+static int cfg_int(const char *key, const char *val, int lo, int hi, int *out,
+		const char *where)
+{
+	char *end;
+	long n;
+
+	errno = 0;
+	n = strtol(val, &end, 10);
+	if (!*val || *end || errno || n < lo || n > hi) {
+		logmsg("%s: %s = %s is not an integer in [%d..%d]", where, key, val, lo, hi);
+		return -1;
+	}
+	*out = (int)n;
+	return 0;
+}
+
 static int cfg_set(const char *sect, const char *key, const char *val,
 		const char *where)
 {
@@ -147,23 +165,23 @@ static int cfg_set(const char *sect, const char *key, const char *val,
 	} else if (!strcmp(key, "secret")) {
 		snprintf(CF.secret, sizeof CF.secret, "%s", val);
 	} else if (!strcmp(key, "cache_ms")) {
-		CF.cache_ms = atoi(val);
+		return cfg_int(key, val, 0, 60000, &CF.cache_ms, where);
 	} else if (!strcmp(key, "refresh_ms")) {
-		CF.refresh_ms = atoi(val);
+		return cfg_int(key, val, 0, 600000, &CF.refresh_ms, where);
 	} else if (!strcmp(key, "body_max")) {
-		CF.body_max = atoi(val);
+		return cfg_int(key, val, 64, 1 << 20, &CF.body_max, where);
 	} else if (!strcmp(key, "stage_max_mb")) {
-		CF.stage_max_mb = atoi(val);
+		return cfg_int(key, val, 1, 1024, &CF.stage_max_mb, where);
 	} else if (!strcmp(key, "timeout_s")) {
-		CF.timeout_s = atoi(val);
+		return cfg_int(key, val, 1, 3600, &CF.timeout_s, where);
 	} else if (!strcmp(key, "ddl_timeout_s")) {
-		CF.ddl_timeout_s = atoi(val);
+		return cfg_int(key, val, 1, 3600, &CF.ddl_timeout_s, where);
 	} else if (!strcmp(key, "lockout_after")) {
-		CF.lockout_after = atoi(val);
+		return cfg_int(key, val, 1, 1000000, &CF.lockout_after, where);
 	} else if (!strcmp(key, "lockout_s")) {
-		CF.lockout_s = atoi(val);
+		return cfg_int(key, val, 1, 86400, &CF.lockout_s, where);
 	} else if (!strcmp(key, "session_s")) {
-		CF.session_s = atoi(val);
+		return cfg_int(key, val, 1, 7 * 86400, &CF.session_s, where);
 	} else if (!strcmp(key, "session_key")) {
 		size_t kl = 0;
 
@@ -177,9 +195,9 @@ static int cfg_set(const char *sect, const char *key, const char *val,
 		}
 		CF.key_set = 1;
 	} else if (!strcmp(key, "connections")) {
-		CF.conn_limit = atoi(val);
+		return cfg_int(key, val, 1, 65536, &CF.conn_limit, where);
 	} else if (!strcmp(key, "connections_per_address")) {
-		CF.per_ip_limit = atoi(val);
+		return cfg_int(key, val, 1, 65536, &CF.per_ip_limit, where);
 	} else if (!strcmp(key, "trusted_proxy") || !strcmp(key, "trusted_proxies")) {
 		char buf[1024], *p, *save = NULL;
 
@@ -211,7 +229,44 @@ static int cfg_set(const char *sect, const char *key, const char *val,
 	return 0;
 }
 
-/* the same shape as perfcached.conf: [section], key = value, # comments */
+/* a value by perfcached.conf's rule (src/config.c, parse_value): the blanks around it dropped;
+ * in double quotes it is taken whole, '#' and blanks included, and nothing may follow the closing
+ * quote; unquoted, '#' starts a comment - except in a secret, where an unquoted '#' that no blank
+ * precedes is refused rather than cutting the secret short.  NULL = refused, @why says why. */
+static char *cfg_value(char *v, int secret, const char **why)
+{
+	char *e, *t;
+
+	while (*v == ' ' || *v == '\t')
+		v++;
+	e = v + strlen(v);
+	while (e > v && (e[-1] == ' ' || e[-1] == '\t' || e[-1] == '\n' || e[-1] == '\r'))
+		*--e = 0;
+	if (*v == '"') {
+		e = strrchr(v + 1, '"');
+		for (t = e ? e + 1 : NULL; t && (*t == ' ' || *t == '\t'); t++)
+			;
+		if (!e || *t) {
+			*why = "unterminated or trailing-garbage quoted value";
+			return NULL;
+		}
+		*e = 0;
+		return v + 1;
+	}
+	e = strchr(v, '#');
+	if (e && secret && e > v && e[-1] != ' ' && e[-1] != '\t') {
+		*why = "a secret with '#' in it must be quoted (\"...\") - unquoted, '#' starts a comment";
+		return NULL;
+	}
+	if (e) {
+		*e = 0;
+		while (e > v && (e[-1] == ' ' || e[-1] == '\t'))
+			*--e = 0;
+	}
+	return v;
+}
+
+/* the same shape as perfcached.conf: [section], key = value, # comments, "quoted values" */
 static int cfg_load(const char *path)
 {
 	FILE *f = fopen(path, "r");
@@ -245,10 +300,17 @@ static int cfg_load(const char *path)
 		while (e > s && (e[-1] == ' ' || e[-1] == '\t'))
 			e--;
 		*e = 0;
-		while (*v == ' ' || *v == '\t')
-			v++;
-		v[strcspn(v, "\r\n")] = 0;
 		snprintf(where, sizeof where, "%s:%d", path, ln);
+		{
+			const char *why = "";
+
+			v = cfg_value(v, !strcmp(s, "secret") || !strcmp(s, "session_key"), &why);
+			if (!v) {
+				logmsg("%s: %s: %s", where, s, why);
+				fclose(f);
+				return -1;
+			}
+		}
 		if (cfg_set(sect, s, v, where) != 0) {
 			fclose(f);
 			return -1;
@@ -302,6 +364,10 @@ static perfd_t *dial_io(const char *host, int port, char *err, size_t ecap,
 	po.io_timeout_ms = io_ms;
 	po.spares = PERFD_SPARES_NONE;   /* this node's trees, nobody else's */
 	po.policy = PERFD_POLICY_FAILOVER;
+	/* and only this node's: a bare handle still learns the fleet from membership pushes
+	 * (a member that restarted is one), and a dead link moved it to another member, whose
+	 * figures then stood in this member's row */
+	po.pin = 1;
 	if (CF.secret[0])
 		po.secrets = SECRETS;
 	po.name = CONN_NAME;
@@ -548,23 +614,61 @@ struct lock {
 };
 static struct lock LOCKS[MAX_LOCK];
 static pthread_mutex_t LOCKS_MU = PTHREAD_MUTEX_INITIALIZER;   /* the HTTP threads share LOCKS */
+/* the budget over every address: a client rotating through more addresses than LOCKS holds (one
+ * IPv6 /64 is plenty) evicts its own counts before any reaches lockout_after, so wrong secrets
+ * are also counted together - LOCK_BUDGET x lockout_after of them within lockout_s, from anyone,
+ * and every address is refused for lockout_s */
+#define LOCK_BUDGET 8
+static struct {
+	long long fails, since, until;
+} LOCKALL;
+/* the all-address lockout must not keep the operators out: it does not apply to this host (a
+ * loopback socket peer that is not a trusted proxy) nor to an address that opened a session within
+ * the last LOCK_OK_WINDOWS x lockout_s.  Only a holder of the secret adds an entry, so the table
+ * holds the operators' addresses; past MAX_OK of them the least recent success gives way. */
+#define MAX_OK 64
+#define LOCK_OK_WINDOWS 10
+static struct {
+	char addr[64];
+	long long at;
+} OKS[MAX_OK];
 
+/* under LOCKS_MU: @addr opened a session recently */
+static int recent_ok(const char *addr, long long t)
+{
+	long long keep = (long long)LOCK_OK_WINDOWS * CF.lockout_s * 1000;
+	int i;
+
+	for (i = 0; i < MAX_OK; i++)
+		if (OKS[i].at && !strcmp(OKS[i].addr, addr))
+			return t - OKS[i].at <= keep;
+	return 0;
+}
+
+/* @addr's slot; a new address takes the least recent slot that is not locked out - a locked-out
+ * address is never evicted, or a flood of new ones would set it free.  NULL: every slot is
+ * locked out, and the caller treats the address as locked out too. */
 static struct lock *lock_slot(const char *addr)
 {
-	int i, oldest = 0;
+	long long t = now_ms();
+	int i, oldest = -1;
 
 	for (i = 0; i < MAX_LOCK; i++)
 		if (!strcmp(LOCKS[i].addr, addr))
 			return &LOCKS[i];
-	for (i = 1; i < MAX_LOCK; i++)
-		if (LOCKS[i].last < LOCKS[oldest].last)
+	for (i = 0; i < MAX_LOCK; i++)
+		if (LOCKS[i].until <= t && (oldest < 0 || LOCKS[i].last < LOCKS[oldest].last))
 			oldest = i;
+	if (oldest < 0)
+		return NULL;
 	memset(&LOCKS[oldest], 0, sizeof LOCKS[oldest]);
 	snprintf(LOCKS[oldest].addr, sizeof LOCKS[oldest].addr, "%s", addr);
 	return &LOCKS[oldest];
 }
 
-static int locked_out(const char *addr)
+/* @local: the socket peer is this host and not a proxy for another - the all-address lockout
+ * does not cover it; @addr's own lockout does */
+static int locked_out(const char *addr, int local)
 {
 	struct lock *l;
 	long long t = now_ms();
@@ -572,8 +676,10 @@ static int locked_out(const char *addr)
 
 	pthread_mutex_lock(&LOCKS_MU);
 	l = lock_slot(addr);
-	l->last = t;
-	out = l->until > t;
+	if (l)
+		l->last = t;
+	out = !l || l->until > t ||
+		(LOCKALL.until > t && !local && !recent_ok(addr, t));
 	pthread_mutex_unlock(&LOCKS_MU);
 	return out;
 }
@@ -581,15 +687,30 @@ static int locked_out(const char *addr)
 static void note_failure(const char *addr)
 {
 	struct lock *l;
+	long long t = now_ms(), win = (long long)CF.lockout_s * 1000;
 
 	pthread_mutex_lock(&LOCKS_MU);
 	l = lock_slot(addr);
-	l->last = now_ms();
-	if (++l->fails >= CF.lockout_after) {
-		l->until = l->last + (long long)CF.lockout_s * 1000;
-		l->fails = 0;
-		logmsg("%s: %d wrong enable secrets - locked out for %d s", addr,
-			CF.lockout_after, CF.lockout_s);
+	if (l) {
+		l->last = t;
+		if (++l->fails >= CF.lockout_after) {
+			l->until = l->last + win;
+			l->fails = 0;
+			logmsg("%s: %d wrong enable secrets - locked out for %d s", addr,
+				CF.lockout_after, CF.lockout_s);
+		}
+	}
+	if (t - LOCKALL.since > win) {
+		LOCKALL.since = t;
+		LOCKALL.fails = 0;
+	}
+	if (++LOCKALL.fails >= (long long)LOCK_BUDGET * CF.lockout_after) {
+		LOCKALL.until = t + win;
+		LOCKALL.fails = 0;
+		LOCKALL.since = t;
+		logmsg("%lld wrong enable secrets from all addresses within %d s - every "
+			"address locked out for %d s", (long long)LOCK_BUDGET * CF.lockout_after,
+			CF.lockout_s, CF.lockout_s);
 	}
 	pthread_mutex_unlock(&LOCKS_MU);
 }
@@ -597,11 +718,26 @@ static void note_failure(const char *addr)
 static void note_success(const char *addr)
 {
 	struct lock *l;
+	long long t = now_ms();
+	int i, k = 0;
 
 	pthread_mutex_lock(&LOCKS_MU);
 	l = lock_slot(addr);
-	l->fails = 0;
-	l->until = 0;
+	if (l) {
+		l->fails = 0;
+		l->until = 0;
+	}
+	/* its own entry, else the least recent one (an unused entry has at 0) */
+	for (i = 0; i < MAX_OK; i++) {
+		if (OKS[i].at && !strcmp(OKS[i].addr, addr)) {
+			k = i;
+			break;
+		}
+		if (OKS[i].at < OKS[k].at)
+			k = i;
+	}
+	snprintf(OKS[k].addr, sizeof OKS[k].addr, "%s", addr);
+	OKS[k].at = t;
 	pthread_mutex_unlock(&LOCKS_MU);
 }
 
@@ -758,6 +894,37 @@ static void sb_jstr(struct sb *b, const char *s)
 
 /* the value of "key" in a flat JSON body: a string (unescaped into @out) or a number; 1 found,
  * 0 absent, -1 malformed - bodies are three keys deep at most, so no full parser */
+/* where @key stands as a member of the object that opens at the first '{' of @at itself, not
+ * of an object nested in it: the cluster tree's "lane" has its own peers_up (0 with no lane),
+ * which a plain search found first, so every node read as seeing none of its peers; NULL if absent */
+static const char *jtop(const char *at, const char *key)
+{
+	size_t kl = strlen(key);
+	int depth = 0, str = 0;
+	const char *p = strchr(at, '{');
+
+	for (; p && *p; p++) {
+		if (str) {
+			if (*p == '\\' && p[1])
+				p++;
+			else if (*p == '"')
+				str = 0;
+			continue;
+		}
+		if (*p == '{' || *p == '[')
+			depth++;
+		else if (*p == '}' || *p == ']') {
+			if (--depth == 0)
+				return NULL;
+		} else if (*p == '"') {
+			if (depth == 1 && !strncmp(p + 1, key, kl) && p[1 + kl] == '"')
+				return p;
+			str = 1;
+		}
+	}
+	return NULL;
+}
+
 static int jget(const char *body, const char *key, char *out, size_t cap)
 {
 	char pat[80];
@@ -900,7 +1067,8 @@ static MHD_RESULT send_err(struct MHD_Connection *c, unsigned status,
 	return rc;
 }
 
-static void client_addr(struct MHD_Connection *c, char *out, size_t cap)
+/* 1: @out is the socket peer itself, not a trusted proxy (whose requests carry other clients) */
+static int client_addr(struct MHD_Connection *c, char *out, size_t cap)
 {
 	const union MHD_ConnectionInfo *ci = MHD_get_connection_info(c,
 		MHD_CONNECTION_INFO_CLIENT_ADDRESS);
@@ -909,7 +1077,7 @@ static void client_addr(struct MHD_Connection *c, char *out, size_t cap)
 
 	snprintf(out, cap, "?");
 	if (!sa)
-		return;
+		return 0;
 	if (sa->sa_family == AF_INET) {
 		pc_addr ca;
 
@@ -929,18 +1097,19 @@ static void client_addr(struct MHD_Connection *c, char *out, size_t cap)
 			size_t n;
 
 			if (!xff || !*xff)
-				return;
+				return 0;
 			last = strrchr(xff, ',');
 			last = last ? last + 1 : xff;
 			while (*last == ' ' || *last == '\t')
 				last++;
 			n = strcspn(last, " \t");
 			if (n == 0 || n >= cap)
-				return;
+				return 0;
 			memcpy(out, last, n);
 			out[n] = 0;
-			return;
+			return 0;
 		}
+	return 1;
 }
 
 /* the socket's own peer (never X-Forwarded-For) is this host */
@@ -1327,13 +1496,17 @@ static MHD_RESULT route_fleet(struct MHD_Connection *c)
 			/* the node's own view of the fleet: two masters, or members following
 			 * different ones, is a split the page shows in red */
 			{
-				const char *cl = strstr(st, "\"cluster\":"), *rf, *re, *x;
+				const char *cl = strstr(st, "\"cluster\":"), *rf, *re, *x, *k;
 
 				if (cl) {
-					jget(cl, "role", role, sizeof role);
-					jget(cl, "master", mst, sizeof mst);
-					jget(cl, "peers_up", pup, sizeof pup);
-					if ((rf = strstr(cl, "\"refused\":")) && (re = strchr(rf, ']')))
+					/* the cluster object's own keys - nested trees carry some of the same names */
+					if ((k = jtop(cl + 10, "role")))
+						jget(k, "role", role, sizeof role);
+					if ((k = jtop(cl + 10, "master")))
+						jget(k, "master", mst, sizeof mst);
+					if ((k = jtop(cl + 10, "peers_up")))
+						jget(k, "peers_up", pup, sizeof pup);
+					if ((rf = jtop(cl + 10, "refused")) && (re = strchr(rf, ']')))
 						for (x = rf; (x = strstr(x + 1, "\"addr\"")) && x < re; ) {
 							const char *mm = strstr(x, "\"master\":");
 
@@ -1446,13 +1619,22 @@ static MHD_RESULT route_session_post(struct MHD_Connection *c,
 			snprintf(why, sizeof why, "%s", perfd_error(m->p));
 		}
 	}
-	if (!ok || refused) {
+	if (!ok && !refused) {
+		/* no member was asked: nothing was learnt about the secret, so it is not
+		 * counted as a wrong one - operators retrying through an outage lock
+		 * nobody out */
+		pthread_mutex_unlock(&FL.mu);
+		sodium_memzero(secret, sizeof secret);
+		logmsg("%s: enable not tried: no member reachable", from);
+		return send_err(c, 503, "no member reachable - try again later");
+	}
+	if (refused) {
 		pthread_mutex_unlock(&FL.mu);
 		sodium_memzero(secret, sizeof secret);
 		note_failure(from);
 		logmsg("%s: enable refused (%d ok, %d refused): %s", from, ok,
-			refused, why[0] ? why : "no member reachable");
-		return send_err(c, 401, why[0] ? why : "no member reachable");
+			refused, why[0] ? why : "the secret was refused");
+		return send_err(c, 401, why[0] ? why : "the secret was refused");
 	}
 	snprintf(FL.enable, sizeof FL.enable, "%s", secret);
 	token_make(secret, tok, sizeof tok);
@@ -1767,6 +1949,7 @@ static MHD_RESULT handle(void *cls, struct MHD_Connection *c,
 {
 	struct req *q = *con_cls;
 	char from[64];
+	int direct;
 	int is_post = !strcmp(method, "POST");
 	int is_get = !strcmp(method, "GET") || !strcmp(method, "HEAD");
 
@@ -1839,7 +2022,7 @@ static MHD_RESULT handle(void *cls, struct MHD_Connection *c,
 		*upload_n = 0;
 		return MHD_YES;
 	}
-	client_addr(c, from, sizeof from);
+	direct = client_addr(c, from, sizeof from);
 	if (is_get) {
 		if (!strcmp(url, "/"))
 			return send_bytes(c, 200, "text/html; charset=utf-8",
@@ -1894,7 +2077,7 @@ static MHD_RESULT handle(void *cls, struct MHD_Connection *c,
 				"HTTP from another host - serve the dashboard over TLS "
 				"(tls_cert, tls_key) or behind a TLS proxy on this host");
 		}
-		if (locked_out(from))
+		if (locked_out(from, direct && peer_loopback(c)))
 			return send_err(c, 429, "too many wrong secrets from this "
 				"address - try again later");
 		return route_session_post(c, q->body, from);
@@ -2018,7 +2201,10 @@ int main(int argc, char **argv)
 			if (!nseeds_cli++) CF.nseeds = 0;
 			if (cfg_set("dashboard", "seed", v, "-s") != 0) return 2;
 		} else if (!strcmp(a, "-a")) {
+			/* the copy is what is used: /proc/PID/cmdline is readable by every
+			 * local user for the life of the service */
 			snprintf(CF.secret, sizeof CF.secret, "%s", v);
+			memset(argv[i + 1], 'x', strlen(argv[i + 1]));
 		}
 		i++;
 	}

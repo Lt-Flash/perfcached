@@ -61,10 +61,11 @@ static void spread_leave(perfd_t *p)
 	p->spread_until_ms = now_ms_lib() + 300000;
 }
 
-/* a member is routed to while ready or draining */
+/* a member is routed to while ready or draining; @sl as state_word: absent is ready, a word that
+ * did not fit is not */
 static int state_usable(const char *s, int sl)
 {
-	return sl < 0 || (sl == 5 && !memcmp(s, "ready", 5)) ||
+	return sl == -1 || (sl == 5 && !memcmp(s, "ready", 5)) ||
 		(sl == 8 && !memcmp(s, "draining", 8));
 }
 
@@ -91,8 +92,9 @@ static void member_join(perfd_t *p, const char *addr, int port, int node,
 	m->draining = draining;
 	m->down = 0;
 	m->why[0] = 0;
-	if (ready && node != p->active_node && !held && !p->async)
-		dial_start(p, m, 1);       /* async: one fd polled, no standby behind it */
+	/* async: one fd polled, no standby behind it; a bare handle (PERFD_SPARES_NONE) keeps none */
+	if (ready && node != p->active_node && !held && !p->async && p->want_spares)
+		dial_start(p, m, 1);
 }
 
 /* "state": a listed member's state changed */
@@ -107,11 +109,15 @@ static void member_state(perfd_t *p, int node, int ready, int draining)
 	was_spread = pd_spreadable(m);
 	m->ready = ready;
 	m->draining = draining;
+	/* a bare handle, or an async one, runs no recovery dial to clear "down": the fleet's word
+	 * that the member serves clears it instead, as a "joined" does - without a dial */
+	if (ready && m->down && (!p->want_spares || p->async))
+		member_back(p, m);
 	if (node == p->active_node) {
 		spread_leave(p);
 		return;
 	}
-	if (ready && !was && spare_for(p, node) < 0 && !p->async) {
+	if (ready && !was && spare_for(p, node) < 0 && !p->async && p->want_spares) {
 		dial_start(p, m, !was_spread);
 		return;
 	}
@@ -172,7 +178,7 @@ static void notify_internal(perfd_t *p, const unsigned char *tree, size_t n)
 	}
 	el = pc_tv_get_str(&v, 0, "event", event, sizeof event - 1);
 	al = pc_tv_get_str(&v, 0, "addr", addr, sizeof addr - 1);
-	sl = pc_tv_get_str(&v, 0, "state", state, sizeof state - 1);
+	sl = state_word(&v, 0, state, sizeof state - 1);
 	if (el < 0 || al < 0 || pc_tv_get_int(&v, 0, "port", &port) != 0 ||
 	        pc_tv_get_int(&v, 0, "node", &node) != 0 || !node) {
 		pc_tv_free(&v);
@@ -256,7 +262,8 @@ static void maybe_recover(perfd_t *p)
 	long long now = now_ms_lib();
 	int i;
 
-	if (p->is_child || now < p->next_recover_ms)
+	/* a bare handle holds no standbys: a dial would only be freed when it lands */
+	if (p->is_child || !p->want_spares || now < p->next_recover_ms)
 		return;
 	p->next_recover_ms = now + 1000;
 	for (i = 0; i < p->nmem; i++) {
@@ -320,6 +327,10 @@ int perfd_maintain(perfd_t *p)
 {
 	if (!p || p->is_child)
 		return 0;
+	if (p->async)
+		return async_refused(p);
+	if (pd_forked(p))
+		return -1;
 	if (p->poisoned)
 		return -1;
 	drain_notifications(p);
@@ -345,6 +356,12 @@ static void adopt_spare(perfd_t *p, int i)
 	for (j = i; j < p->nspare - 1; j++)
 		p->spare[j] = p->spare[j + 1];
 	p->nspare--;
+}
+
+/* a member's WEIGHTED share: its free MB, at least 1 and at most 2^20 */
+static long pd_weight(const struct pd_member *m)
+{
+	return m->free_mb < 1 ? 1 : m->free_mb > (1 << 20) ? (1 << 20) : m->free_mb;
 }
 
 /* choose the member this handle should work through, per policy, and
@@ -373,20 +390,21 @@ static void apply_policy(perfd_t *p)
 		break;
 	case PERFD_POLICY_WEIGHTED: {
 		/* random, weighted BY free space: the maximum would be a tie-break every client
-		 * resolves identically */
+		 * resolves identically.  Each weight is the server's number, so it is capped: 64
+		 * members of at most 2^20 MB sum below 2^32, and the draw never divides by a
+		 * truncated (or zero) total */
 		long total = 0, r;
 
 		for (i = 0; i < p->nmem; i++)
 			if (pd_spreadable(&p->mem[i]))
-				total += p->mem[i].free_mb > 0 ?
-					p->mem[i].free_mb : 1;
+				total += pd_weight(&p->mem[i]);
 		if (total <= 0)
 			break;
-		r = (long)(pd_rand(p) % (unsigned int)total);
+		r = (long)randombytes_uniform((uint32_t)total);
 		for (i = 0; i < p->nmem; i++) {
 			if (!pd_spreadable(&p->mem[i]))
 				continue;
-			r -= p->mem[i].free_mb > 0 ? p->mem[i].free_mb : 1;
+			r -= pd_weight(&p->mem[i]);
 			if (r < 0) {
 				best = i;
 				break;

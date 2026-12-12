@@ -70,6 +70,27 @@ $edge = str_repeat('e', 262052 - 200);
 $c2->get('edge', fn() => $edge);
 ok($c2->get('edge', fn() => 'miss') === $edge, 'a value just under the limit is stored');
 $c2->clear(); $other->clear();
+// T230: ids the extension refuses are kept from it - a long one is hashed under 4,096 bytes,
+// one holding a NUL is a logged miss, never a ValueError out of the pool
+$long = str_repeat('L', 5000);
+$c2->get($long, fn() => 'long');
+ok($c2->getItem($long)->isHit() && $c2->getItem($long)->get() === 'long', 'a 5,000-byte key is stored and read back');
+$nul = function (callable $f) {
+    try {
+        return $f();
+    } catch (\Throwable $e) {
+        return get_class($e) . ': ' . substr($e->getMessage(), 0, 60);
+    }
+};
+$r = $nul(fn() => $c2->get("a\0b", fn() => 'computed'));
+ok($r === 'computed', "get() of a key holding a NUL: the callback's value, nothing thrown (" . var_export($r, true) . ')');
+$r = $nul(fn() => $c2->hasItem("a\0b"));
+ok($r === false, 'hasItem() of it: false (' . var_export($r, true) . ')');
+$r = $nul(fn() => $c2->deleteItem("a\0b"));
+ok(is_bool($r), 'deleteItem() of it: a bool (' . var_export($r, true) . ')');
+$r = $nul(function () use ($c2) { $c2->saveDeferred($c2->getItem("n\0d")->set(1)); return $c2->commit(); });
+ok($r === false, 'a deferred save of it: commit() says false (' . var_export($r, true) . ')');
+$c2->clear();
 // S498: a namespace holding a glob character clears its own keys only
 $star = new PerfcachedAdapter($pc, 'c', 'ns*', 600);
 $near = new PerfcachedAdapter($pc, 'c', 'nsx', 600);

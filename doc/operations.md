@@ -343,19 +343,29 @@ each node from the live member list.  Before a node: every node
 `restart.safe`.  After its switch: a new pid on the version asked within
 `ready_s` (600), `ready` with its peers up within `gate_s` (90), the
 peers' record counts not fallen, every node restart-safe again; then it
-is `gated` and the next begins.  The first gate that fails stops the
+is `gated` and the next begins (`ready_s=` and `gate_s=` are whole seconds,
+1 to 86400, and `epoch=` a whole number: `ready_s=10m` is a usage error, not
+10 seconds).  The first gate that fails stops the
 roll: the driver reverts THAT node (`upgrade_revert`), leaves the nodes
 already rolled on the new build, and prints the three commands - revert
 this node, `rollback` the roll, `resume` it.  `abort` stops a running
-roll between nodes (it connects to nothing, so it works while the seed
+roll or rollback between nodes (it connects to nothing, so it works while the seed
 itself is restarting); `resume` re-reads the fleet and the journal and rolls
 only what is left; `rollback` reverts the rolled nodes in reverse order,
 the master first; `status` shows the plan, the journal and every node's
-live version, state and roll state.  A node that is unreachable is never
+live version, state and roll state.  One driver runs on a journal at a time:
+`start`, `resume` and `rollback` hold a lock on it, and a second is refused,
+as is a `plan` (its line would reset what the running driver journaled).
+The journal is what `resume` and `rollback` go by, so a line that cannot be
+written (a full disk) stops the driver before its next step.  The plan is
+read back word by word: `plan` refuses a tarball path, a `switch_cmd` or a
+version with a blank in it (`switch_cmd` names one program - put its
+arguments in a script), and a fleet of more than 64 members.  A node that is unreachable is never
 skipped: the roll stops until it is back.  `switch_cmd=<program>` replaces
 the daemon's switch and revert verbs with a program of yours (`<program>
-switch|revert <addr> <port> <node> <artifact> <sha256>`) - for a fleet on one
-host's loopback, or a package host's package manager.  A roll leaves the
+switch|revert <addr> <port> <node> <artifact> <sha256>`, run directly, with
+SIGPIPE and SIGCHLD at their defaults whatever perfcli was started with) - for
+a fleet on one host's loopback, or a package host's package manager.  A roll leaves the
 fleet on its committed wire epoch: once every node runs a build that speaks a newer one beside it,
 `upgrade commit epoch=<n>` raises it ([modes.md](modes.md), "The wire epoch").  A release
 that speaks no epoch of the fleet's, as 0.7.5 does not of 0.7.4's, is no

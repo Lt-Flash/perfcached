@@ -29,6 +29,12 @@ int clackf_report(struct clackf *f, uint64_t member, uint64_t oid,
 		uint32_t sincarn, uint64_t mark, long long now);
 /* every mark it reported forgotten (a keepalive without the group) */
 void clackf_clear(struct clackf *f, uint64_t member);
+/* a keepalive of its carrying a slice of its marks (@nspaces: how many it holds) was heard */
+void clackf_beat(struct clackf *f, uint64_t member, unsigned int nspaces);
+/* 1 once this incarnation of it has sent twice the beats a full rotation of its marks takes, in
+ * slices of @slice, plus two: a space it does not report by then is one it does not hold (a slice
+ * lost, or the rotation shifted by a space added or dropped, is covered by the second round) */
+int clackf_rotated(const struct clackf *f, uint64_t member, unsigned int slice);
 /* the member left the fleet: it is not counted any more */
 void clackf_forget(struct clackf *f, uint64_t member);
 /* its keepalive was heard at @now (ms): returns the one before (0: first, or unknown); a long gap with

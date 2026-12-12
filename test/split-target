@@ -1,0 +1,7 @@
+# 0.7.5.5 (split-only): <file> <most lines it may have at the release> - v0.7.5.5 is refused above any of
+# these (test/splittarget.sh, called by tools/publish-github.sh and check-fast).  Set 2026-12-02 from the
+# inventory (plan/0755-inventory.md) with the operator's approval of C27 and C28; not to be raised.
+src/cluster.c 2900
+src/upstream.c 3400
+src/verbs.c 3250
+src/proto.c 2050

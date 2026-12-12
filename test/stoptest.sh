@@ -28,9 +28,9 @@ make -C "$D/t" -j"$(nproc 2>/dev/null || echo 4)" perfcached > "$D/build.log" 2>
 cp "$D/t/perfcached" "$D/perfcached.nostop"
 # the reverted variant: the stop gate on the node's own claim again, and "stopped" for anything
 # that left the live set
-sed -i 's/ours = C.map_valid ? C.map.term : pc_term_current();/ours = pc_term_current();/' "$D/t/src/cluster.c"
-sed -i 's/} else if (bye_since(targets\[i\], bye_mark)) {/} else if (1 || bye_since(targets[i], bye_mark)) {/' "$D/t/src/cluster.c"
-grep -q "ours = pc_term_current();" "$D/t/src/cluster.c" && grep -q "} else if (1 || bye_since" "$D/t/src/cluster.c" ||
+sed -i 's/ours = C.map_valid ? C.map.term : pc_term_current();/ours = pc_term_current();/' "$D/t/src/clfleetop.c"
+sed -i 's/} else if (bye_since(targets\[i\], bye_mark)) {/} else if (1 || bye_since(targets[i], bye_mark)) {/' "$D/t/src/clfleetop.c"
+grep -q "ours = pc_term_current();" "$D/t/src/clfleetop.c" && grep -q "} else if (1 || bye_since" "$D/t/src/clfleetop.c" ||
 	{ echo "the S233 sed missed"; exit 1; }
 sed -i 's/if (0 \&\& pc_rdb_save_on_stop() != 0)/if (pc_rdb_save_on_stop() != 0)/' "$D/t/src/daemon.c"
 make -C "$D/t" -j"$(nproc 2>/dev/null || echo 4)" perfcached > "$D/build2.log" 2>&1 || {
@@ -187,7 +187,7 @@ formed() {
 			f="$f $(call $p '{"method":"stats"}' | python3 -c 'import json,sys
 try:
     c = json.load(sys.stdin)["result"]["cluster"]; m = c.get("map") or {}
-    print("%s/%s/%s" % (c.get("role") in ("member", "master"), m.get("usable"), m.get("seq")))
+    print("%s/%s/%s" % (c.get("role") in ("member", "backup", "master"), m.get("usable"), m.get("seq")))
 except Exception:
     print("x")' 2>/dev/null)"
 		done
@@ -346,7 +346,7 @@ all_down() { i=0
 	done; }
 # node 3 admitted: a queued joiner already follows the map but is in no peer table, so node 1's
 # fleet stop would not ask it
-joined3() { [ "$(cl 17341 peers_up)" = 2 ] && case "$(cl 17343 role)" in member|master) true;; *) false;; esac; }
+joined3() { [ "$(cl 17341 peers_up)" = 2 ] && case "$(cl 17343 role)" in member|backup|master) true;; *) false;; esac; }
 split_fleet() { # split_fleet <binary>: nodes 1+2, then 3 with term 50
 	for n in 1 2 3; do stop_kill $n; done
 	rm -rf "$D"/wal1 "$D"/wal2 "$D"/wal3 "$D"/n1.log "$D"/n2.log "$D"/n3.log "$D"/*.readies

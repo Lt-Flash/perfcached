@@ -6,7 +6,7 @@
   <br>libperfd
 </h1>
 
-The C client for perfcached: **libperfd 0.7.6.3**, for perfcached 0.7.5.3.
+The C client for perfcached: **libperfd 0.7.6.4**, for perfcached 0.7.5.7.
 Blocking calls with one thread per handle, pipelining, an opt-in
 event-loop surface, and a handle that follows the fleet - standby
 connections, failover, routing each key to its node.  It speaks the
@@ -72,6 +72,12 @@ the library does it once per secret per process, and a server that
 forks can call `perfd_psk_prepare(secrets)` in the parent so no worker
 derives.  `perfd_connect_unix(path, &o)` dials a Unix socket.
 
+A handle belongs to the process that opened it.  A child made by
+`fork()` shares its sockets and its encryption counters, so every call
+it makes on an inherited handle fails with `PERFD_E_STATE`: the child
+dials its own, and `perfd_free` on the inherited copy is safe (the
+parent's connection stays).  The library's sockets are close-on-exec.
+
 ## The options
 
 `perfd_opts`, initialised with `PERFD_OPTS_INIT` (or
@@ -80,12 +86,12 @@ field left 0 takes its default.
 
 | option | default | what it does |
 |---|---|---|
-| `secrets` | NULL (plaintext) | client secrets, tried in order |
-| `connect_timeout_ms` | 5000 | the whole dial, TCP and handshake |
+| `secrets` | NULL (plaintext) | client secrets, at most 8 (more is `PERFD_E_ARG`), tried in order |
+| `connect_timeout_ms` | 5000 | each address's TCP connect, and each secret's handshake (at most `io_timeout_ms`): a dial may take addresses x secrets of it |
 | `io_timeout_ms` | 5000 | each send and receive |
 | `call_timeout_ms` | 4 x `io_timeout_ms` (-1 none) | one blocking call's whole reply: a reply that trickles in, or notifications arriving on a subscribed handle, cannot hold a call longer; past it the link is given up as a lost reply (`PERFD_E_TRANSPORT`): on a fleet handle a read is tried on another member, a write is not sent again (0.7.6.3) |
-| `policy` | `PERFD_POLICY_FAILOVER` | where the handle works: `FAILOVER` stays where it connected; `ROUND_ROBIN` (random start per client), `LEAST_CONN` (most free arena) and `WEIGHTED` (random by free bytes) spread, and move one handle in N to a member that comes up, at its next call |
-| `spares` | 0 = one standby per other member (at most 8) | standby connections; `PERFD_SPARES_NONE` = a bare handle that learns no fleet |
+| `policy` | `PERFD_POLICY_FAILOVER` | where the handle works: `FAILOVER` stays where it connected; `ROUND_ROBIN` (random start per client), `LEAST_CONN` (of two members drawn at random, the one with more free arena) and `WEIGHTED` (random by free bytes) spread, and move one handle in N to a member that comes up, at its next call |
+| `spares` | 0 = one standby per other member (at most 8) | standby connections; `PERFD_SPARES_NONE` = no standbys and no member list at connect (pushes still teach it the fleet and a dead link can move it: add `pin` to keep it on its node) |
 | `refresh_ms` | 30000 | how often the member list is learned again |
 | `route_keys` | 0 | 1 = send each request to the node that holds its key (`shard`, `spread`, `store`) |
 | `route_hints` | 0 | 1 = in `proxy` mode, remember which node answered each key |
@@ -101,7 +107,15 @@ field left 0 takes its default.
 
 Every typed call returns -1 on an error (`perfd_error(p)` says why), else
 the value below.  Values are binary-safe; a buffer the library hands out
-is released with `perfd_free_value()`, never libc `free()`.
+is released with `perfd_free_value()`, never libc `free()`.  A NULL
+collection, key, field, channel, method or JSON text is -1 with
+`PERFD_E_ARG`, never a crash; `get`, `hget` and `jget` clear their value
+out-pointers first (NULL / 0 on a miss and on an error), and `get`'s and
+`hget`'s may be NULL.  Where a NULL has a meaning it keeps it: a NULL
+channel or pattern in the unsubscribes is every one, a NULL path in the
+JSON verbs is `$`, NULL params JSON in `perfd_command`, `perfd_append`
+and `perfd_submit` is none.  The rule covers the arguments, not the
+handle: a NULL handle is not checked by most calls - pass a live one.
 
 | call | returns |
 |---|---|
@@ -158,6 +172,17 @@ standbys: to route by key, keep a handle per node and pick it with
 `refresh_ms`, and at once after a membership push counts another fleet than its own; a member
 that joins or turns ready opens no standby behind its caller, who polls
 one fd.
+
+The library keeps no deadline on an event-loop handle: `connect_timeout_ms`
+and `io_timeout_ms` bound the blocking calls only.  A node that takes the
+TCP connection and says nothing leaves the handle `PERFD_ST_CONNECTING`,
+and a request it never answers never calls back, so the loop keeps its
+own timers and frees such a handle (`perfd_free` runs no callback still
+in flight).  `perfd_connect_async` resolves a host name with a blocking
+`getaddrinfo` - pass a numeric address to keep the loop unblocked - and
+uses the first address whose connect starts; it returns NULL
+(`perfd_error(NULL)`) when the name does not resolve or no connect could
+start.
 
 The blocking connect tries each of `opts.secrets` in turn; the event-loop
 connect (`perfd_connect_async`) tries the first only, since a second dial
@@ -373,8 +398,11 @@ established socket, not a new handshake.
   `perfd_server_version`, `perfd_routing`.
 - **An idle handle acts on nothing**: call `perfd_maintain(p)` from a
   timer, a few times a second, to drain pushes and re-dial down members.
-  A handle that FAILED is poisoned; `perfd_redial(p)` tries the members
-  it learned, the seed last.
+  A handle that FAILED is poisoned; `perfd_redial(p)` tries its
+  standbys, then a fresh dial to the members it learned (those not found
+  down first, the dead one last).  It keeps no seed: a handle that
+  learned no members (a standalone daemon, or `PERFD_SPARES_NONE` before
+  any push) cannot re-dial.
 
 **Notifications.**  `perfd_set_notify(p, cb, ctx)` hands the hook every
 push as JSON text (not NUL-terminated, valid during the call):

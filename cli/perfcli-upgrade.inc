@@ -2,6 +2,7 @@
  * switch_cmd=<program> runs `<program> switch|revert <addr> <port> <node> <artifact> <sha256>` */
 #include <stdarg.h>
 #include <fcntl.h>
+#include <sys/file.h>
 #include <sys/wait.h>
 #include <time.h>
 
@@ -24,9 +25,18 @@ struct uplan {
 	int epoch;                         /* `commit epoch=<n>` */
 };
 
+/* set once a journal line could not be written: resume and rollback trust the journal, and from
+ * here on it is missing what happened - the driver stops at its next step instead of rolling on */
+static int g_ujournal_lost;
+
+/* one line, on disk before the driver acts on it (a node journaled gated, switching or reverted
+ * is what a later resume or rollback goes by); -1 when it is not */
 static int ujournal_line(const struct uplan *pl, const char *fmt, ...)
 {
 	FILE *f = fopen(pl->journal, "a");
+	/* the open's reason, kept before the echo: a printf to a closed stdout (SIGPIPE is
+	 * ignored) sets errno to EPIPE, and the message would name that instead */
+	int err = f ? 0 : errno;
 	va_list ap;
 	char line[1024];
 
@@ -35,11 +45,57 @@ static int ujournal_line(const struct uplan *pl, const char *fmt, ...)
 	va_end(ap);
 	if (!g_quiet)
 		printf("%s\n", line);
-	if (!f)
+	if (f) {
+		errno = 0;
+		if (fprintf(f, "%lld %s\n", (long long)time(NULL), line) < 0 ||
+		    fflush(f) != 0 || fsync(fileno(f)) != 0)
+			err = errno ? errno : EIO;
+		if (fclose(f) != 0 && !err)
+			err = errno ? errno : EIO;
+	}
+	if (!err)
+		return 0;
+	g_ujournal_lost = 1;
+	fprintf(stderr, "upgrade: cannot write the journal %s (%s) - not recorded: %s\n",
+		pl->journal, strerror(err), line);
+	return -1;
+}
+
+/* the stop once a line was lost: nothing more is done that the journal would not know of */
+static int ujournal_lost_stop(const struct uplan *pl)
+{
+	fprintf(stderr, "upgrade: stopped - the journal %s could not be written, and resume and "
+		"rollback go by it; make it writable (space, its directory), check `upgrade status`, "
+		"then resume\n", pl->journal);
+	return 1;
+}
+
+/* the journal's lock while this process holds it (-1: not held) */
+static int g_ujournal_lockfd = -1;
+
+/* one driver per journal: plan, start, resume and rollback hold an exclusive lock on it while
+ * they run (a second driver would roll the nodes the first has not journaled yet a second time,
+ * and a plan line resets what the running one journaled).  The lock goes with the process, so a
+ * driver killed outright leaves none; close-on-exec, so the switch hook and what it starts do not
+ * keep it.  Opened for writing: on NFS flock() is an fcntl lock, and an exclusive one needs a
+ * descriptor open for writing (EBADF otherwise).  0 held, -2 another driver holds it, -1 error */
+static int ujournal_lock(const struct uplan *pl)
+{
+	int fd, e;
+
+	if (g_ujournal_lockfd >= 0)
+		return 0;
+	fd = open(pl->journal, O_WRONLY | O_APPEND | O_CREAT | O_CLOEXEC, 0666);
+	if (fd < 0)
 		return -1;
-	fprintf(f, "%lld %s\n", (long long)time(NULL), line);
-	fclose(f);
-	return 0;
+	if (flock(fd, LOCK_EX | LOCK_NB) == 0) {
+		g_ujournal_lockfd = fd;
+		return 0;
+	}
+	e = errno;
+	close(fd);
+	errno = e;
+	return e == EWOULDBLOCK ? -2 : -1;
 }
 
 static long long jnumv(const char *res, const char *key)
@@ -98,10 +154,26 @@ static const char *jobj(const char *res, const char *key)   /* "key":{ ... */
 	return *p == '{' ? p : NULL;
 }
 
+/* does a build of @ver count its read-through copies in a collection's "entries" (0.7.5.5 on) */
+static int ver_counts_copies(const char *ver)
+{
+	int v[4] = { 0, 0, 0, 0 }, k;
+	static const int from[4] = { 0, 7, 5, 5 };
+
+	if (sscanf(ver, "%d.%d.%d.%d", &v[0], &v[1], &v[2], &v[3]) < 3)
+		return 0;
+	for (k = 0; k < 4; k++)
+		if (v[k] != from[k])
+			return v[k] > from[k];
+	return 1;
+}
+
 /* the records a node holds: the top-level "entries" of each object in its stats' "collections",
  * summed - not every "entries" in the text, which mixes in the fleet's and the negative cache's;
+ * less the read-through copies when @copies_in (0.7.5.5 on counts them in entries): those come
+ * back as they are read, not at a restart, so they are no measure of what a restart kept;
  * @shard (may be NULL) is set when one of them is in shard mode */
-static long long jcollections(const char *res, int *shard)
+static long long jcollections(const char *res, int *shard, int copies_in)
 {
 	static const char pat[] = "\"collections\":[";
 	const char *p = res ? strstr(res, pat) : NULL;
@@ -125,6 +197,12 @@ static long long jcollections(const char *res, int *shard)
 
 				if (e)
 					sum += strtoll(e, NULL, 10);
+				e = copies_in ? jtop(p, "upstream") : NULL;
+				while (e && *e == ' ')
+					e++;
+				e = e && *e == '{' ? jtop(e, "shadow_entries") : NULL;
+				if (e)
+					sum -= strtoll(e, NULL, 10);
 				e = jtop(p, "mode");
 				if (shard && e && !strncmp(e, "\"shard\"", 7))
 					*shard = 1;
@@ -251,7 +329,7 @@ static int unode_read(struct unode *n)
 			n->ecommit = n->emin = n->emax = 0;
 		}
 	}
-	n->entries = jcollections(r, &n->shard);
+	n->entries = jcollections(r, &n->shard, ver_counts_copies(n->ver));
 	n->reach = 1;
 	perfd_free_value(r);
 	perfd_free(h);
@@ -326,8 +404,14 @@ static int ujournal_plan(struct uplan *pl)
 			continue;
 		p += 6;
 		line[strcspn(line, "\r\n")] = 0;
-		sscanf(p, "artifact=%511s sha256=%64s version=%47s ready_s=%d gate_s=%d seed=%127s",
-			pl->artifact, pl->sha, pl->version, &pl->ready_s, &pl->gate_s, pl->seed);
+		/* all six, the sha256 whole: a plan cut short (a blank in a value) would roll with an
+		 * empty sha256, which strstr finds staged everywhere */
+		if (sscanf(p, "artifact=%511s sha256=%64s version=%47s ready_s=%d gate_s=%d seed=%127s",
+		        pl->artifact, pl->sha, pl->version, &pl->ready_s, &pl->gate_s, pl->seed) != 6 ||
+		    strlen(pl->sha) != 64) {
+			found = -1;            /* the last plan line is the plan */
+			continue;
+		}
 		pl->switch_cmd[0] = 0;
 		pl->fleet_epoch = 0;
 		{
@@ -343,7 +427,63 @@ static int ujournal_plan(struct uplan *pl)
 		found = 1;
 	}
 	fclose(f);
-	return found ? 0 : -1;
+	return found > 0 ? 0 : found < 0 ? -2 : -1;
+}
+
+/* the plan line is read back word by word: a value with a blank in it would come back cut - the
+ * artifact without its sha256 after it, a switch_cmd with arguments as another program */
+static const char *uplan_blank(const struct uplan *pl)
+{
+	static const char sp[] = " \t\r\n";
+
+	if (strpbrk(pl->artifact, sp))
+		return "the tarball's path";
+	if (strpbrk(pl->switch_cmd, sp))
+		return "switch_cmd";
+	if (strpbrk(pl->version, sp))
+		return "version";
+	if (strpbrk(pl->seed, sp))
+		return "the seed's address";
+	return NULL;
+}
+
+/* the members the seed's "members" reply lists, a member gone left out; -1 when unreadable */
+static int umembers_live(const char *res)
+{
+	size_t n = strlen(res);
+	int maxt = (int)(n / 2) + 8, ntok, arr, i, live = 0;
+	struct pc_jtok *t = malloc(sizeof *t * (size_t)maxt);
+
+	if (!t)
+		return -1;
+	ntok = pc_json_parse(res, n, t, maxt);
+	arr = ntok > 0 && t[0].type == PC_J_OBJ ? pc_json_get(res, t, ntok, 0, "members") : -1;
+	if (arr < 0 || t[arr].type != PC_J_ARR) {
+		free(t);
+		return -1;
+	}
+	for (i = arr + 1; i < ntok; i++) {
+		int st;
+
+		if (t[i].parent != arr || t[i].type != PC_J_OBJ)
+			continue;
+		st = pc_json_get(res, t, ntok, i, "state");
+		if (st < 0 || !pc_json_streq(res, &t[st], "gone"))
+			live++;
+	}
+	free(t);
+	return live;
+}
+
+/* the fleet's size from the seed's own list: the handle's learned table and this driver's hold
+ * UP_MAX_NODES, and a larger fleet would be rolled up to that many and reported done; -1 unknown */
+static int ufleet_size(void)
+{
+	char *r = perfd_members(g_p);
+	int n = r ? umembers_live(r) : -1;
+
+	perfd_free_value(r);
+	return n;
 }
 
 /* the nodes the journal says reached "gated" since the last plan line, in
@@ -416,6 +556,21 @@ static void udefault_journal(struct uplan *pl)
 		home ? home : ".", seed);
 }
 
+/* a numeric option's value, the whole word as perfcli's numeric words are (atoi took
+ * ready_s=10m for 10 seconds, epoch=5x for 5 and gate_s=abc for 0); -1 and said so otherwise */
+static int uopt_num(const char *a, size_t kl, long long lo, long long hi, int *v)
+{
+	long long nv;
+
+	if (num_word(a + kl, lo, hi, &nv) != 0) {
+		fprintf(stderr, "upgrade: %.*s'%s' is not a whole number in %lld..%lld\n", (int)kl, a,
+			a + kl, lo, hi);
+		return -1;
+	}
+	*v = (int)nv;
+	return 0;
+}
+
 static int uopts(struct uplan *pl, int argc, char **argv)
 {
 	int i;
@@ -429,13 +584,16 @@ static int uopts(struct uplan *pl, int argc, char **argv)
 			snprintf(pl->version, sizeof pl->version, "%s", a + 8);
 		else if (!strncmp(a, "switch_cmd=", 11))
 			snprintf(pl->switch_cmd, sizeof pl->switch_cmd, "%s", a + 11);
-		else if (!strncmp(a, "ready_s=", 8))
-			pl->ready_s = atoi(a + 8);
-		else if (!strncmp(a, "gate_s=", 7))
-			pl->gate_s = atoi(a + 7);
-		else if (!strncmp(a, "epoch=", 6))
-			pl->epoch = atoi(a + 6);
-		else {
+		else if (!strncmp(a, "ready_s=", 8)) {
+			if (uopt_num(a, 8, 1, 86400, &pl->ready_s) != 0)
+				return -1;
+		} else if (!strncmp(a, "gate_s=", 7)) {
+			if (uopt_num(a, 7, 1, 86400, &pl->gate_s) != 0)
+				return -1;
+		} else if (!strncmp(a, "epoch=", 6)) {
+			if (uopt_num(a, 6, 1, INT_MAX, &pl->epoch) != 0)
+				return -1;
+		} else {
 			fprintf(stderr, "upgrade: unknown word '%s'\n", a);
 			return -1;
 		}
@@ -469,6 +627,40 @@ struct urel {
 	int emin, emax;
 };
 
+/* a SIGCHLD ignored (SIG_IGN, or SA_NOCLDWAIT) is inherited across exec from whoever started
+ * perfcli: the kernel then reaps the hook or tar itself, waitpid fails with ECHILD and a switch
+ * that exited 0 reads as failed - the default is put back before a fork, as spawnio does */
+static void uchild_wait_default(void)
+{
+	struct sigaction sa;
+
+	if (sigaction(SIGCHLD, NULL, &sa) != 0)
+		return;
+	if (sa.sa_handler != SIG_IGN && !(sa.sa_flags & SA_NOCLDWAIT))
+		return;
+	memset(&sa, 0, sizeof sa);
+	sa.sa_handler = SIG_DFL;
+	sigemptyset(&sa.sa_mask);
+	sigaction(SIGCHLD, &sa, NULL);
+}
+
+/* in the child, before exec: perfcli ignores SIGPIPE, and an ignored signal is inherited across
+ * exec - the hook and what it starts get the defaults back (a `cmd | head` in a hook ends cmd
+ * quietly, as it does in any shell, rather than failing it with EPIPE under pipefail) */
+static void uchild_signals(void)
+{
+	signal(SIGPIPE, SIG_DFL);
+	signal(SIGCHLD, SIG_DFL);
+}
+
+static int uwait(pid_t pid, int *st)
+{
+	while (waitpid(pid, st, 0) < 0)
+		if (errno != EINTR)
+			return -1;
+	return 0;
+}
+
 static int utar(char *const av[], char *out, size_t cap)
 {
 	int fd[2], st;
@@ -478,6 +670,7 @@ static int utar(char *const av[], char *out, size_t cap)
 
 	if (pipe(fd) != 0)
 		return -1;
+	uchild_wait_default();
 	pid = fork();
 	if (pid < 0) {
 		close(fd[0]);
@@ -492,6 +685,7 @@ static int utar(char *const av[], char *out, size_t cap)
 			dup2(nul, 2);
 		close(fd[0]);
 		close(fd[1]);
+		uchild_signals();
 		execvp(av[0], av);
 		_exit(127);
 	}
@@ -506,7 +700,7 @@ static int utar(char *const av[], char *out, size_t cap)
 	}
 	close(fd[0]);
 	out[got] = 0;
-	if (waitpid(pid, &st, 0) < 0 || !WIFEXITED(st) || WEXITSTATUS(st) != 0)
+	if (uwait(pid, &st) < 0 || !WIFEXITED(st) || WEXITSTATUS(st) != 0)
 		return -1;
 	return (int)got;
 }
@@ -628,14 +822,16 @@ static int uhook(const struct uplan *pl, const char *op, const struct unode *u)
 
 	snprintf(port, sizeof port, "%d", u->port);
 	snprintf(node, sizeof node, "%d", u->node);
+	uchild_wait_default();
 	pid = fork();
 	if (pid < 0)
 		return -1;
 	if (pid == 0) {
+		uchild_signals();
 		execvp(av[0], av);
 		_exit(127);
 	}
-	if (waitpid(pid, &st, 0) < 0)
+	if (uwait(pid, &st) < 0)
 		return -1;
 	return WIFEXITED(st) ? WEXITSTATUS(st) : -1;
 }
@@ -841,8 +1037,15 @@ static int uroll(struct uplan *pl, int resume)
 
 	uabort_clear(pl);
 	ng = ujournal_gated(pl, gated, UP_MAX_NODES, &done);
-	ujournal_line(pl, "%s version=%s gated_before=%d", resume ? "resume" : "start",
-		pl->version, ng);
+	if (ujournal_line(pl, "%s version=%s gated_before=%d", resume ? "resume" : "start",
+	        pl->version, ng) != 0)
+		return ujournal_lost_stop(pl);
+	n = ufleet_size();
+	if (n > UP_MAX_NODES) {
+		ujournal_line(pl, "stop reason=fleet-too-large members=%d - this driver rolls at most "
+			"%d; nothing switched", n, UP_MAX_NODES);
+		return 1;
+	}
 	n = ufleet_read(ns, UP_MAX_NODES);
 	if (n <= 0) {
 		ujournal_line(pl, "stop reason=no-fleet (the seed answered no members)");
@@ -870,6 +1073,8 @@ static int uroll(struct uplan *pl, int resume)
 			uabort_clear(pl);
 			return 1;
 		}
+		if (g_ujournal_lost)
+			return ujournal_lost_stop(pl);
 		n = uwait_safe(pl, ns, n, 0, -1);
 		if (n < 0)
 			return 1;
@@ -920,8 +1125,10 @@ static int uroll(struct uplan *pl, int resume)
 			old_pid = -1;
 			goto gates;
 		}
-		ujournal_line(pl, "node=%d addr=%s:%d event=switching from=%s role=%s pid=%lld",
-			u->node, u->addr, u->port, u->ver, u->role, old_pid);
+		/* a switch the journal does not hold is one a rollback would not take back */
+		if (ujournal_line(pl, "node=%d addr=%s:%d event=switching from=%s role=%s pid=%lld",
+		        u->node, u->addr, u->port, u->ver, u->role, old_pid) != 0)
+			return ujournal_lost_stop(pl);
 		if (pl->switch_cmd[0]) {
 			rc = uhook(pl, "switch", u);
 			if (rc != 0) {
@@ -1001,8 +1208,10 @@ gates:
 		n = uwait_safe(pl, ns, n, u->node, -1);
 		if (n < 0)
 			return 1;
-		ujournal_line(pl, "node=%d addr=%s:%d event=gated version=%s", u->node,
-			u->addr, u->port, pl->version);
+		/* a gate the journal does not hold: a resume would switch the node again */
+		if (ujournal_line(pl, "node=%d addr=%s:%d event=gated version=%s", u->node,
+		        u->addr, u->port, pl->version) != 0)
+			return ujournal_lost_stop(pl);
 		if (ng < UP_MAX_NODES)
 			gated[ng++] = u->node;
 		sleep(2);
@@ -1028,6 +1237,12 @@ static int urollback(struct uplan *pl)
 	}
 	for (i = ng - 1; i >= 0; i--)
 		todo[nt++] = gated[i];
+	n = ufleet_size();
+	if (n > UP_MAX_NODES) {
+		ujournal_line(pl, "stop reason=fleet-too-large members=%d - this driver rolls at most "
+			"%d; nothing reverted", n, UP_MAX_NODES);
+		return 1;
+	}
 	n = ufleet_read(ns, UP_MAX_NODES);
 	if (n <= 0) {
 		ujournal_line(pl, "stop reason=no-fleet");
@@ -1046,10 +1261,21 @@ static int urollback(struct uplan *pl)
 			return 1;
 		}
 	peers = n - 1;
-	ujournal_line(pl, "rollback nodes=%d (the last rolled first)", nt);
+	if (ujournal_line(pl, "rollback nodes=%d (the last rolled first)", nt) != 0)
+		return ujournal_lost_stop(pl);
 	for (i = 0; i < nt; i++) {
-		struct unode *u = ufind(ns, n, todo[i]);
+		struct unode *u;
 
+		/* between nodes, as the roll does: `upgrade abort` says the driver stops */
+		if (uabort_wanted(pl)) {
+			ujournal_line(pl, "stop reason=abort (asked; the rollback stopped between "
+				"nodes)");
+			uabort_clear(pl);
+			return 1;
+		}
+		if (g_ujournal_lost)
+			return ujournal_lost_stop(pl);
+		u = ufind(ns, n, todo[i]);
 		if (!u || !u->reach) {
 			ujournal_line(pl, "stop reason=unreachable node=%d - resume the rollback when it is back",
 				todo[i]);
@@ -1066,13 +1292,18 @@ static int urollback(struct uplan *pl)
 		u = ufind(ns, n, todo[i]);
 		if (!u)
 			return 1;
-		ujournal_line(pl, "node=%d addr=%s:%d event=reverting from=%s", u->node, u->addr,
-			u->port, u->ver);
+		if (ujournal_line(pl, "node=%d addr=%s:%d event=reverting from=%s", u->node,
+		        u->addr, u->port, u->ver) != 0)
+			return ujournal_lost_stop(pl);
 		if (urevert_node(pl, u, peers) != 0) {
 			ujournal_line(pl, "stop reason=node-%d-not-reverted - look at it now", u->node);
 			return 1;
 		}
 	}
+	/* a line lost in the loop (the last node's "reverted" is checked by no later step): the
+	 * journal does not hold what was done, and status and a second rollback go by it */
+	if (g_ujournal_lost)
+		return ujournal_lost_stop(pl);
 	/* done when every rolled node runs the build its switch left, not when the journal says so */
 	n = ufleet_read(ns, UP_MAX_NODES);
 	for (i = 0; i < nt; i++) {
@@ -1085,7 +1316,8 @@ static int urollback(struct uplan *pl)
 			return 1;
 		}
 	}
-	ujournal_line(pl, "rollback done");
+	if (ujournal_line(pl, "rollback done") != 0)
+		return ujournal_lost_stop(pl);
 	return 0;
 }
 
@@ -1141,6 +1373,16 @@ static int upgrade_cmd(int argc, char **argv)
 			return 2;
 		}
 		snprintf(pl.artifact, sizeof pl.artifact, "%s", argv[1]);
+		{
+			const char *w = uplan_blank(&pl);
+
+			if (w) {
+				fprintf(stderr, "upgrade plan: %s has a blank in it, and the journal is "
+					"read back word by word - refused (switch_cmd names one program: "
+					"put its arguments in a script)\n", w);
+				return 2;
+			}
+		}
 		if (ufile_sha256(pl.artifact, pl.sha, sizeof pl.sha) != 0) {
 			fprintf(stderr, "upgrade plan: cannot read %s\n", pl.artifact);
 			return 2;
@@ -1154,12 +1396,35 @@ static int upgrade_cmd(int argc, char **argv)
 				mkdir(dir, 0700);
 			}
 		}
+		/* a plan line resets the gated and switched history resume and rollback read: not
+		 * while a driver runs on the journal */
+		{
+			int lk = ujournal_lock(&pl);
+
+			if (lk == -2) {
+				fprintf(stderr, "upgrade plan: a driver is running on %s (it holds the "
+					"journal's lock), and a plan now would reset what it has journaled - "
+					"refused; `upgrade abort` stops it\n", pl.journal);
+				return 2;
+			}
+			if (lk != 0) {
+				fprintf(stderr, "upgrade plan: cannot open %s: %s\n", pl.journal,
+					strerror(errno));
+				return 2;
+			}
+		}
 		/* the epoch the fleet speaks and each member's range: a roll keeps the fleet on its
 		 * committed epoch; the commit is its own step after the roll (upgrade commit) */
 		{
 			struct unode ns[UP_MAX_NODES];
-			int n = ufleet_read(ns, UP_MAX_NODES), i;
+			int n = ufleet_size(), i;
 
+			if (n > UP_MAX_NODES) {
+				fprintf(stderr, "upgrade plan: the fleet has %d members and this driver "
+					"rolls at most %d - refused\n", n, UP_MAX_NODES);
+				return 1;
+			}
+			n = ufleet_read(ns, UP_MAX_NODES);
 			pl.fleet_epoch = 0;
 			for (i = 0; i < n; i++) {
 				if (ns[i].reach && ns[i].ecommit && !pl.fleet_epoch)
@@ -1282,10 +1547,34 @@ static int upgrade_cmd(int argc, char **argv)
 		}
 		return 0;
 	}
-	if (ujournal_plan(&pl) != 0) {
-		fprintf(stderr, "upgrade %s: no plan in %s - run 'upgrade plan' first\n", sub,
-			pl.journal);
-		return 2;
+	{
+		int jp = ujournal_plan(&pl);
+
+		if (jp == -2) {
+			fprintf(stderr, "upgrade %s: the plan in %s cannot be read back whole (a blank "
+				"in a value?) - run 'upgrade plan' again\n", sub, pl.journal);
+			return 2;
+		}
+		if (jp != 0) {
+			fprintf(stderr, "upgrade %s: no plan in %s - run 'upgrade plan' first\n", sub,
+				pl.journal);
+			return 2;
+		}
+	}
+	if (!strcmp(sub, "start") || !strcmp(sub, "resume") || !strcmp(sub, "rollback")) {
+		int lk = ujournal_lock(&pl);
+
+		if (lk == -2) {
+			fprintf(stderr, "upgrade %s: another driver is running on %s (it holds the "
+				"journal's lock) - one at a time; `upgrade abort` stops it\n", sub,
+				pl.journal);
+			return 2;
+		}
+		if (lk != 0) {
+			fprintf(stderr, "upgrade %s: cannot open %s: %s\n", sub, pl.journal,
+				strerror(errno));
+			return 2;
+		}
 	}
 	if (!strcmp(sub, "start"))
 		return uroll(&pl, 0);

@@ -326,9 +326,9 @@ echo "$PG" | grep -qF "<span class=modeb" && echo "$PG" | grep -qF ".modeb[hidde
 	|| bad "10-19: no mode badge or no separators under the fleet and collections tables"
 echo "$PG" | grep -qF "function entc(x,FG,LB,cpe)" && echo "$PG" | grep -qF "Redis copies here" \
 	&& echo "$PG" | grep -qF "function memr(x)" && echo "$PG" | grep -qF "memr(x)+upr(x)" && echo "$PG" | grep -qF "mtog(x)" \
-	&& echo "$PG" | grep -qF "<th class=n title=\"the records this member holds, over all its collections\">records</th>" \
+	&& echo "$PG" | grep -qF "<th class=n title=\"the entries this member holds, over all its collections - records and read-through copies\">entries</th>" \
 	&& echo "$PG" | grep -qF "drawFleetTab(d.members,d.distinct)" && ! echo "$PG" | grep -qF "for(j=0;j<cols.length;j++)h+='<th" \
-	&& ok "12nx: the fleet table describes the nodes (records, Redis copies); each collection opens its members; records and copies apart; the sketch estimate read" \
+	&& ok "12nx: the fleet table describes the nodes (entries, of them Redis copies); each collection opens its members; records and copies apart; the sketch estimate read" \
 	|| bad "12nx: the fleet table still has a column per collection, or no per-member rows"
 # the merged estimate stands for the fleet only when every reporting member sent its sketch; else
 # store mode's lower bound, not a partial union that can count low

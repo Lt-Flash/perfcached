@@ -184,6 +184,9 @@ int pc_upstream_drain_ctl(const char *col, size_t collen, int stop,
 int pc_upstream_upfill_ctl(const char *col, size_t collen, int stop,
 		int check, const char **msg);
 
+/* the read-through copies a collection holds (its upstreams' shadows, 0 without one): counted in
+ * its /stats entries and its /metrics gauge beside the records (0.7.5.5) */
+long long pc_upstream_copies(const char *col, size_t collen);
 /* the collection's `upstream` block in stats (nothing for a collection
  * without one) */
 void pc_upstream_stats_tree(struct pc_tw *out, const char *col, size_t collen);

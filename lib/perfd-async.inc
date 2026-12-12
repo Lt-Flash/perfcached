@@ -9,19 +9,20 @@
 
 static int wbuf_room(perfd_t *p, size_t more)
 {
-	if (p->wlen + more <= p->wcap)
-		return 0;
-	while (p->wcap < p->wlen + more)
-		p->wcap = p->wcap ? p->wcap * 2 : 65536;
-	{
-		void *nb = realloc(p->w, p->wcap);
+	size_t cap = p->wcap;
+	void *nb;
 
-		if (!nb) {
-			p->poisoned = 1;
-			return errk(p, PERFD_E_NOMEM, "out of memory");
-		}
-		p->w = nb;
+	if (p->wlen + more <= cap)
+		return 0;
+	while (cap < p->wlen + more)
+		cap = cap ? cap * 2 : 65536;
+	nb = grow_wiped(p->w, p->wlen, p->wcap, cap, p->w_secret);
+	if (!nb) {
+		p->poisoned = 1;
+		return errk(p, PERFD_E_NOMEM, "out of memory");
 	}
+	p->w = nb;
+	p->wcap = cap;
 	return 0;
 }
 
@@ -42,7 +43,7 @@ static int wbuf_put(perfd_t *p, const char *b, size_t n)
 
 		while (cap < p->wstlen + n)
 			cap *= 2;
-		nb = realloc(p->wst, cap);
+		nb = grow_wiped(p->wst, p->wstlen, p->wstcap, cap, p->w_secret);
 		if (!nb) {
 			p->poisoned = 1;
 			return errk(p, PERFD_E_NOMEM, "out of memory");
@@ -106,6 +107,13 @@ static int wbuf_push(perfd_t *p)
 		return -1;
 	}
 	p->woff = p->wlen = 0;
+	/* all sent, and sealed before that: an enable frame's plaintext goes from both buffers */
+	if (p->w_secret) {
+		sodium_memzero(p->w, p->wcap);
+		if (p->wst)
+			sodium_memzero(p->wst, p->wstcap);
+		p->w_secret = 0;
+	}
 	return 0;
 }
 
@@ -271,6 +279,7 @@ static void call_fire(perfd_t *p, unsigned long long id, char *result,
 			int render = p->calls[i].render;
 
 			p->calls[i] = p->calls[--p->ncalls];
+			p->fire_id = id;
 			if (!cb) {
 				free(result);
 				return;
@@ -299,6 +308,7 @@ static void call_fail_all(perfd_t *p, const char *why)
 	while (p->ncalls && !p->free_req) {
 		struct pd_call c = p->calls[--p->ncalls];
 
+		p->fire_id = c.id;
 		if (c.cb)
 			c.cb(NULL, 0, why, c.ctx);
 	}
@@ -317,6 +327,7 @@ static int hs_build_msg1(perfd_t *p)
 	pc_hs_init_initiator(&p->hs, prologue, 1);
 	if (pc_hs_write_msg1(&p->hs, psk, ver, p->want_enc ? 1 : 2, msg + 3, &mlen) != 0) {
 		sodium_memzero(psk, sizeof psk);
+		sodium_memzero(&p->hs, sizeof p->hs);
 		return errk(p, PERFD_E_NOMEM, "handshake build failed");
 	}
 	sodium_memzero(psk, sizeof psk);
@@ -338,7 +349,7 @@ static int hs_take_msg2(perfd_t *p)
 	uint8_t m2[PERFD_HS_MAX], pay[PERFD_HS_MAX];
 	uint8_t rec[2 + PC_HS_SWITCH_LEN + PC_NOISE_TAGLEN];
 	size_t cl, plen = 0;
-	int rl;
+	int rl, hr;
 
 	if (p->cinlen < 2)
 		return 0;
@@ -363,8 +374,11 @@ static int hs_take_msg2(perfd_t *p)
 	memcpy(m2, p->cin + 2, cl);
 	memmove(p->cin, p->cin + 2 + cl, p->cinlen - 2 - cl);
 	p->cinlen -= 2 + cl;
-	if (pc_hs_read_msg2(&p->hs, m2, cl, pay, &plen, &p->cs_send,
-	        &p->cs_recv) != 0) {
+	hr = pc_hs_read_msg2(&p->hs, m2, cl, pay, &plen, &p->cs_send, &p->cs_recv);
+	/* the handshake state (ephemeral key, chaining key) is done with either way: the handle
+	 * lives on for the connection's life and must not carry it */
+	sodium_memzero(&p->hs, sizeof p->hs);
+	if (hr != 0) {
 		p->poisoned = 1;
 		return errk(p, PERFD_E_AUTH, "handshake failed (wrong secret?)");
 	}
@@ -449,7 +463,7 @@ perfd_t *perfd_connect_async(const char *host, int port,
 		return NULL;
 	}
 	for (ai = res; ai; ai = ai->ai_next) {
-		p->fd = socket(ai->ai_family, ai->ai_socktype, 0);
+		p->fd = pd_socket(ai->ai_family, ai->ai_socktype);
 		if (p->fd < 0)
 			continue;
 		fl = fcntl(p->fd, F_GETFL, 0);
@@ -478,14 +492,19 @@ static int submit_framed(perfd_t *p, perfd_reply_cb cb, void *ctx,
 {
 	if (call_add(p, p->next_id, cb, ctx, render) != 0) {
 		p->qlen = 0;
+		q_wipe(p);
 		return -1;
 	}
+	/* an enable frame moves on to the write buffers, wiped there once they drain */
+	p->w_secret |= p->q_secret;
 	if (wbuf_put(p, p->q, p->qlen) != 0) {
 		p->qlen = 0;
+		q_wipe(p);
 		p->ncalls--;           /* the -1 reports this one */
 		return -1;
 	}
 	p->qlen = 0;
+	q_wipe(p);
 	if (!p->eager_push)
 		return 0;              /* batched; goes out on write-readiness */
 	if (wbuf_push(p) < 0) {
@@ -502,6 +521,8 @@ static int submit_ok(perfd_t *p)
 {
 	if (!p->async)
 		return errk(p, PERFD_E_STATE, "not an async handle");
+	if (pd_forked(p))
+		return -1;
 	if (p->poisoned)
 		return errk(p, PERFD_E_TRANSPORT, "connection poisoned");
 	if (p->st != PERFD_ST_READY)
@@ -533,6 +554,8 @@ int perfd_submit(perfd_t *p, const char *method, const char *params_json,
 	if (json_to_tree(p, params_json, &w) != 0)
 		return -1;
 	rc = submit_tree(p, method, w.b, w.n, cb, ctx, 1);
+	if (w.b && method && !strcmp(method, "enable"))
+		sodium_memzero(w.b, w.n);      /* the params tree holds the secret */
 	pc_tw_free(&w);
 	return rc;
 }
@@ -673,6 +696,7 @@ static int perfd_read_ready_in(perfd_t *p)
 		}
 		/* call_fire owns and frees its reply; result points into rbuf */
 		if (result && !(result = dup_reply(p, result, rlen))) {
+			p->poisoned = 1;       /* this reply is lost to its callback */
 			p->st = PERFD_ST_FAILED;
 			call_fail_all(p, p->err);
 			return -1;
@@ -685,20 +709,27 @@ static int perfd_read_ready_in(perfd_t *p)
 	return 0;
 }
 
+/* a forked child's readiness call touches neither the parent's socket nor its callbacks */
 int perfd_push(perfd_t *p)
 {
+	if (pd_forked(p))
+		return -1;
 	p->disp++;
 	return disp_leave(p, perfd_push_in(p));
 }
 
 int perfd_write_ready(perfd_t *p)
 {
+	if (pd_forked(p))
+		return -1;
 	p->disp++;
 	return disp_leave(p, perfd_write_ready_in(p));
 }
 
 int perfd_read_ready(perfd_t *p)
 {
+	if (pd_forked(p))
+		return -1;
 	p->disp++;
 	return disp_leave(p, perfd_read_ready_in(p));
 }

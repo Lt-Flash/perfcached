@@ -54,9 +54,9 @@ grep -qE 'in->(epoch|committed|features|sole_witness)\);|if \(in->(ncfg > 0|ext|
 	grep -q 'len < 88 + 11' "$D/t/src/clmemb.c" ||
 	{ echo "the clmemb.c sed missed - the frame's tail did not go"; exit 1; }
 # and the reading side: a build without the field checks it at none of the three doors (step 5)
-sed -i 's/if (!epoch_ok(/if (0 \&\& !epoch_ok(/' "$D/t/src/cluster.c"
-[ "$(grep -c 'if (0 && !epoch_ok(' "$D/t/src/cluster.c")" = 3 ] ||
-	{ echo "the cluster.c sed missed - $(grep -c 'if (0 && !epoch_ok(' "$D/t/src/cluster.c") of 3 door checks short-circuited"; exit 1; }
+sed -i 's/if (!epoch_ok(/if (0 \&\& !epoch_ok(/' "$D/t/src/cluster.c" "$D/t/src/cljoin.c" "$D/t/src/clmember.c"
+[ "$(cat "$D/t/src/cluster.c" "$D/t/src/cljoin.c" "$D/t/src/clmember.c" | grep -c 'if (0 && !epoch_ok(')" = 3 ] ||
+	{ echo "the cluster.c sed missed - $(cat "$D/t/src/cluster.c" "$D/t/src/cljoin.c" "$D/t/src/clmember.c" | grep -c 'if (0 && !epoch_ok(') of 3 door checks short-circuited"; exit 1; }
 sed -i 's/^\(#define CLMEMB_ALIVE_LEN *(88 + 56 \* CLMEMB_COLS_BEAT + \)15)/\111)/;
 	s/^\(#define CLMEMB_JOINREQ_LEN *\)43$/\142/; s/^\(#define CLMEMB_MALIVE_LEN *\)41$/\139/' \
 	"$D/t/src/clmemb.h"

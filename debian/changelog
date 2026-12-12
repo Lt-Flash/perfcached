@@ -1,3 +1,37 @@
+perfcached (0.7.5.7-1) unstable; urgency=medium
+
+  * 0.7.5.7 (libperfd 0.7.6.4): /stats cluster.role names the backup;
+    the remaining code-review findings fixed in libperfd (fork guard,
+    close-on-exec, error kinds, secrets wiped), perfcli and its upgrade
+    driver, perfdump, perfload and the dashboard (config value rule,
+    login lockout).  Rolls from 0.7.5.x node by node.
+
+ -- Yury Kirsanov <yury@kfi.net.au>  Sat, 12 Dec 2026 12:00:00 +1100
+
+perfcached (0.7.5.6-1) unstable; urgency=medium
+
+  * 0.7.5.6 (libperfd 0.7.6.3): dashboard fixes - its per-member handles
+    stay on their own node (a restarted member no longer has another
+    node answer for it), the fleet check reads each node's own peers_up
+    (not its lane's), and the cards a fleet warning names blink.  The
+    daemon is that of 0.7.5.5.  Rolls from 0.7.5.x node by node.
+
+ -- Yury Kirsanov <yury@kfi.net.au>  Fri, 11 Dec 2026 10:00:00 +1100
+
+perfcached (0.7.5.5-1) unstable; urgency=medium
+
+  * 0.7.5.5 (libperfd 0.7.6.3): the largest source files cut into
+    modules, each with its own unit test, and small fixes (an IPv6
+    peer's config mismatch logged, every member's status in a staged
+    build's relay, the resync floor cleared at every bootstrap pick,
+    a node's own old deletes no longer held on its peers for good, a
+    dropped finished run no longer rebuilt at restart); a collection's
+    entries count its read-through copies; no wire, config or /stats
+    key change, and one log line (the watermarks at start) changed.
+    Rolls from 0.7.5.x node by node.
+
+ -- Yury Kirsanov <yury@kfi.net.au>  Thu, 03 Dec 2026 10:00:00 +1100
+
 perfcached (0.7.5.3-1) unstable; urgency=medium
 
   * 0.7.5.3 (libperfd 0.7.6.3): the minor findings of the 0.7.5 code

@@ -243,11 +243,16 @@ if [ -z "$OLD" ]; then
 	mkdir -p "$D/t"
 	tar -cf - --exclude=./.git --exclude='*.o' --exclude='*.a' . 2>/dev/null |
 		(cd "$D/t" && tar -xf -) || { bad "cannot copy the tree"; exit 1; }
-	# neither advertises the plane nor asks on it - what an older daemon does
-	sed -i 's/CLMEMB_FEAT_TYPES2 | CLMEMB_FEAT_HREAD/CLMEMB_FEAT_TYPES2/' "$D/t/src/cluster.c"
-	sed -i 's/pc_cluster_fleet_has(PC_FEAT_HREAD, NULL)/0/' "$D/t/src/verbs.c"
-	grep -q 'CLMEMB_FEAT_HREAD;' "$D/t/src/cluster.c" && { bad "the variant still advertises CLMEMB_FEAT_HREAD"; exit 1; }
-	grep -q 'pc_cluster_fleet_has(PC_FEAT_HREAD' "$D/t/src/verbs.c" && { bad "the variant still asks on the read plane"; exit 1; }
+	# neither advertises the plane nor asks on it - what an older daemon does; each edit must
+	# find its target first, so a reworded line stops the test instead of building an unchanged copy
+	grep -q 'CLMEMB_FEAT_TYPES2 | CLMEMB_FEAT_HREAD' "$D/t/src/clalive.c" ||
+		{ bad "the advertised features line is not where the variant edit looks"; exit 1; }
+	grep -q 'pc_cluster_fleet_has(PC_FEAT_HREAD, NULL)' "$D/t/src/hcmd.c" ||
+		{ bad "the read-plane ask is not where the variant edit looks"; exit 1; }
+	sed -i 's/CLMEMB_FEAT_TYPES2 | CLMEMB_FEAT_HREAD/CLMEMB_FEAT_TYPES2/' "$D/t/src/clalive.c"
+	sed -i 's/pc_cluster_fleet_has(PC_FEAT_HREAD, NULL)/0/' "$D/t/src/hcmd.c"
+	grep -q 'CLMEMB_FEAT_TYPES2 | CLMEMB_FEAT_HREAD' "$D/t/src/clalive.c" && { bad "the variant still advertises CLMEMB_FEAT_HREAD"; exit 1; }
+	grep -q 'pc_cluster_fleet_has(PC_FEAT_HREAD' "$D/t/src/hcmd.c" && { bad "the variant still asks on the read plane"; exit 1; }
 	if make -C "$D/t" -j"$(nproc 2>/dev/null || echo 4)" perfcached > "$D/build.old.log" 2>&1; then
 		OLD="$D/t/perfcached"
 	else

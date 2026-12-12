@@ -9,7 +9,9 @@ case $EXT in /*) ;; *) EXT=$(pwd)/$EXT ;; esac
 T=$(cd "$(dirname "$0")" && pwd)
 D=$(mktemp -d /var/tmp/pcphp.XXXXXX)
 P1= P2=
-trap '[ -n "$P1" ] && kill -9 $P1 2>/dev/null; [ -n "$P2" ] && kill -9 $P2 2>/dev/null; rm -rf "$D"' EXIT
+# the PHP part restarts the plaintext node and leaves the new one's pid in $D/pt.pid
+trap '[ -n "$P1" ] && kill -9 $P1 2>/dev/null; [ -n "$P2" ] && kill -9 $P2 2>/dev/null
+	[ -s "$D/pt.pid" ] && kill -9 "$(cat "$D/pt.pid")" 2>/dev/null; rm -rf "$D"' EXIT
 trap 'exit 1' INT TERM
 pass=0 fail=0
 ok()  { pass=$((pass+1)); echo "  ok   $1"; }
@@ -60,7 +62,7 @@ w2=$(PX -d perfcached.prepare_secrets_file="$D/sec" -r 'echo "x";' 2>&1)
 case "$w1" in *"read by others than its owner"*) case "$w2" in *"read by others"*) bad "S499: a 0600 secrets file warned about: $w2";;
 	*) ok "S499: a group-readable secrets file is warned about, a 0600 one is not";; esac;;
 	*) bad "S499: a 0640 secrets file drew no warning: $(echo "$w1" | head -2 | tr '\n' ' ')";; esac
-PX "$T/phpexttest.php" 17155 17156 php-test-secret "$EXT"
+PX "$T/phpexttest.php" 17155 17156 php-test-secret "$EXT" "$BIN" "$D/pt.conf" "$P1" "$D/pt.pid" "$D/pt2.log"
 PF=$?
 [ $PF = 0 ] || fail=$((fail+1))
 echo "phpexttest: $pass passed, $fail failed"

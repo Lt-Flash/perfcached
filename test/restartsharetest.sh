@@ -126,7 +126,7 @@ ent() { st $1 'c["entries"]'; }
 # admitted <V>: the restarted node is back in the fleet, not merely up: a member (or master), all
 # three on the same usable map.  Until the old incarnation lapses (~6 s) its keys can read absent.
 admitted() {
-	case "$(st $1 'r["cluster"]["role"]')" in member|master) ;; *) return 1;; esac
+	case "$(st $1 'r["cluster"]["role"]')" in member|backup|master) ;; *) return 1;; esac
 	m1=$(st 1 '"%s/%s" % (r["cluster"]["map"]["usable"], r["cluster"]["map"]["seq"])')
 	m2=$(st 2 '"%s/%s" % (r["cluster"]["map"]["usable"], r["cluster"]["map"]["seq"])')
 	m3=$(st 3 '"%s/%s" % (r["cluster"]["map"]["usable"], r["cluster"]["map"]["seq"])')

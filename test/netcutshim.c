@@ -34,12 +34,12 @@ static long long mono_ms(void)
 static void write_log(void)
 {
 	const char *lg = getenv("PC_NETCUT_LOG");
-	char line[128];
+	char line[128], tmp[4096];
 	int fd, n;
 
-	if (!lg)
+	if (!lg || snprintf(tmp, sizeof tmp, "%s.tmp", lg) >= (int)sizeof tmp)
 		return;
-	fd = (int)syscall(SYS_openat, AT_FDCWD, lg,
+	fd = (int)syscall(SYS_openat, AT_FDCWD, tmp,
 		O_WRONLY | O_CREAT | O_TRUNC, 0600);
 	if (fd < 0)
 		return;
@@ -47,6 +47,8 @@ static void write_log(void)
 		n_out, n_in, n_conn, n_rst);
 	if (n > 0 && syscall(SYS_write, fd, line, (size_t)n) < 0) { }
 	close(fd);
+	/* renamed whole: a reader never sees the file truncated and not yet written */
+	if (rename(tmp, lg) < 0) { }
 }
 
 /* under mx: re-read the control file if 50 ms have passed.  Tokens: cut <ipv4>..., mcast, eperm

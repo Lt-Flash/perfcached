@@ -108,7 +108,7 @@ for n in 1 2 3; do eval "tail -n +\$((K$n + 1)) \"$D/n$n.log\"" > "$D/n$n.back";
 
 echo "--- 3: a member killed and started again inside the purge window"
 # its new process answers the lane's TCP probe on the old address: that is no UDP block
-X=0; for n in 1 2 3; do [ "$(role $n)" = member ] && X=$n; done
+X=0; for n in 1 2 3; do case "$(role $n)" in member|backup) X=$n;; esac; done
 if [ "$X" = 0 ]; then
 	bad "no member to kill: roles $(role 1)/$(role 2)/$(role 3)"
 else

@@ -16,6 +16,8 @@ struct fmember {
 	struct fmark *m;
 	long long heard;               /* its last keepalive */
 	long long born;                /* its current incarnation first heard, 0 not yet */
+	unsigned int beats;            /* keepalives with marks heard in this incarnation */
+	unsigned int nspaces;          /* the spaces the last one said it holds */
 };
 
 struct clackf {
@@ -81,6 +83,7 @@ int clackf_member(struct clackf *f, uint64_t member, uint32_t incarn)
 	m->incarn = incarn;            /* another state: nothing it said holds */
 	m->n = 0;
 	m->born = 0;
+	m->beats = m->nspaces = 0;
 	f->resets++;
 	return 1;
 }
@@ -144,8 +147,32 @@ void clackf_clear(struct clackf *f, uint64_t member)
 {
 	struct fmember *m = mfind(f, member);
 
-	if (m)
+	if (m) {
 		m->n = 0;
+		m->beats = m->nspaces = 0;
+	}
+}
+
+void clackf_beat(struct clackf *f, uint64_t member, unsigned int nspaces)
+{
+	struct fmember *m = mfind(f, member);
+
+	if (!m)
+		return;
+	if (m->beats < 0xffffffffu)
+		m->beats++;
+	m->nspaces = nspaces;
+}
+
+int clackf_rotated(const struct clackf *f, uint64_t member, unsigned int slice)
+{
+	const struct fmember *m = mfind(f, member);
+	unsigned int rot;
+
+	if (!m || !slice)
+		return 0;
+	rot = (m->nspaces + slice - 1) / slice;
+	return m->beats >= 2 * rot + 2;
 }
 
 void clackf_forget(struct clackf *f, uint64_t member)

@@ -500,9 +500,13 @@ static int replay_cb(int type, const char *col, int collen, const char *key,
 	if (type == PC_WAL_T_DEL_N && vlen == PC_WAL_DELN_VLEN) {
 		const unsigned char *u = (const unsigned char *)val;
 
-		if (pc_ack_applied(rd64(u + 8), rd32(u + 16), rd64(u + 20), 0) ==
-		        CLACK_NEW)
+		int ar = pc_ack_replayed(rd64(u + 8), rd32(u + 16),
+			rd64(u + 20), seq);
+
+		if (ar == CLACK_NEW)
 			c->st->ack_replayed++;
+		else if (ar == PC_ACK_GONE)
+			c->st->ack_gone++;
 	}
 	if (seq <= c->st->marker) {
 		c->st->wal_below_marker++;     /* the snapshot already holds it */
@@ -760,6 +764,7 @@ int pc_recover(const char *dir, struct pc_recover_stats *st)
 	ctx.now_wall = time(NULL);
 	ctx.unk_pending = 0;
 	pc_wal_scan(dir, replay_cb, &ctx, &why);
+	pc_ack_replay_done();
 	tomb_free();                       /* one replay's worth */
 	ren_free();
 	st->wal_unknown += ctx.unk_pending;   /* the log's last word */
@@ -797,11 +802,12 @@ int pc_recover(const char *dir, struct pc_recover_stats *st)
 		st->wal_applied, st->wal_below_marker, st->wal_skipped,
 		st->wal_older, why,
 		pc_lamport_now());
-	if (st->ack_restored > 0 || st->ack_replayed)
+	if (st->ack_restored > 0 || st->ack_replayed || st->ack_gone)
 		LM_NOTICE("recover: watermarks - %d numbering space(s) restored "
 			"from the snapshot's, %ld numbered delete(s) counted from "
-			"the WAL\n", st->ack_restored > 0 ? st->ack_restored : 0,
-			st->ack_replayed);
+			"the WAL, %ld left out (spaces forgotten before the "
+			"snapshot)\n", st->ack_restored > 0 ? st->ack_restored : 0,
+			st->ack_replayed, st->ack_gone);
 	if (st->rdb_skipped_cache || st->wal_skipped_cache)
 		LM_NOTICE("recover: %ld snapshot and %ld WAL record(s) of cache "
 			"collections (durable = no) not loaded - they start empty\n",

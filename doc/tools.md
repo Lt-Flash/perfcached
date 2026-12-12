@@ -15,6 +15,10 @@ secret, and `--encrypt` keeps the connection encrypted after it
     printf 'ping\nstats\n' | perfcli -q          # pipe mode
     perfcli -j '{"method":"keys","params":{"col":"sessions","match":"user:*"}}'
 
+In pipe mode a command's answer that cannot be written ends the session:
+once the reader has gone (`perfcli < cmds | head -1`) nothing more is sent,
+and perfcli exits 1.
+
 `help` inside the REPL lists everything; jset takes raw JSON.  Every
 command, its arguments and its reply shape:
 [PERFCLI-COMMANDS.md](../PERFCLI-COMMANDS.md).  The
@@ -85,6 +89,17 @@ from the source.
     perfload /var/backups/pc-2026-09-09 --to 192.0.2.10:6479 -a <client secret> --enable <enable>
     perfload /var/backups/pc-2026-09-09 --to 192.0.2.10:6479 -a <client secret> --dry-run
     perfload /var/backups/pc-2026-09-09 --to 192.0.2.10:6479 -a <client secret> --enable <enable> --collection-map sessions=sessions_restored
+
+The secrets can come from the environment instead - `PERFCLI_AUTH` for
+`-a`, `PERFCLI_ENABLE` for `--enable`, as perfcli takes them.  Given as
+arguments they are copied and the argument is overwritten, so `ps` does
+not show them for the length of the load (a brief window at the start
+remains); the environment is the way that shows them nowhere.
+`--collections` names collections of the dump: a name no chunk belongs
+to stops the run before anything is loaded (perfdump's `--collections`
+likewise stops on a name the node does not hold).  `--no-route` sends
+every batch to the `--to` address itself; the daemon names what belongs
+elsewhere and it is re-sent there.
 
 Every chunk's count and checksum is verified before anything is sent
 (`--no-verify` skips it).  `--threads` (default 4) connections stream

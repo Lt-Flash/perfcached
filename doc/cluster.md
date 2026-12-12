@@ -304,6 +304,15 @@ so a migration burst cannot deafen membership.  Watch it settle:
     perfcli -p 6479 -a '...' -P stats
     # "cluster": { "node": 1, "role": "master", "peers_up": 2, ... }
 
+`role` is `master`, `backup` (the standby the master names, the one that
+takes over if the master is lost) or `member`; a node not yet admitted
+(or re-joining) says `joining`.  `/members` gives each node's `role` as
+`master`, `backup` or `member` only - it never says `joining`: a joining node's
+own row says `member`, or `backup` while the last valid map it holds still names
+it the standby, until it is admitted again.  For an admitted node `stats` and
+`/members` say the same word
+(0.7.5.7; before, `role` said `member` for the backup too).
+
 **One cluster is one mode.** Mixing modes inside a single cluster is
 rejected by design, not deferred: one membership whose members mean
 different things per collection cannot be reasoned about during an

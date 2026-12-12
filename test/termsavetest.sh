@@ -73,7 +73,7 @@ formed() {
 	f=$(for n in 1 2 3; do st $n '"%s/%s/%s/%s/%s/%s" % (r["state"], r["cluster"]["role"], r["cluster"]["map"]["valid"], r["cluster"]["map"]["term"], r["cluster"]["map"]["backup"], r["cluster"]["map"]["master"])'; done)
 	echo "$f" | python3 -c 'import sys
 rows = [l.strip().split("/") for l in sys.stdin if l.strip()]
-ok = len(rows) == 3 and all(r[0] == "ready" and r[1] in ("member", "master") and r[2] == "True" for r in rows) \
+ok = len(rows) == 3 and all(r[0] == "ready" and r[1] in ("member", "backup", "master") and r[2] == "True" for r in rows) \
 	and sum(r[1] == "master" for r in rows) == 1 and len({r[3] for r in rows}) == 1 \
 	and len({(r[4], r[5]) for r in rows}) == 1 and rows[0][4] not in ("0", rows[0][5])
 sys.exit(0 if ok else 1)'

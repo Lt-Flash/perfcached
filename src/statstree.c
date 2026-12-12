@@ -1116,8 +1116,10 @@ void pc_stats_tree(struct pc_tw *out, const char *only_col)
 		pc_tw_str(out, pc_keeps_name(i));
 		pc_tw_key(out, "copies");
 		pc_tw_str(out, pc_keeps_copies(i, kcb, sizeof kcb));
+		/* the records and the read-through copies, both served from here (0.7.5.5) */
 		pc_tw_key(out, "entries");
-		pc_tw_i64(out, (long long)tot.entries);
+		pc_tw_i64(out, (long long)tot.entries + pc_upstream_copies(pc_store_name(i),
+			strlen(pc_store_name(i))));
 		pc_tw_key(out, "buckets");
 		pc_tw_i64(out, pcache_ht_nbuckets(pc_store_ht(i)));
 		/* overflow = records in the leg (every chain under ONE lock); held_walk_us = the

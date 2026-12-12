@@ -229,6 +229,14 @@ int main(int ac, char **av)
 	printf("ADD-NODE\n");
 	fflush(stdout);
 	t0 = now();
+	/* the clock starts once the node serves: its join (a pull under fsync = always) is the disk's
+	 * time, not the handles'; the script touches RSP_READY when the node is ready */
+	if (getenv("RSP_READY")) {
+		while (access(getenv("RSP_READY"), F_OK) != 0 && now() - t0 < 120)
+			sweep();
+		printf("  ..   the fourth node served after %.1f s\n", now() - t0);
+		t0 = now();
+	}
 	while (!all_know(4) && now() - t0 < 45)
 		sweep();
 	OK(all_know(4), "every handle learned the fourth member, in %.1f s", now() - t0);

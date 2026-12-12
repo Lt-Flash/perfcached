@@ -216,6 +216,10 @@ env -u PERFCLI_AUTH "$LOAD" --enable lo-enable-secret "$D/dump" --to $B1 --threa
 L=$(grep "^perfload: 2001 records" "$LOG")
 case "$L" in *"stored 2000, older 0, existing 0, expired 1"*) ok "overwrite: every record installed again under a fresh version";; *) bad "overwrite: $L";; esac
 [ "$(drive $B1 get dc dk5)" = "v5xxxxx -1" ] && ok "overwrite: dk5 is the dumped value again" || bad "dk5 after overwrite: $(drive $B1 get dc dk5)"
+# T218: the privilege secret from PERFCLI_ENABLE, off the command line
+env -u PERFCLI_AUTH PERFCLI_ENABLE=lo-enable-secret "$LOAD" "$D/dump" --to $B1 --threads 2 --restart --no-settle --policy skip > "$LOG" 2>&1; rc=$?
+L=$(grep "^perfload: 2001 records" "$LOG")
+case "$L" in *"stored 0, older 0, existing 2000, expired 1, refused 0, bad 0"*) [ $rc = 0 ] && ok "T218: PERFCLI_ENABLE raises privilege with no --enable" || bad "T218: rc=$rc $L";; *) bad "T218: PERFCLI_ENABLE: rc=$rc $(tr '\n' '|' < "$LOG" | cut -c1-300)";; esac
 
 # ---- the resume file: a finished load is skipped; one chunk taken off the file loads alone, without doubling anything
 env -u PERFCLI_AUTH "$LOAD" --enable lo-enable-secret "$D/dump" --to $B1 --threads 2 --no-settle > "$LOG" 2>&1
@@ -238,6 +242,10 @@ C=$(drive x compare "$D/src_live.txt" "$D/gotl.txt" 2 | head -1)
 env -u PERFCLI_AUTH "$LOAD" --enable lo-enable-secret "$D/dump" --to $B1 --threads 2 --restart --dry-run --collection-map dc=nope > "$LOG" 2>&1 && bad "a map onto a missing collection was accepted" || ok "a map onto a collection the target lacks is refused before anything loads"
 env -u PERFCLI_AUTH "$LOAD" --enable lo-enable-secret "$D/dump" --to $B1 --threads 2 --restart --dry-run > "$LOG" 2>&1
 grep -q "^perfload: dry run: 2001 records" "$LOG" && ok "dry run counts 2001 records and loads nothing" || bad "dry run: $(cat "$LOG" | tr '\n' '|')"
+# T213: a --collections name no chunk belongs to fails the run, by name
+env -u PERFCLI_AUTH "$LOAD" --enable lo-enable-secret "$D/dump" --to $B1 --threads 2 --restart --dry-run --collections dc,nosuch > "$LOG" 2>&1; rc=$?
+[ $rc -ne 0 ] && grep -q "names 'nosuch'" "$LOG" && ok "T213: --collections dc,nosuch fails and names nosuch (rc=$rc)" \
+	|| bad "T213: --collections dc,nosuch: rc=$rc $(tr '\n' '|' < "$LOG" | cut -c1-200)"
 
 # ---- everything to ONE node of the shard fleet: the daemon names what belongs elsewhere, the loader re-sends it
 env -u PERFCLI_AUTH "$LOAD" --enable lo-enable-secret "$D/dump" --to $B1 --threads 2 --restart --no-settle --no-route --policy overwrite > "$LOG" 2>&1

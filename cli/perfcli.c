@@ -2,6 +2,9 @@
  * Copyright (c) 2026 Yury Kirsanov - see COPYING */
 /* perfcli - the command-line client (the redis-cli analogue): libperfd is the transport, perfcli
  * owns words -> params, display and the line editor; JSON is only its input syntax and display */
+#include <errno.h>
+#include <limits.h>
+#include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -126,67 +129,52 @@ static const char *g_enable_secret;
 
 static int raise_privilege(void)
 {
-	char params[512];
-	char *res;
-	int n, ok;
-
 	if (!g_enable_secret)
 		return 0;
-	n = snprintf(params, sizeof params, "{\"secret\":\"%s\"}",
-		g_enable_secret);
-	if (n < 0 || (size_t)n >= sizeof params)
-		return -1;
-	res = perfd_command(g_p, "enable", params);
-	if (!res)
-		return -1;
-	ok = strstr(res, "\"privileged\":true") != NULL;
-	free(res);
-	return ok ? 0 : -1;
+	/* the secret as it is: one spliced into JSON text broke on a '"' or a '\\' */
+	return perfd_enable(g_p, g_enable_secret) == 0 ? 0 : -1;
 }
 
-/* verbs a redial must NOT send again: a request lost with its connection may have run, and
- * these are not safe twice (the privileged verbs, less enable/disable) */
-static int unsafe_twice(const char *m)
+/* the verbs a redial may send again: a request lost with its connection may have run, so only a
+ * read, or a write that leaves the same state when it runs twice, is resent.  Everything else -
+ * a counter (add, sub, jincr), an append, a sweep, a handover, the privileged verbs, and any verb
+ * this list does not know - is not, as libperfd does not replay add/sub */
+static int resend_safe(const char *m)
 {
-	static const char *const once[] = { "fleetstop", "create", "drop",
-		"rename", "resize", "restore", "mailtest", "map", "unmap", "forget",
-		NULL };
+	static const char *const again[] = { "ping", "stats", "collections", "keys",
+		"scan", "get", "exists", "ttl", "mget", "jget", "maps", "members",
+		"clients", "upgrade_status", "set", "del", "expire", "mset", "jset",
+		"jdel", "name", "enable", "disable", NULL };
 	int i;
 
-	for (i = 0; once[i]; i++)
-		if (!strcmp(m, once[i]))
+	for (i = 0; again[i]; i++)
+		if (!strcmp(m, again[i]))
 			return 1;
 	return 0;
 }
 
-/* a jget's fragment arrives as JSON text rendered as an escaped string: put it back raw for
- * the reader - only the "value" member moves, the rest is copied as rendered */
-static char *splice_document(char *res)
+/* the splice over @res's tokens: @res itself when there is nothing to splice or the tokens are
+ * not a reply it splices, else a new string and @res freed */
+static char *splice_tokens(char *res, const struct pc_jtok *t, int ntok)
 {
 	size_t n = strlen(res);
-	int maxt = (int)(n / 2) + 8, ntok, tv, i, child = 0;
-	struct pc_jtok *t = malloc(sizeof *t * (size_t)maxt);
+	int tv, i, child = 0;
 	char *doc, *out;
 	struct pc_jw w;
 	int dl;
 
-	if (!t)
-		return res;
-	ntok = pc_json_parse(res, n, t, maxt);
 	tv = ntok > 0 && t[0].type == PC_J_OBJ ? pc_json_get(res, t, ntok, 0, "value") : -1;
-	if (tv < 0 || t[tv].type != PC_J_STR) {
-		free(t);
+	if (tv < 0 || t[tv].type != PC_J_STR)
 		return res;
-	}
 	doc = malloc(n + 1);
 	out = malloc(2 * n + 16);
 	if (!doc || !out) {
-		free(t); free(doc); free(out);
+		free(doc); free(out);
 		return res;
 	}
 	dl = pc_json_unescape(res, &t[tv], doc, n + 1);
 	if (dl < 0) {
-		free(t); free(doc); free(out);
+		free(doc); free(out);
 		return res;
 	}
 	pc_jw_init(&w, out, 2 * n + 16);
@@ -198,6 +186,13 @@ static char *splice_document(char *res)
 			continue;              /* inside a member's subtree */
 		if (child++ & 1)
 			continue;              /* a value: the members alternate key, value */
+		/* a key with no value after it, or a key that is not a string, is not a reply
+		 * this splices: it is shown as it came */
+		if (tval >= ntok || t[tk].type != PC_J_STR || t[tval].parent != 0) {
+			free(doc);
+			free(out);
+			return res;
+		}
 		if (w.len > 1)
 			pc_jw_lit(&w, ",");
 		pc_jw_raw(&w, res + t[tk].start - 1, (size_t)(t[tk].end - t[tk].start) + 2);
@@ -212,7 +207,6 @@ static char *splice_document(char *res)
 		}
 	}
 	pc_jw_lit(&w, "}");
-	free(t);
 	free(doc);
 	if (w.overflow) {
 		free(out);
@@ -223,17 +217,35 @@ static char *splice_document(char *res)
 	return out;
 }
 
+/* a jget's fragment arrives as JSON text rendered as an escaped string: put it back raw for
+ * the reader - only the "value" member moves, the rest is copied as rendered */
+static char *splice_document(char *res)
+{
+	size_t n = strlen(res);
+	int maxt = (int)(n / 2) + 8, ntok;
+	struct pc_jtok *t = malloc(sizeof *t * (size_t)maxt);
+	char *out;
+
+	if (!t)
+		return res;
+	ntok = pc_json_parse(res, n, t, maxt);
+	out = splice_tokens(res, t, ntok);
+	free(t);
+	return out;
+}
+
 static int do_command(const char *method, const char *params_json)
 {
 	char *res = perfd_command(g_p, method, params_json);
 
 	if (!res && perfd_state(g_p) == PERFD_ST_FAILED && redial()) {
 		(void)raise_privilege();   /* a new link starts unprivileged */
-		if (unsafe_twice(method)) {
+		if (!resend_safe(method)) {
 			fprintf(stderr, "perfcli: '%s' was sent before the "
 				"connection was lost, so it may already have "
-				"run - not sending it again; check the fleet "
-				"before repeating it\n", method);
+				"run - not sending it again (only reads and plain "
+				"overwrites are resent); check before repeating "
+				"it\n", method);
 			return 1;
 		}
 		res = perfd_command(g_p, method, params_json);
@@ -327,6 +339,19 @@ static int split_words(char *s, char **argv, int max)
 		}
 	}
 	return n;
+}
+
+/* a numeric word, the whole of it: decimal with an optional sign, nothing after it, inside
+ * [lo, hi]; 0 and the value in @v, -1 otherwise (atoll took "1h" for 1 and "big" for 0) */
+static int num_word(const char *s, long long lo, long long hi, long long *v)
+{
+	char *e;
+
+	if (!((*s >= '0' && *s <= '9') || *s == '-' || *s == '+'))
+		return -1;                     /* strtoll would skip blanks first */
+	errno = 0;
+	*v = strtoll(s, &e, 10);
+	return errno == 0 && e != s && !*e && *v >= lo && *v <= hi ? 0 : -1;
 }
 
 static void jw_kv_str(struct pc_jw *w, const char *k, const char *v)
@@ -523,7 +548,8 @@ static const char *canon(const char *m)
 static int build(char *out, size_t cap, int argc, char **argv)
 {
 	struct pc_jw w;
-	const char *m = argv[0];
+	const char *m = argv[0], *badw = NULL;
+	long long nv;
 	int i;
 
 	pc_jw_init(&w, out, cap);
@@ -532,6 +558,10 @@ static int build(char *out, size_t cap, int argc, char **argv)
 #define P_OPEN()  pc_jw_lit(&w, "{\"col\":"), \
 	pc_jw_str(&w, argv[1], strlen(argv[1]))
 #define P_KEY()   jw_kv_str(&w, "key", argv[2])
+/* every numeric word through one strict parser: a word that is not a whole number in range is a
+ * usage error, not a 0 or a truncated value sent */
+#define NUM(word, lo, hi) do { if (num_word((word), (lo), (hi), &nv) != 0) { \
+	badw = (word); goto badnum; } } while (0)
 
 	if (!strcmp(m, "ping") || !strcmp(m, "save") ||
 	    !strcmp(m, "load") || !strcmp(m, "sync") ||
@@ -556,24 +586,28 @@ static int build(char *out, size_t cap, int argc, char **argv)
 			return 0;
 		/* how long to wait for the peers, ms (the daemon
 		 * clamps it to 1-120 s) */
+		NUM(argv[1], 0, INT_MAX);
 		pc_jw_lit(&w, "{\"timeout_ms\":");
-		pc_jw_i64(&w, atoll(argv[1]));
+		pc_jw_i64(&w, nv);
 		pc_jw_lit(&w, "}");
 	} else if (!strcmp(m, "forget")) {
 		NEED(1);
+		NUM(argv[1], 0, INT_MAX);
 		pc_jw_lit(&w, "{\"node\":");
-		pc_jw_i64(&w, atoll(argv[1]));
+		pc_jw_i64(&w, nv);
 		pc_jw_lit(&w, "}");
 	} else if (!strcmp(m, "master_prefer")) {
 		NEED(1);
+		NUM(argv[1], 0, INT_MAX);
 		pc_jw_lit(&w, "{\"node\":");
-		pc_jw_i64(&w, atoll(argv[1]));
+		pc_jw_i64(&w, nv);
 		pc_jw_lit(&w, "}");
 	} else if (!strcmp(m, "probe")) {
 		if (argc < 2)
 			return 0;
+		NUM(argv[1], 0, INT_MAX);
 		pc_jw_lit(&w, "{\"secs\":");
-		pc_jw_i64(&w, atoll(argv[1]));
+		pc_jw_i64(&w, nv);
 		pc_jw_lit(&w, "}");
 	} else if (!strcmp(m, "create")) {
 		/* create <col> [buckets_log2] */
@@ -581,8 +615,9 @@ static int build(char *out, size_t cap, int argc, char **argv)
 		pc_jw_lit(&w, "{\"col\":");
 		pc_jw_str(&w, argv[1], strlen(argv[1]));
 		if (argc >= 3) {
+			NUM(argv[2], 0, 63);
 			pc_jw_lit(&w, ",\"buckets_log2\":");
-			pc_jw_i64(&w, atoll(argv[2]));
+			pc_jw_i64(&w, nv);
 		}
 		pc_jw_lit(&w, "}");
 	} else if (!strcmp(m, "drop")) {
@@ -632,8 +667,9 @@ static int build(char *out, size_t cap, int argc, char **argv)
 		NEED(2);
 		pc_jw_lit(&w, "{\"col\":");
 		pc_jw_str(&w, argv[1], strlen(argv[1]));
+		NUM(argv[2], 0, 63);
 		pc_jw_lit(&w, ",\"buckets_log2\":");
-		pc_jw_i64(&w, atoll(argv[2]));
+		pc_jw_i64(&w, nv);
 		pc_jw_lit(&w, "}");
 	} else if (!strcmp(m, "name")) {
 		NEED(1);
@@ -655,21 +691,28 @@ static int build(char *out, size_t cap, int argc, char **argv)
 		NEED(3);
 		P_OPEN(); P_KEY();
 		jw_kv_str(&w, "value", argv[3]);
-		if (argc >= 5)
-			jw_kv_ll(&w, "ttl", atoll(argv[4]));
+		if (argc >= 5) {
+			NUM(argv[4], LLONG_MIN, LLONG_MAX);
+			jw_kv_ll(&w, "ttl", nv);
+		}
 		pc_jw_lit(&w, "}");
 	} else if (!strcmp(m, "expire")) {
 		NEED(3);
 		P_OPEN(); P_KEY();
-		jw_kv_ll(&w, "ttl", atoll(argv[3]));
+		NUM(argv[3], LLONG_MIN, LLONG_MAX);
+		jw_kv_ll(&w, "ttl", nv);
 		pc_jw_lit(&w, "}");
 	} else if (!strcmp(m, "add") || !strcmp(m, "sub")) {
 		NEED(2);
 		P_OPEN(); P_KEY();
-		if (argc >= 4)
-			jw_kv_ll(&w, "by", atoll(argv[3]));
-		if (argc >= 5)
-			jw_kv_ll(&w, "ttl", atoll(argv[4]));
+		if (argc >= 4) {
+			NUM(argv[3], LLONG_MIN, LLONG_MAX);
+			jw_kv_ll(&w, "by", nv);
+		}
+		if (argc >= 5) {
+			NUM(argv[4], LLONG_MIN, LLONG_MAX);
+			jw_kv_ll(&w, "ttl", nv);
+		}
 		pc_jw_lit(&w, "}");
 	} else if (!strcmp(m, "keys")) {
 		/* the collection is a glob, absent = every collection, grouped; no cursor on
@@ -680,19 +723,25 @@ static int build(char *out, size_t cap, int argc, char **argv)
 			P_OPEN();
 			if (argc >= 3)
 				jw_kv_str(&w, "match", argv[2]);
-			if (argc >= 4)
-				jw_kv_ll(&w, "limit", atoll(argv[3]));
+			if (argc >= 4) {
+				NUM(argv[3], 0, INT_MAX);
+				jw_kv_ll(&w, "limit", nv);
+			}
 			pc_jw_lit(&w, "}");
 		}
 	} else if (!strcmp(m, "scan")) {
 		NEED(1);
 		P_OPEN();
-		if (argc >= 3)
-			jw_kv_ll(&w, "cursor", atoll(argv[2]));
+		if (argc >= 3) {
+			NUM(argv[2], 0, LLONG_MAX);
+			jw_kv_ll(&w, "cursor", nv);
+		}
 		if (argc >= 4)
 			jw_kv_str(&w, "match", argv[3]);
-		if (argc >= 5)
-			jw_kv_ll(&w, "count", atoll(argv[4]));
+		if (argc >= 5) {
+			NUM(argv[4], 0, INT_MAX);
+			jw_kv_ll(&w, "count", nv);
+		}
 		pc_jw_lit(&w, "}");
 	} else if (!strcmp(m, "mget")) {
 		NEED(2);
@@ -732,8 +781,10 @@ static int build(char *out, size_t cap, int argc, char **argv)
 		jw_kv_str(&w, "path", argv[3]);
 		pc_jw_lit(&w, ",\"val\":");
 		pc_jw_raw(&w, argv[4], strlen(argv[4]));   /* RAW JSON */
-		if (argc >= 6)
-			jw_kv_ll(&w, "ttl", atoll(argv[5]));
+		if (argc >= 6) {
+			NUM(argv[5], LLONG_MIN, LLONG_MAX);
+			jw_kv_ll(&w, "ttl", nv);
+		}
 		pc_jw_lit(&w, "}");
 	} else if (!strcmp(m, "jarrappend")) {
 		NEED(4);
@@ -746,8 +797,10 @@ static int build(char *out, size_t cap, int argc, char **argv)
 		NEED(3);
 		P_OPEN(); P_KEY();
 		jw_kv_str(&w, "path", argv[3]);
-		if (argc >= 5)
-			jw_kv_ll(&w, "by", atoll(argv[4]));
+		if (argc >= 5) {
+			NUM(argv[4], LLONG_MIN, LLONG_MAX);
+			jw_kv_ll(&w, "by", nv);
+		}
 		pc_jw_lit(&w, "}");
 	} else if (!strcmp(m, "help")) {
 		printf("commands:\n"
@@ -847,6 +900,10 @@ static int build(char *out, size_t cap, int argc, char **argv)
 
 usage:
 	fprintf(stderr, "perfcli: bad arguments for '%s' (try help)\n", m);
+	return -1;
+badnum:
+	fprintf(stderr, "perfcli: '%s' is not a number '%s' takes there - nothing sent "
+		"(try help)\n", badw, m);
 	return -1;
 }
 
@@ -982,6 +1039,69 @@ static int local_defaults(const char **host, const char **port,
 	return got;
 }
 
+/* ---- pipe mode ---------------------------------------------------------- */
+
+/* one line of a pipe into @buf without its line end: 1 a line, 0 the end of the input, -1 a line
+ * longer than the buffer - read through to its newline and thrown away whole, so its tail is not
+ * run as a command of its own */
+static int pipe_line(FILE *in, char *buf, size_t cap)
+{
+	char *e;
+	int c;
+
+	if (!fgets(buf, (int)cap, in))
+		return 0;
+	e = buf + strlen(buf);
+	if (e > buf && e[-1] != '\n' && (size_t)(e - buf) == cap - 1) {
+		/* the buffer is full and the line goes on, unless it ends right here */
+		c = getc(in);
+		if (c != EOF && c != '\n') {
+			while (c != EOF && c != '\n')
+				c = getc(in);
+			buf[0] = 0;
+			return -1;
+		}
+	}
+	while (e > buf && (e[-1] == '\n' || e[-1] == '\r'))
+		*--e = 0;
+	return 1;
+}
+
+/* a secret given as an argument: used from a copy, the argument overwritten - /proc/PID/cmdline
+ * is readable by every local user for as long as the session lasts.  The copies stay reachable. */
+static const char *arg_secret(char *arg)
+{
+	static char *kept[8];
+	static int nkept;
+	char *c = strdup(arg);
+
+	if (!c) {
+		fprintf(stderr, "perfcli: out of memory\n");
+		exit(1);
+	}
+	memset(arg, 'x', strlen(arg));
+	if (nkept < 8) {
+		kept[nkept] = c;
+		return kept[nkept++];
+	}
+	return c;
+}
+
+/* our output can no longer be written (its reader has gone: `perfcli < cmds | head -1`), said
+ * once; SIGPIPE is ignored, so this check is what stops a session from sending every remaining
+ * command - writes included - with its answers lost */
+static int out_lost(void)
+{
+	static int said;
+
+	if (fflush(stdout) == 0 && !ferror(stdout))
+		return 0;
+	if (!said++)
+		fprintf(stderr, "perfcli: the output cannot be written (%s) - nothing more is sent\n",
+			strerror(errno));
+	return 1;
+}
+
 /* ---- main -------------------------------------------------------------- */
 
 int main(int argc, char **argv)
@@ -995,6 +1115,9 @@ int main(int argc, char **argv)
 	char req[REQ_CAP];
 	int i, rc = 0, prompt_auth = 0, explicit_target = 0;
 
+	/* a connection the daemon reset is a failed command (and a redial), not the end of the
+	 * session: libperfd writes with plain write(), and SIGPIPE would kill it silently */
+	signal(SIGPIPE, SIG_IGN);
 	for (i = 1; i < argc; i++) {
 		const char *a = argv[i];
 		int last = i + 1 >= argc;
@@ -1016,7 +1139,7 @@ int main(int argc, char **argv)
 		} else if (!strcmp(a, "-u")) {
 			unixp = argv[++i]; explicit_target = 1;
 		} else if (!strcmp(a, "-a"))
-			secret = argv[++i];
+			secret = arg_secret(argv[++i]);
 		else if (!strcmp(a, "-N"))
 			conn_name = argv[++i];
 		else if (!strcmp(a, "-E")) {
@@ -1027,7 +1150,7 @@ int main(int argc, char **argv)
 					"(try --help)\n");
 				return 2;
 			}
-			enable_secret = argv[++i];
+			enable_secret = arg_secret(argv[++i]);
 		} else if (!strcmp(a, "-e"))
 			prompt_enable = 1;
 		else if (!strcmp(a, "--encrypt"))
@@ -1071,6 +1194,15 @@ int main(int argc, char **argv)
 				(got & 2) ? " and its client secret" : "");
 	}
 
+	/* the port is a numeric word like any other: atoi took "64x9" for 64 */
+	{
+		long long pv;
+
+		if (!unixp && num_word(port, 1, 65535, &pv) != 0) {
+			fprintf(stderr, "perfcli: -p '%s' is not a port (1-65535)\n", port);
+			return 2;
+		}
+	}
 	if (prompt_auth)
 		secret = prompt_secret("client", auth_buf, sizeof auth_buf);
 	if (prompt_enable)
@@ -1088,7 +1220,7 @@ int main(int argc, char **argv)
 		secrets[0] = secret; secrets[1] = NULL;
 		o.io_timeout_ms = 30000;
 		/* a fleet stop answers once its peers have gone, up to its timeout_ms (120 s at
-		 * most); one-shot only - unsafe_twice() keeps a session from resending it */
+		 * most); one-shot only - resend_safe() keeps a session from resending it */
 		if (i < argc && !strcmp(argv[i], "fleetstop"))
 			o.io_timeout_ms = 125000;
 		/* a mail test answers once the SMTP server has, up to
@@ -1180,7 +1312,7 @@ int main(int argc, char **argv)
 				"connection\n");
 	}
 	if (rawjson)
-		return raw_command(rawjson) ? 1 : 0;
+		return raw_command(rawjson) || out_lost() ? 1 : 0;
 
 	if (i < argc && !strcmp(argv[i], "upgrade-stage"))
 		return upgrade_stage_cmd(argc - i, argv + i);
@@ -1207,7 +1339,8 @@ int main(int argc, char **argv)
 			return 2;
 		if (n == -2)
 			return 0;
-		return do_command(canon(argv[i]), n ? req : NULL) ? 1 : 0;
+		rc = do_command(canon(argv[i]), n ? req : NULL);
+		return rc || out_lost() ? 1 : 0;
 	}
 
 	/* REPL / pipe: one command per line; a tty gets the line editor and history,
@@ -1234,22 +1367,30 @@ int main(int argc, char **argv)
 					g_encrypted ? " (authenticated)" : "");
 		}
 		for (;;) {
-			char *wv[512], *line, *s, *e;
+			char *wv[512], *line, *s;
 			int wc, n;
 
+			if (out_lost()) {          /* before the next command is read and sent */
+				rc = 1;
+				break;
+			}
 			if (tty) {
 				line = le_readline("perfcached> ");
 				if (!line)
 					break;
 				le_history_add(line);
 			} else {
-				if (!fgets(pline, sizeof pline, stdin))
+				int got = pipe_line(stdin, pline, sizeof pline);
+
+				if (!got)
 					break;
+				if (got < 0) {
+					fprintf(stderr, "perfcli: a line longer than %zu bytes "
+						"- nothing of it sent\n", sizeof pline - 1);
+					rc = 1;
+					continue;
+				}
 				line = pline;
-				e = line + strlen(line);
-				while (e > line && (e[-1] == '\n' ||
-				        e[-1] == '\r'))
-					*--e = 0;
 			}
 			s = line;
 			while (*s == ' ' || *s == '\t')
@@ -1279,5 +1420,5 @@ int main(int argc, char **argv)
 			}
 		}
 	}
-	return rc ? 1 : 0;
+	return rc || out_lost() ? 1 : 0;
 }

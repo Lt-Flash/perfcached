@@ -151,6 +151,7 @@ struct perfd {
 
 	char *q;                       /* queued (pipelined) request bytes */
 	size_t qlen, qcap;
+	int q_secret;                  /* q holds an enable frame: wiped once it is sent or dropped */
 	unsigned long long *ids;       /* FIFO of ids awaiting replies */
 	int nids, idhead, idcap;
 
@@ -255,6 +256,7 @@ struct perfd {
 	size_t wlen, wcap, woff;
 	char *wst;                     /* plaintext staged for one seal a push */
 	size_t wstlen, wstcap;
+	int w_secret;                  /* w or wst holds an enable frame's plaintext until it drains */
 	char *cin;                     /* ciphertext not yet a whole record */
 	size_t cinlen, cincap;
 	struct pd_call {               /* id -> who asked */
@@ -265,6 +267,8 @@ struct perfd {
 		                        * JSON text (perfd_submit); 0 = the raw payload */
 	} *calls;
 	int ncalls, callcap;
+	unsigned long long fire_id;    /* the request whose callback runs now: a callback the
+	                                * library shares between requests tells them apart by it */
 	/* library calls under way that can run the caller's callbacks; perfd_free inside one only marks */
 	int disp, free_req;
 	char ahost[256];
@@ -274,6 +278,7 @@ struct perfd {
 	int once;
 	/* the member list's fingerprint, and the count of its changes (perfd_fleet_changes) */
 	unsigned long long fleet_fp, fleet_changes;
+	unsigned int fork_gen;         /* g_fork_gen when made: see pd_forked */
 };
 
 /* usable = reachable AND willing: `down` is what THIS client saw, `ready` what the fleet says;
@@ -308,16 +313,20 @@ static int conn_where(perfd_t *p, int *mine, int *least, int *workers, int *serv
 static int state_usable(const char *s, int sl);
 static void spread_leave(perfd_t *p);
 static void udp_drop(perfd_t *p, int pruned);
+static void udp_lost(perfd_t *p);
 static void fleet_seen(perfd_t *p);
 static long long now_ms_lib(void);
+static int async_refused(perfd_t *p);
 /* async connect/handshake progression */
 #define PD_HS_TCP     0            /* connect() outstanding */
 #define PD_HS_SEND    1            /* msg1 built, still going out */
 #define PD_HS_WAIT    2            /* msg1 sent, msg2 not yet complete */
 #define PD_HS_DONE    3
 
-static char g_connect_err[256];    /* perfd_error(NULL) - see header */
-static int g_connect_kind;         /* perfd_error_kind(NULL) */
+/* perfd_error(NULL) and perfd_error_kind(NULL), one per thread: a handle's own re-dials write them
+ * too, and two threads re-dialling at once must not read each other's text */
+static __thread char g_connect_err[256];
+static __thread int g_connect_kind;
 
 const char *perfd_version(void)
 {
@@ -342,6 +351,56 @@ static int errk(perfd_t *p, int kind, const char *fmt, ...)
 	else
 		g_connect_kind = kind;
 	return -1;
+}
+
+/* a secret's heap copy, wiped before it goes back to the allocator: a later block, or a core
+ * file, must not hold it */
+static void sec_free(char *s)
+{
+	if (s) {
+		sodium_memzero(s, strlen(s));
+		free(s);
+	}
+}
+
+/* every socket the library opens is close-on-exec: a program that execs must not hand its
+ * connections (and the daemon's client slots behind them) to whatever it runs */
+static int pd_socket(int family, int type)
+{
+#ifdef SOCK_CLOEXEC
+	return socket(family, type | SOCK_CLOEXEC, 0);
+#else
+	int fd = socket(family, type, 0);
+
+	if (fd >= 0)
+		(void)fcntl(fd, F_SETFD, FD_CLOEXEC);
+	return fd;
+#endif
+}
+
+/* a fork() child shares the parent's sockets and its Noise nonce counters: both would seal with the
+ * same nonces and read each other's replies.  A handle keeps the fork generation it was made in, and
+ * a call from a later one - a forked child - is refused; perfd_free there only lets go of the copy.
+ * A counter bumped by an atfork handler, not getpid(), which is a system call on every request */
+static unsigned int g_fork_gen;
+static pthread_once_t g_fork_once = PTHREAD_ONCE_INIT;
+
+static void fork_gen_child(void)
+{
+	g_fork_gen++;
+}
+
+static void fork_gen_once(void)
+{
+	pthread_atfork(NULL, NULL, fork_gen_child);
+}
+
+static int pd_forked(perfd_t *p)
+{
+	if (p->fork_gen == g_fork_gen)
+		return 0;
+	return errk(p, PERFD_E_STATE, "this handle belongs to the process that opened it - a forked "
+		"child dials its own (perfd_free on the inherited one is safe)");
 }
 
 /* a daemon's error frame: refusals a client may retry later or elsewhere are REFUSED, the rest

@@ -69,12 +69,14 @@ static int ps_count_call(perfd_t *p, const char *method, const char *field,
 
 int perfd_subscribe(perfd_t *p, const char *channel)
 {
-	return channel ? ps_count_call(p, "subscribe", "subscribed", "channel", channel) : -1;
+	return channel ? ps_count_call(p, "subscribe", "subscribed", "channel", channel) :
+		errk(p, PERFD_E_ARG, "subscribe: a NULL channel");
 }
 
 int perfd_psubscribe(perfd_t *p, const char *pattern)
 {
-	return pattern ? ps_count_call(p, "psubscribe", "subscribed", "pattern", pattern) : -1;
+	return pattern ? ps_count_call(p, "psubscribe", "subscribed", "pattern", pattern) :
+		errk(p, PERFD_E_ARG, "psubscribe: a NULL pattern");
 }
 
 int perfd_unsubscribe(perfd_t *p, const char *channel)
@@ -96,6 +98,8 @@ int perfd_publish(perfd_t *p, const char *channel, const void *payload,
 	long long n = 0;
 	int rc;
 
+	if (!channel || (!payload && plen))
+		return errk(p, PERFD_E_ARG, "publish: a NULL channel or payload");
 	pc_tw_init(&w, NULL, 0);
 	pc_tw_map(&w);
 	pc_tw_key(&w, "channel");
@@ -140,6 +144,10 @@ struct pd_udp {
 	unsigned char *tree;               /* a delivery as the NOTIFY tree the
 	                                    * connection would carry; reused */
 	size_t tcap;
+	/* async: the request (setup, then confirm) whose reply is this stream's - an abandoned
+	 * stream's reply, still in flight when the setup was asked again, is not */
+	unsigned long long req_id;
+	int lost;                          /* dropped with its connection: _ready says so once */
 };
 
 static void udp_drop(perfd_t *p, int pruned)
@@ -154,6 +162,16 @@ static void udp_drop(perfd_t *p, int pruned)
 	sodium_memzero(u->key, sizeof u->key);
 	u->state = PD_UDP_FAILED;
 	u->pruned = pruned;
+}
+
+/* the connection the stream was set up on was replaced (a failover, a re-dial, a move): the daemon's
+ * end of the stream went with it, and the next _ready says so */
+static void udp_lost(perfd_t *p)
+{
+	if (!p->udp || p->udp->fd < 0)
+		return;
+	udp_drop(p, 0);
+	p->udp->lost = 1;
 }
 
 /* a hex-text member of the reply map into @out, exactly @len bytes (the stream id and the
@@ -194,6 +212,10 @@ static void udp_on_reply(char *result, size_t len, const char *errmsg,
 	struct pc_tv v;
 	int parsed = 0;
 
+	if (u && p->async && p->fire_id != u->req_id) {
+		free(result);                  /* another stream's: not this one's key */
+		return;
+	}
 	memset(&v, 0, sizeof v);
 	if (result && !errmsg)
 		parsed = pc_tv_parse(&v, (const unsigned char *)result, len) == 0 &&
@@ -252,8 +274,13 @@ static int udp_request(perfd_t *p, const char *method,
 	char *r;
 	size_t n;
 
-	if (p->async)
-		return submit_tree(p, method, tree, tlen, cb, p, 0);
+	if (p->async) {
+		if (submit_tree(p, method, tree, tlen, cb, p, 0) != 0)
+			return -1;
+		if (cb == udp_on_reply && p->udp)
+			p->udp->req_id = p->next_id;      /* the id submit_framed gave it */
+		return 0;
+	}
 	if (roundtrip(p, method, tree, tlen, &r, &n) != 0)
 		return -1;
 	/* r is BORROWED from the handle's reply buffer, but a reply callback OWNS and frees its
@@ -291,8 +318,12 @@ int perfd_pubsub_udp(perfd_t *p, int port, int timeout_ms)
 	unsigned char params[32];
 	size_t pn;
 
-	if (!p || p->is_child)
+	if (!p)
 		return -1;
+	if (pd_forked(p))              /* the parent's stream and link: nothing bound, nothing closed */
+		return -1;
+	if (p->is_child)
+		return errk(p, PERFD_E_STATE, "pubsub_udp: a standby link carries no stream");
 	if (port < 0 || port > 65535)
 		return errk(p, PERFD_E_ARG, "port must be 0..65535");
 	/* the stream key comes back on this connection: in the clear, the seal guards nothing */
@@ -320,7 +351,7 @@ int perfd_pubsub_udp(perfd_t *p, int port, int timeout_ms)
 	if (getpeername(p->fd, &u->from.sa, &sl) != 0 ||
 	    pc_addr_family(&u->from) != AF_INET)
 		return errk(p, PERFD_E_TRANSPORT, "UDP pushes need an IPv4 connection");
-	u->fd = socket(pc_addr_family(&u->from), SOCK_DGRAM, 0);
+	u->fd = pd_socket(pc_addr_family(&u->from), SOCK_DGRAM);
 	pc_addr_from_v4(&me, htonl(INADDR_ANY), (uint16_t)port);
 	if (u->fd < 0 || bind(u->fd, &me.sa, pc_addr_len(&me)) != 0) {
 		errk(p, PERFD_E_TRANSPORT, "cannot bind UDP port %d: %s", port, strerror(errno));
@@ -371,7 +402,11 @@ int perfd_pubsub_udp_off(perfd_t *p)
 {
 	int was;
 
-	if (!p || !p->udp)
+	if (!p)
+		return 0;
+	if (pd_forked(p))              /* as every call on an inherited handle; perfd_free closes */
+		return -1;
+	if (!p->udp)
 		return 0;
 	was = p->udp->fd >= 0 && p->udp->state == PD_UDP_ACTIVE;
 	udp_drop(p, 0);
@@ -528,8 +563,14 @@ static int pubsub_udp_ready_in(perfd_t *p)
 	int rounds, delivered = 0;
 	long long now;
 
-	if (!u || u->fd < 0)
+	if (!u || u->fd < 0) {
+		if (u && u->lost) {
+			u->lost = 0;
+			return errk(p, PERFD_E_TRANSPORT, "the UDP stream ended with the connection it was "
+				"set up on - set it up (and subscribe) again");
+		}
 		return u && u->pruned ? -1 : 0;
+	}
 	for (rounds = 0; rounds < 1024; rounds++) {
 		pc_addr src;
 		socklen_t sl = sizeof src;
@@ -625,6 +666,8 @@ int perfd_pubsub_udp_ready(perfd_t *p)
 {
 	if (!p)
 		return 0;
+	if (pd_forked(p))              /* the parent's datagrams are not the child's to take */
+		return -1;
 	p->disp++;
 	return disp_leave(p, pubsub_udp_ready_in(p));
 }

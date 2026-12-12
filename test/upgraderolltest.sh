@@ -1,6 +1,7 @@
 #!/bin/sh
 # upgraderolltest.sh - the roll driver (perfcli upgrade) on a three-member loopback fleet, the switch
-# hook in place of the root helper: roll, abort, revert, resume, rollback, refusal, release epochs.
+# hook in place of the root helper: roll, abort, revert, resume, rollback (and an abort of it, and a
+# second driver refused), refusal, release epochs.
 set -u
 BIN=${1:-./perfcached}; CLI=${2:-./perfcli}
 case "$BIN" in /*) ;; *) BIN=$(pwd)/$BIN;; esac
@@ -103,8 +104,32 @@ PY
 formed() { for n in 1 2 3; do [ "$(stats $n 's["state"], s["cluster"]["peers_up"]')" = "('ready', 2)" ] || return 1; done; }
 i=0; while [ $i -lt 150 ] && ! formed; do sleep 0.2; i=$((i+1)); done
 [ "$(stats 1 's["cluster"]["peers_up"]')" = 2 ] && ok "three members up" || bad "peers_up on node 1: $(stats 1 's["cluster"]["peers_up"]')"
+# the driver's order: cluster.role ranked member, backup, master, then the CLUSTER node id, lowest
+# first - the config indexes in the order it switches them
+rollorder() { for n in 1 2 3; do
+	case "$(stats $n 's["cluster"]["role"]')" in master) k=2;; backup) k=1;; *) k=0;; esac
+	echo "$k $(stats $n 's["cluster"]["node"]') $n"; done | sort -n -k1,1 -k2,2 | cut -d' ' -f3; }
 master=$(for n in 1 2 3; do [ "$(stats $n 's["cluster"]["role"]')" = master ] && echo $n; done | head -1)
 [ -n "$master" ] && ok "the master is node $master" || bad "no master"
+# the master names its standby in the map once the fleet has formed: wait for it, so the roll's order
+# (member, backup, master) is the fleet's settled one
+hasbackup() { for n in 1 2 3; do [ "$(stats $n 's["cluster"]["role"]')" = backup ] && return 0; done; return 1; }
+# settled: the master names as backup the usable peer with the highest address (pick_backup), here the
+# highest config index that is not the master; after a roll moves mastership the backup can move once
+# more as the old master comes back - wait until every node's map names that one, so rollorder reads
+# the order the driver will read
+settled() {
+	formed || return 1
+	mn=; exp=
+	for n in 1 2 3; do [ "$(stats $n 's["cluster"]["role"]')" = master ] && mn=$n || exp=$n; done
+	[ -n "$mn" ] && [ -n "$exp" ] || return 1
+	en=$(stats $exp 's["cluster"]["node"]')
+	for n in 1 2 3; do [ "$(stats $n 's["cluster"]["map"]["backup"]')" = "$en" ] || return 1; done
+	[ "$(stats $exp 's["cluster"]["role"]')" = backup ]
+}
+settle() { i=0; while [ $i -lt 100 ] && ! settled; do sleep 0.2; i=$((i+1)); done; settled; }
+settle
+hasbackup && ok "one node is the backup: roles $(for n in 1 2 3; do stats $n 's["cluster"]["role"]'; done | tr '\n' ' ')" || bad "no node says backup"
 pids() { cat "$D/pid1" "$D/pid2" "$D/pid3" | tr '\n' ' '; }
 
 # ---- A. a roll ---------------------------------------------------------------------
@@ -120,6 +145,10 @@ r=$($CLI -q ${next:-next-not-printed} 2>&1); rc=$?
 last=$(grep 'event=switching' "$D/j1" | tail -1 | sed 's/.*node=\([0-9]*\).*/\1/')
 mnode=$(stats $master 's["cluster"]["node"]' 2>/dev/null || stats $master 's["node"]')
 [ "$last" = "$mnode" ] && ok "A. the master (node $mnode) was switched last" || bad "A. last switched node $last, the master was $mnode ($(grep 'event=switching' "$D/j1" | sed 's/.*node=\([0-9]*\).*role=\([a-z]*\).*/\1:\2/' | tr '\n' ' '))"
+# cluster.role says backup, so the order is the member, the backup, the master - the backup no longer
+# taken for a member and switched by its node id alone
+roles=$(grep 'event=switching' "$D/j1" | sed 's/.*role=\([a-z]*\).*/\1/' | tr '\n' ' ')
+[ "$roles" = "member backup master " ] && ok "A. switched in role order: $roles" || bad "A. switching order by role: '$roles'"
 [ "$(pids)" != "$P0" ] && [ "$(grep -c '^switch ' "$D/hook.log")" = 3 ] && ok "A. the hook switched each node once; every pid is new" || bad "A. hook: $(cat "$D/hook.log" | tr '\n' '|')"
 for n in 1 2 3; do [ "$(stats $n 's["state"]')" = ready ] || bad "A. node $n not ready after the roll"; done
 r=$($P upgrade status journal="$D/j1" 2>&1)
@@ -144,9 +173,9 @@ r=$($P upgrade resume journal="$D/j2" 2>&1); rc=$?
 
 # ---- C. a build that does not come up: revert that node, stop ----------------------------------
 $P upgrade plan "$D/a.tgz" version=$VER switch_cmd="$D/hook.sh" journal="$D/j3" ready_s=5 gate_s=20 > /dev/null 2>&1
-# the driver rolls members by CLUSTER node id, lowest first (the master last): the config index whose
-# id is the lowest among the members is the one it switches first
-first=$(for n in 1 2 3; do [ "$(stats $n 's["cluster"]["role"]')" = master ] || echo "$(stats $n 's["cluster"]["node"]') $n"; done | sort -n | head -1 | cut -d' ' -f2)
+# the driver switches the member first, then the backup, the master last (rollorder above)
+settle || bad "C. the backup did not settle: roles $(for n in 1 2 3; do stats $n 's["cluster"]["role"]'; done | tr '\n' ' ')"
+first=$(rollorder | sed -n 1p)
 r=$(UPROLL_FAIL=$first $P upgrade start journal="$D/j3" 2>&1); rc=$?
 [ $rc -eq 1 ] && grep -q 'reason=not-up-in-time' "$D/j3" && grep -q 'event=reverted' "$D/j3" && grep -q 'stop reason=node-[0-9]*-reverted' "$D/j3" &&
 	ok "C. the node did not come up in ready_s: reverted by the hook, the roll stopped" || bad "C. rc=$rc: $(tail -4 "$D/j3" | tr '\n' '|')"
@@ -161,7 +190,8 @@ r=$($CLI -q ${cont:-continue-not-printed} 2>&1); rc=$?
 # ---- C2. a switch that did not take: the node still runs the build it ran, so nothing is reverted ----
 # (a revert would take it to the build BEFORE that one: the helper's last successful switch's from)
 $P upgrade plan "$D/a.tgz" version=$VER switch_cmd="$D/hook.sh" journal="$D/j3b" ready_s=3 gate_s=20 > /dev/null 2>&1
-first=$(for n in 1 2 3; do [ "$(stats $n 's["cluster"]["role"]')" = master ] || echo "$(stats $n 's["cluster"]["node"]') $n"; done | sort -n | head -1 | cut -d' ' -f2)
+settle || bad "C2. the backup did not settle: roles $(for n in 1 2 3; do stats $n 's["cluster"]["role"]'; done | tr '\n' ' ')"
+first=$(rollorder | sed -n 1p)
 rv0=$(grep -c '^revert ' "$D/hook.log"); p0=$(cat "$D/pid$first")
 r=$(UPROLL_NOOP=$first $P upgrade start journal="$D/j3b" 2>&1); rc=$?
 rv1=$(grep -c '^revert ' "$D/hook.log")
@@ -186,9 +216,26 @@ h1=$(grep -c '^switch ' "$D/hook.log")
 [ $rc -eq 0 ] && [ "$(grep -c 'event=gated' "$D/j4")" = 3 ] && [ $((h1 - h0)) -eq 3 ] &&
 	ok "D. resume rolled only what was left: 3 gated in all, the hook switched each node once" || bad "D. resume rc=$rc, hook switches $((h1 - h0)): $(tail -3 "$D/j4" | tr '\n' '|')"
 
-# ---- E. rollback -----------------------------------------------------------------------------
+# ---- E. rollback: a second driver refused while it runs, an abort stops it, a rollback again ----
+$P upgrade rollback journal="$D/j4" > "$D/e1.out" 2>&1 &
+DP=$!
+i=0; while [ $i -lt 600 ] && ! grep -q 'event=reverting' "$D/j4"; do sleep 0.1; i=$((i+1)); done
+# the second driver dials a node the rollback is not restarting: the refusal is the journal's lock
+rn=$(grep 'event=reverting' "$D/j4" | head -1 | sed 's/.*addr=127\.0\.0\.7\([0-9]\).*/\1/')
+on=1; [ "$rn" = 1 ] && on=2
+rs0=$(grep -c ' resume version=' "$D/j4")
+r=$($CLI -q -h 127.0.0.7$on -p 1770$on -E roll-enable upgrade resume journal="$D/j4" 2>&1); rc=$?
+[ $rc -eq 2 ] && echo "$r" | grep -q 'another driver is running' && [ "$(grep -c ' resume version=' "$D/j4")" = "$rs0" ] &&
+	ok "E. a second driver on the journal while the rollback runs: refused, nothing journaled" ||
+	bad "E. a second driver: rc=$rc: $(echo "$r" | tail -2 | tr '\n' '|')"
+$P upgrade abort journal="$D/j4" > "$D/eabort.out" 2>&1
+wait $DP; rc=$?
+rv=$(grep -c 'event=reverted' "$D/j4")
+[ $rc -eq 1 ] && grep -q 'stop reason=abort (asked; the rollback stopped' "$D/j4" && [ "$rv" -le 2 ] &&
+	ok "E. abort asked while the rollback ran: it stopped between nodes ($rv reverted)" ||
+	bad "E. abort during the rollback: rc=$rc, $rv reverted: $(tail -4 "$D/j4" | tr '\n' '|')"
 r=$($P upgrade rollback journal="$D/j4" 2>&1); rc=$?
-[ $rc -eq 0 ] && [ "$(grep -c 'event=reverted' "$D/j4")" = 3 ] && grep -q 'rollback done' "$D/j4" && ok "E. rollback: three nodes reverted, done" || bad "E. rollback rc=$rc: $(tail -4 "$D/j4" | tr '\n' '|')"
+[ $rc -eq 0 ] && [ "$(grep -c 'event=reverted' "$D/j4")" = 3 ] && grep -q 'rollback done' "$D/j4" && ok "E. rollback again: three nodes reverted in all, done" || bad "E. rollback rc=$rc: $(tail -4 "$D/j4" | tr '\n' '|')"
 firstback=$(grep 'event=reverting' "$D/j4" | head -1 | sed 's/.*node=\([0-9]*\).*/\1/')
 lastrolled=$(grep 'event=gated' "$D/j4" | tail -1 | sed 's/.*node=\([0-9]*\).*/\1/')
 [ "$firstback" = "$lastrolled" ] && ok "E. the last rolled node (the master) went back first" || bad "E. first reverted $firstback, last rolled $lastrolled"
@@ -234,8 +281,9 @@ rv=$(tail -n +$((L0 + 1)) "$D/hook.log" | grep -c "^revert $hn\$")
 
 # ---- J. a peer lost while the switched node comes up: nothing reverted, the stop names the peer ----
 $P upgrade plan "$D/a.tgz" version=$VER switch_cmd="$D/hook.sh" journal="$D/j8" ready_s=20 gate_s=5 > /dev/null 2>&1
-backups=$(for n in 1 2 3; do [ "$(stats $n 's["cluster"]["role"]')" = master ] || echo "$(stats $n 's["cluster"]["node"]') $n"; done | sort -n | cut -d' ' -f2)
-first=$(echo "$backups" | sed -n 1p); other=$(echo "$backups" | sed -n 2p)
+settle || bad "J. the backup did not settle: roles $(for n in 1 2 3; do stats $n 's["cluster"]["role"]'; done | tr '\n' ' ')"
+order=$(rollorder | sed -n 1,2p)    # the member, then the backup
+first=$(echo "$order" | sed -n 1p); other=$(echo "$order" | sed -n 2p)
 L0=$(wc -l < "$D/hook.log")
 r=$(UPROLL_KILLPEER=$other $P upgrade start journal="$D/j8" 2>&1); rc=$?
 rv=$(tail -n +$((L0 + 1)) "$D/hook.log" | grep -c '^revert ')

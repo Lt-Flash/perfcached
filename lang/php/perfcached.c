@@ -7,6 +7,8 @@
 #endif
 #include "php.h"
 #include "ext/standard/info.h"
+#include "ext/hash/php_hash.h"
+#include "ext/hash/php_hash_sha.h"
 #include "ext/json/php_json.h"
 #include "ext/spl/spl_exceptions.h"
 #include "zend_exceptions.h"
@@ -24,6 +26,10 @@
 #define PC_MAX_SEEDS   16
 #define PC_SEED_FIRST_MS 500
 #define PC_CONNECT_DEFAULT_MS 5000     /* libperfd's connect_timeout_ms when 0 */
+/* pooled handles a process keeps: an option that varies per request (a name with a request
+ * id in it) must not leave one live connection per value behind */
+#define PC_POOL_MAX    32
+#define PC_POOL_KEY    32              /* a SHA-256 */
 /* a whole record fits: PCACHE_CELL_MAX, so a read takes one round trip */
 #define PC_READ_BUF    262144
 
@@ -37,6 +43,10 @@ typedef struct {
 	char *seeds[PC_MAX_SEEDS + 1];
 	char *secrets[PC_MAX_SECRETS + 1];
 	int nseeds, port, pooled;
+	int failed;                    /* its transport failed: redial before the next call */
+	int users;                     /* pooled: the objects holding it now */
+	zend_long last;                /* pooled: when an object last took it up (pc_seq) */
+	unsigned char key[PC_POOL_KEY];
 } pc_conn;
 
 typedef struct {
@@ -49,8 +59,8 @@ static struct {
 } pc_st;
 
 static HashTable pc_pool;
+static zend_long pc_seq;
 static pc_conn *pc_cur;                /* the call in progress: blocking, one thread */
-static pc_conn *pc_failed;             /* its transport failed: redial before the next */
 
 static zend_class_entry *pc_ce, *pc_ex, *pc_ex_transport, *pc_ex_auth,
 	*pc_ex_refused, *pc_ex_server, *pc_ex_arg;
@@ -76,8 +86,6 @@ static void pc_conn_free(pc_conn *c)
 {
 	int i;
 
-	if (pc_failed == c)
-		pc_failed = NULL;
 	if (pc_cur == c)
 		pc_cur = NULL;
 	if (c->p)
@@ -97,7 +105,9 @@ static void pc_conn_free(pc_conn *c)
 
 static void pc_obj_detach(pc_obj *o)
 {
-	if (o->c && !o->c->pooled)
+	if (o->c && o->c->pooled)
+		o->c->users--;
+	else if (o->c)
 		pc_conn_free(o->c);
 	o->c = NULL;
 }
@@ -122,17 +132,12 @@ static zend_long pc_now_ms(void)
 }
 
 /* the class says what to do about it, the code is perfd_error_kind's */
-static void pc_throw(const perfd_t *p)
+static void pc_throw_kind(int kind, const char *msg)
 {
-	int kind = perfd_error_kind(p);
-	const char *msg = perfd_error(p);
 	zend_class_entry *ce;
 
 	switch (kind) {
-	case PERFD_E_TRANSPORT:
-		ce = pc_ex_transport;
-		pc_failed = pc_cur;
-		break;
+	case PERFD_E_TRANSPORT: ce = pc_ex_transport; break;
 	case PERFD_E_AUTH:      ce = pc_ex_auth; break;
 	case PERFD_E_REFUSED:   ce = pc_ex_refused; break;
 	case PERFD_E_SERVER:    ce = pc_ex_server; break;
@@ -140,6 +145,17 @@ static void pc_throw(const perfd_t *p)
 	default:                ce = pc_ex; break;
 	}
 	zend_throw_exception(ce, msg && *msg ? msg : "perfcached: unknown error", kind);
+}
+
+static void pc_throw(const perfd_t *p)
+{
+	int kind = perfd_error_kind(p);
+
+	/* the handle the failed call used, and only it: a mark of its own, so another
+	 * handle's failure, or a constructor's dial, cannot take it off */
+	if (kind == PERFD_E_TRANSPORT && p && pc_cur && pc_cur->p == p)
+		pc_cur->failed = 1;
+	pc_throw_kind(kind, perfd_error(p));
 }
 
 /* the first seed by pid, so a pool's workers start apart; the next when one does not answer.
@@ -198,6 +214,7 @@ static int pc_dial(pc_conn *c)
 	c->o.secrets = c->secrets[0] ? (const char *const *)c->secrets : NULL;
 	c->o.name = c->name;
 	c->pid = getpid();
+	c->failed = 0;                 /* a fresh connection carries no earlier failure */
 	if (c->unix_path)
 		c->p = perfd_connect_unix(c->unix_path, &c->o);
 	else
@@ -258,8 +275,8 @@ static perfd_t *pc_handle(zval *self)
 		pc_throw(NULL);
 		return NULL;
 	}
-	if (pc_failed == c) {
-		pc_failed = NULL;
+	if (c->failed && c->p) {
+		c->failed = 0;
 		pc_st.redials++;
 		/* a bare handle learned no members to re-dial through */
 		if (perfd_redial(c->p) != 0) {
@@ -274,12 +291,14 @@ static perfd_t *pc_handle(zval *self)
 	return c->p;
 }
 
-/* opts' secrets: a string, or a list tried in order */
+/* opts' secrets: a string, or a list tried in order.  A value or an element may be a PHP
+ * reference (a foreach by reference leaves one behind): what it refers to is what counts */
 static int pc_secrets(zval *z, pc_conn *c)
 {
 	zval *v;
 	int n = 0;
 
+	ZVAL_DEREF(z);
 	if (Z_TYPE_P(z) == IS_STRING) {
 		if (strlen(Z_STRVAL_P(z)) != Z_STRLEN_P(z)) {      /* not cut at a NUL */
 			zend_value_error("a secret must hold no NUL");
@@ -288,6 +307,7 @@ static int pc_secrets(zval *z, pc_conn *c)
 		c->secrets[n++] = pestrdup(Z_STRVAL_P(z), 1);
 	} else if (Z_TYPE_P(z) == IS_ARRAY) {
 		ZEND_HASH_FOREACH_VAL(Z_ARRVAL_P(z), v) {
+			ZVAL_DEREF(v);
 			if (Z_TYPE_P(v) != IS_STRING || n >= PC_MAX_SECRETS ||
 			    strlen(Z_STRVAL_P(v)) != Z_STRLEN_P(v)) {
 				zend_value_error("secrets must be at most %d strings, with no NUL",
@@ -321,6 +341,7 @@ static int pc_seeds(HashTable *list, zend_string *one, pc_conn *c)
 	if (one)
 		return pc_seed_add(c, one);
 	ZEND_HASH_FOREACH_VAL(list, v) {
+		ZVAL_DEREF(v);             /* an element may be a reference */
 		if (Z_TYPE_P(v) != IS_STRING) {
 			zend_value_error("host must be a string or a list of strings");
 			return -1;
@@ -349,6 +370,7 @@ static int pc_opts(HashTable *h, pc_conn *c, int *persistent)
 			zend_value_error("options must be named");
 			return -1;
 		}
+		ZVAL_DEREF(v);             /* an option's value may be a reference */
 		if (zend_string_equals_literal(k, "secrets")) {
 			if (pc_secrets(v, c) != 0)
 				return -1;
@@ -396,28 +418,74 @@ static int pc_opts(HashTable *h, pc_conn *c, int *persistent)
 	return 0;
 }
 
-/* the pool's key: every field that decides what a dial gives */
-static zend_string *pc_pool_key(const pc_conn *c)
+/* one text field of the pool key: its length first, so no byte in it can move the boundary
+ * to the next field; an absent field is not an empty one */
+static void pc_key_field(PHP_SHA256_CTX *h, const char *s)
 {
-	smart_str k = {0};
-	const perfd_opts *o = &c->o;
-	int i;
+	uint32_t n = s ? (uint32_t)strlen(s) : UINT32_MAX;
 
-	for (i = 0; c->seeds[i]; i++) {
-		smart_str_appends(&k, c->seeds[i]);
-		smart_str_appendc(&k, '\2');
-	}
-	smart_str_append_printf(&k, "\1%d\1%s\1%s\1%d,%d,%d,%d,%d,%d,%d,%d,%d,%d,%d",
-		c->port, c->unix_path ? c->unix_path : "", c->name ? c->name : "",
-		o->connect_timeout_ms, o->io_timeout_ms, o->policy, o->spares,
-		o->refresh_ms, o->route_keys, o->keepalive_s, o->idle_ping_ms,
-		o->route_hints, o->worker_balance, o->encrypt);
-	for (i = 0; c->secrets[i]; i++) {
-		smart_str_appendc(&k, '\1');
-		smart_str_appends(&k, c->secrets[i]);
-	}
-	smart_str_0(&k);
-	return k.s;
+	PHP_SHA256Update(h, (const unsigned char *)&n, sizeof n);
+	if (s)
+		PHP_SHA256Update(h, (const unsigned char *)s, n);
+}
+
+/* the pool's key: a SHA-256 over every field that decides what a dial gives.  The table
+ * outlives every request, and a hash keeps the secrets out of it */
+static void pc_pool_key(pc_conn *c)
+{
+	PHP_SHA256_CTX h;
+	const perfd_opts *o = &c->o;
+	int i, nsec = 0;
+	int v[16];
+
+	while (c->secrets[nsec])
+		nsec++;
+	v[0] = c->nseeds;
+	v[1] = nsec;
+	v[2] = c->port;
+	v[3] = o->connect_timeout_ms;
+	v[4] = o->io_timeout_ms;
+	v[5] = o->policy;
+	v[6] = o->spares;
+	v[7] = o->refresh_ms;
+	v[8] = o->route_keys;
+	v[9] = o->keepalive_s;
+	v[10] = o->idle_ping_ms;
+	v[11] = o->route_hints;
+	v[12] = o->worker_balance;
+	v[13] = o->encrypt;
+	v[14] = c->unix_path != NULL;
+	v[15] = c->name != NULL;
+	PHP_SHA256Init(&h);
+	PHP_SHA256Update(&h, (const unsigned char *)v, sizeof v);
+	for (i = 0; i < c->nseeds; i++)
+		pc_key_field(&h, c->seeds[i]);
+	pc_key_field(&h, c->unix_path);
+	pc_key_field(&h, c->name);
+	for (i = 0; i < nsec; i++)
+		pc_key_field(&h, c->secrets[i]);
+	PHP_SHA256Final(c->key, &h);
+	ZEND_SECURE_ZERO(&h, sizeof h);
+}
+
+/* room for one more pooled handle: when the pool is full, the one no object holds that was
+ * taken up longest ago is closed; 0 when every one is held, and the new handle is not pooled */
+static int pc_pool_room(void)
+{
+	pc_conn *c, *old = NULL;
+	unsigned char key[PC_POOL_KEY];
+
+	if (zend_hash_num_elements(&pc_pool) < PC_POOL_MAX)
+		return 1;
+	ZEND_HASH_FOREACH_PTR(&pc_pool, c) {
+		if (!c->users && (!old || c->last < old->last))
+			old = c;
+	} ZEND_HASH_FOREACH_END();
+	if (!old)
+		return 0;
+	memcpy(key, old->key, sizeof key);
+	zend_hash_str_del(&pc_pool, (const char *)key, sizeof key);     /* its dtor closes it */
+	return 1;
 }
 
 #define PC_KEY_ARGS() \
@@ -455,7 +523,6 @@ PHP_METHOD(Perfcached, __construct)
 	HashTable *opts = NULL;
 	int persistent = 1;
 	pc_conn *c, *have;
-	zend_string *key;
 	pc_obj *self = pc_from(Z_OBJ_P(ZEND_THIS));
 
 	ZEND_PARSE_PARAMETERS_START(1, 3)
@@ -482,28 +549,31 @@ PHP_METHOD(Perfcached, __construct)
 		self->c = c;
 		return;
 	}
-	key = pc_pool_key(c);
-	have = zend_hash_find_ptr(&pc_pool, key);
+	pc_pool_key(c);
+	have = zend_hash_str_find_ptr(&pc_pool, (const char *)c->key, sizeof c->key);
 	if (have) {
 		pc_conn_free(c);
-		zend_string_release(key);
 		if (pc_checkout(have) != 0) {
 			pc_throw(NULL);
 			RETURN_THROWS();
 		}
+		have->users++;
+		have->last = ++pc_seq;
 		self->c = have;
 		return;
 	}
 	if (pc_dial(c) != 0) {
 		pc_throw(NULL);
 		pc_conn_free(c);
-		zend_string_release(key);
 		RETURN_THROWS();
 	}
-	c->pooled = 1;
-	/* _str_: the table takes a persistent copy; this key dies with the request */
-	zend_hash_str_add_new_ptr(&pc_pool, ZSTR_VAL(key), ZSTR_LEN(key), c);
-	zend_string_release(key);
+	if (pc_pool_room()) {
+		c->pooled = 1;
+		c->users = 1;
+		c->last = ++pc_seq;
+		/* _str_: the table takes a persistent copy of the key */
+		zend_hash_str_add_new_ptr(&pc_pool, (const char *)c->key, sizeof c->key, c);
+	}
 	self->c = c;
 }
 
@@ -521,6 +591,7 @@ PHP_METHOD(Perfcached, pool)
 	array_init(return_value);
 	add_assoc_long(return_value, "pid", (zend_long)getpid());
 	add_assoc_long(return_value, "handles", zend_hash_num_elements(&pc_pool));
+	add_assoc_long(return_value, "max", PC_POOL_MAX);
 	add_assoc_long(return_value, "dials", pc_st.dials);
 	add_assoc_long(return_value, "reused", pc_st.reused);
 	add_assoc_long(return_value, "redials", pc_st.redials);
@@ -713,31 +784,42 @@ PHP_METHOD(Perfcached, mget)
 	size_t *lens;
 	zend_string **strs;
 	zval *z;
+	perfd_t *p;
 	int n = 0, i;
 
 	ZEND_PARSE_PARAMETERS_START(2, 2)
 		Z_PARAM_PATH(col, col_len)
 		Z_PARAM_ARRAY_HT(keys)
 	ZEND_PARSE_PARAMETERS_END();
-	PC_SELF(p);
-	array_init(return_value);
 	i = zend_hash_num_elements(keys);
-	if (!i)
+	if (!i) {
+		PC_SELF(p0);
+		(void)p0;
+		array_init(return_value);
 		return;
+	}
 	kv = safe_emalloc(i, sizeof(*kv), 0);
 	strs = safe_emalloc(i, sizeof(*strs), 0);
 	vals = safe_emalloc(i, sizeof(*vals), 0);
 	lens = safe_emalloc(i, sizeof(*lens), 0);
+	/* the keys first: a key object's __toString is user code, which may close this handle
+	 * or fail a call on it, so the handle is taken only once they are all strings */
 	ZEND_HASH_FOREACH_VAL(keys, z) {
 		zend_string *s = zval_get_string(z);
 
 		strs[n] = s;
 		kv[n++] = ZSTR_VAL(s);
+		if (EG(exception))
+			goto out;
 		if (zend_str_has_nul_byte(s)) {
 			zend_value_error("mget: a key must not contain a NUL byte");
 			goto out;
 		}
 	} ZEND_HASH_FOREACH_END();
+	p = pc_handle(ZEND_THIS);
+	if (!p)
+		goto out;
+	array_init(return_value);
 	memset(vals, 0, (size_t)n * sizeof(*vals));
 	if (perfd_mget(p, col, kv, n, vals, lens) != 0) {
 		pc_throw(p);
@@ -854,6 +936,20 @@ PHP_METHOD(Perfcached, hget)
 		RETURN_STRINGL(pc_buf, n);
 	if (rc == 0)
 		RETURN_NULL();
+	/* a field past the buffer: none today (a hash record holds less), but a raised
+	 * limit must read it as get and jget do, not throw a -2 that has no error kind */
+	if (rc == -2) {
+		void *big = NULL;
+
+		rc = perfd_hget(p, col, key, field, &big, &n);
+		if (rc == 1) {
+			RETVAL_STRINGL(big, n);
+			perfd_free_value(big);
+			return;
+		}
+		if (rc == 0)
+			RETURN_NULL();
+	}
 	pc_throw(p);
 }
 
@@ -1195,8 +1291,13 @@ static int pc_interrupted(void)
 static int pc_sub_step(perfd_t *sp, int ms)
 {
 	struct pollfd f;
-	int ev = perfd_events(sp), r;
+	int ev, r;
 
+	/* a signal that landed outside poll() (in the callback, or inside a read) leaves the flag
+	 * up, and poll() would sleep on through a quiet channel: looked at before every wait */
+	if (pc_interrupted())
+		return -2;
+	ev = perfd_events(sp);
 	f.fd = perfd_fd(sp);
 	f.events = (short)((ev & PERFD_EV_READ ? POLLIN : 0) | (ev & PERFD_EV_WRITE ? POLLOUT : 0));
 	f.revents = 0;
@@ -1212,6 +1313,23 @@ static int pc_sub_step(perfd_t *sp, int ms)
 	return 1;
 }
 
+/* the kind of @sp's failure, @fallback when it recorded none (a reply's own error) */
+static int pc_sub_kind(const perfd_t *sp, int fallback)
+{
+	int kind = perfd_error_kind(sp);
+
+	return kind != PERFD_E_NONE ? kind : fallback;
+}
+
+/* @timeout seconds from now in ms, 0 none.  INF (the natural "no limit"), NaN, or a timeout
+ * whose milliseconds would not fit beside the clock is no limit: never a cast past zend_long */
+static zend_long pc_sub_deadline(double timeout)
+{
+	if (!(timeout > 0) || !zend_finite(timeout) || timeout > (double)(ZEND_LONG_MAX / 2000))
+		return 0;
+	return pc_now_ms() + (zend_long)(timeout * 1000);
+}
+
 static zend_long pc_sub_left(zend_long deadline)
 {
 	zend_long left;
@@ -1222,19 +1340,21 @@ static zend_long pc_sub_left(zend_long deadline)
 	return left <= 0 ? 0 : left < PC_SUB_SLICE_MS ? left : PC_SUB_SLICE_MS;
 }
 
-/* the handle's seeds in its own order, async; READY or NULL with the last reason in @err */
-static perfd_t *pc_sub_dial(pc_conn *c, char *err, size_t errcap)
+/* the handle's seeds in its own order, async; READY or NULL with the last reason in @err and its
+ * kind in @kind - PERFD_E_NONE when a signal stopped the dial, which is no failure */
+static perfd_t *pc_sub_dial(pc_conn *c, char *err, size_t errcap, int *kind)
 {
 	int i, s, ct = c->o.connect_timeout_ms > 0 ? c->o.connect_timeout_ms : PC_CONNECT_DEFAULT_MS;
 
 	snprintf(err, errcap, "no seed answered");
+	*kind = PERFD_E_TRANSPORT;
 	for (i = 0; i < c->nseeds; i++)
 		/* an async handle tries only its first secret: each in turn, as the blocking dial does */
 		for (s = 0; s == 0 || c->secrets[s]; s++) {
 			perfd_opts o = c->o;
 			perfd_t *sp;
 			zend_long until;
-			int failed;
+			int failed, rc = 0;
 
 			if (c->secrets[0])
 				o.secrets = (const char *const *)&c->secrets[s];
@@ -1243,13 +1363,20 @@ static perfd_t *pc_sub_dial(pc_conn *c, char *err, size_t errcap)
 			if (!sp)
 				break;
 			while (perfd_state(sp) == PERFD_ST_CONNECTING && pc_now_ms() < until)
-				if (pc_sub_step(sp, (int)pc_sub_left(until)) < 0)
+				if ((rc = pc_sub_step(sp, (int)pc_sub_left(until))) < 0)
 					break;
 			if (perfd_state(sp) == PERFD_ST_READY)
 				return sp;
+			if (rc == -2) {        /* a signal: PHP's to handle, not a seed that timed out */
+				perfd_free(sp);
+				*kind = PERFD_E_NONE;
+				return NULL;
+			}
 			failed = perfd_state(sp) == PERFD_ST_FAILED;
 			snprintf(err, errcap, "%s:%d: %s", c->seeds[i], c->port,
 				failed ? perfd_error(sp) : "connect timed out");
+			/* a wrong secret is an AuthException, as from the handle's own dial */
+			*kind = failed ? pc_sub_kind(sp, PERFD_E_TRANSPORT) : PERFD_E_TRANSPORT;
 			perfd_free(sp);
 			if (!failed)
 				break;
@@ -1300,7 +1427,7 @@ static void pc_subscribe(INTERNAL_FUNCTION_PARAMETERS, int pattern)
 	zval *z;
 	zend_long deadline, delivered = 0;
 	char err[256];
-	int stop = 0, i, rc;
+	int stop = 0, i, rc, kind = PERFD_E_NONE;
 
 	ZEND_PARSE_PARAMETERS_START(2, 3)
 		Z_PARAM_ARRAY_HT(names)
@@ -1313,6 +1440,7 @@ static void pc_subscribe(INTERNAL_FUNCTION_PARAMETERS, int pattern)
 		RETURN_THROWS();
 	}
 	ZEND_HASH_FOREACH_VAL(names, z) {
+		ZVAL_DEREF(z);             /* a name may be a reference */
 		if (Z_TYPE_P(z) != IS_STRING || !Z_STRLEN_P(z) ||
 		    memchr(Z_STRVAL_P(z), 0, Z_STRLEN_P(z))) {
 			zend_argument_value_error(1, "must hold non-empty strings without NUL bytes");
@@ -1327,10 +1455,14 @@ static void pc_subscribe(INTERNAL_FUNCTION_PARAMETERS, int pattern)
 		zend_throw_exception(pc_ex_arg, "perfcached: subscribe needs a TCP door", PERFD_E_ARG);
 		RETURN_THROWS();
 	}
-	deadline = timeout > 0 ? pc_now_ms() + (zend_long)(timeout * 1000) : 0;
-	sp = pc_sub_dial(self->c, err, sizeof err);
+	deadline = pc_sub_deadline(timeout);
+	/* a signal in any of the three phases - the dial, the confirmations, the deliveries - ends
+	 * the call the same way: it returns what was handed over, and PHP runs the handler */
+	sp = pc_sub_dial(self->c, err, sizeof err, &kind);
 	if (!sp) {
-		zend_throw_exception(pc_ex_transport, err, PERFD_E_TRANSPORT);
+		if (kind == PERFD_E_NONE)
+			RETURN_LONG(0);
+		pc_throw_kind(kind, err);
 		RETURN_THROWS();
 	}
 	perfd_set_notify(sp, pc_sub_hook, &q);
@@ -1340,38 +1472,42 @@ static void pc_subscribe(INTERNAL_FUNCTION_PARAMETERS, int pattern)
 		smart_str_appends(&js, pattern ? "{\"pattern\":" : "{\"channel\":");
 		if (php_json_encode(&js, z, 0) != SUCCESS) {   /* not UTF-8 */
 			smart_str_free(&js);
-			perfd_free(sp);
 			zend_argument_value_error(1, "must hold valid UTF-8 names");
-			RETURN_THROWS();
+			goto out;
 		}
 		smart_str_appendc(&js, '}');
 		smart_str_0(&js);
 		rc = perfd_submit(sp, pattern ? "psubscribe" : "subscribe", ZSTR_VAL(js.s), pc_sub_reply, &w);
 		smart_str_free(&js);
 		if (rc != 0) {
-			w.failed = 1;
-			snprintf(w.err, sizeof w.err, "%s", perfd_error(sp));
-			break;
+			snprintf(err, sizeof err, "%s", perfd_error(sp));
+			kind = pc_sub_kind(sp, PERFD_E_TRANSPORT);
+			goto out;
 		}
 		w.pending++;
 	} ZEND_HASH_FOREACH_END();
 	/* every subscription confirmed before the first message is handed over */
 	while (!w.failed && w.pending > 0) {
 		rc = pc_sub_step(sp, (int)pc_sub_left(deadline));
-		if (rc < 0 || (deadline && pc_now_ms() >= deadline)) {
-			snprintf(w.err, sizeof w.err, "%s", rc == -1 ? perfd_error(sp)
-				: rc == -2 ? "interrupted" : "not confirmed before the timeout");
-			w.failed = 1;
+		if (rc == -2)
+			goto out;
+		if (rc == -1) {
+			snprintf(err, sizeof err, "%s", perfd_error(sp));
+			kind = pc_sub_kind(sp, PERFD_E_TRANSPORT);
+			goto out;
+		}
+		if (deadline && pc_now_ms() >= deadline) {
+			snprintf(err, sizeof err, "not confirmed before the timeout");
+			kind = PERFD_E_REFUSED;
+			goto out;
 		}
 	}
 	if (w.failed) {
-		perfd_free(sp);
-		for (i = 0; i < q.n; i++)
-			zend_string_release(q.m[i]);
-		if (q.m)
-			efree(q.m);
-		zend_throw_exception(pc_ex_refused, w.err, PERFD_E_REFUSED);
-		RETURN_THROWS();
+		/* a lost connection fails every reply: its kind is the handle's.  A node that
+		 * declined has said nothing more: ask again */
+		snprintf(err, sizeof err, "%s", w.err);
+		kind = pc_sub_kind(sp, PERFD_E_REFUSED);
+		goto out;
 	}
 	while (!stop) {
 		for (i = 0; i < q.n; i++) {
@@ -1402,20 +1538,22 @@ static void pc_subscribe(INTERNAL_FUNCTION_PARAMETERS, int pattern)
 			zval_ptr_dtor(&ret);
 		}
 		q.n = 0;
-		if (stop || (deadline && pc_now_ms() >= deadline))
+		if (kind != PERFD_E_NONE || stop || (deadline && pc_now_ms() >= deadline))
 			break;
 		rc = pc_sub_step(sp, (int)pc_sub_left(deadline));
 		if (rc == -2)
-			break;                     /* a signal: PHP's to handle */
+			break;
 		if (rc == -1) {
+			/* the failing read may have queued deliveries first: they are handed over
+			 * on the next pass, and the failure is thrown after them */
 			snprintf(err, sizeof err, "%s", perfd_error(sp));
-			perfd_free(sp);
-			if (q.m)
-				efree(q.m);
-			zend_throw_exception(pc_ex_transport, err, PERFD_E_TRANSPORT);
-			RETURN_THROWS();
+			kind = pc_sub_kind(sp, PERFD_E_TRANSPORT);
 		}
 	}
+	/* the callback's own end (false or a throw) stands over a failure behind it */
+	if (stop)
+		kind = PERFD_E_NONE;
+out:
 	perfd_free(sp);                    /* its subscriptions go with the connection */
 	for (i = 0; i < q.n; i++)
 		zend_string_release(q.m[i]);
@@ -1423,6 +1561,10 @@ static void pc_subscribe(INTERNAL_FUNCTION_PARAMETERS, int pattern)
 		efree(q.m);
 	if (EG(exception))
 		RETURN_THROWS();
+	if (kind != PERFD_E_NONE) {
+		pc_throw_kind(kind, err);
+		RETURN_THROWS();
+	}
 	RETURN_LONG(delivered);
 }
 

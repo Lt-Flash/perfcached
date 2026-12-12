@@ -59,12 +59,41 @@ static int bin_verb_idempotent(int verb)
 		verb != BV_HCMD;               /* HINCRBY twice is not once */
 }
 
+/* a member's state word into @s: its length; -1 absent (a daemon older than the field, which the
+ * peer plane reads as ready); -2 present but not a word that fits @cap - no state this library
+ * knows, so not ready */
+static int state_word(const struct pc_tv *v, int map, char *s, size_t cap)
+{
+	int k = pc_tv_get(v, map, "state");
+
+	if (k < 0)
+		return -1;
+	if (v->n[k].type != 'b' || v->n[k].len > cap)
+		return -2;
+	memcpy(s, v->n[k].p, v->n[k].len);
+	return (int)v->n[k].len;
+}
+
 /* parse a members reply tree into p->mem[] */
 static int parse_members(perfd_t *p, const unsigned char *tree, size_t tn)
 {
 	struct pc_tv v;
-	int tm, i, n = 0, cnt;
+	int tm, i, n = 0, cnt, m, k;
+	/* this handle's own dial history of each member, by node id: a re-learn that reorders the
+	 * list must not hand one member another's backoff */
+	struct {
+		int node, backoff_ms;
+		long long retry_ms;
+		char why[sizeof p->mem[0].why];
+	} kept[PERFD_MAX_MEMBERS];
+	int nkept = p->nmem;
 
+	for (k = 0; k < nkept; k++) {
+		kept[k].node = p->mem[k].node;
+		kept[k].backoff_ms = p->mem[k].backoff_ms;
+		kept[k].retry_ms = p->mem[k].retry_ms;
+		memcpy(kept[k].why, p->mem[k].why, sizeof kept[k].why);
+	}
 	memset(&v, 0, sizeof v);
 	if (pc_tv_parse(&v, tree, tn) != 0 || v.n[0].type != 'm') {
 		pc_tv_free(&v);
@@ -85,13 +114,14 @@ static int parse_members(perfd_t *p, const unsigned char *tree, size_t tn)
 			p->srv_version[vl] = 0;
 	}
 	cnt = (int)v.n[tm].len;
-	for (i = 0; i < cnt && n < PERFD_MAX_MEMBERS; i++) {
-		int m = pc_tv_at(&v, tm, (unsigned int)i), al;
+	/* one walk along the items: pc_tv_at from the first for each was quadratic, and the reply is
+	 * the server's to size (skipped items do not count toward the 64) */
+	for (i = 0, m = tm + 1; i < cnt && n < PERFD_MAX_MEMBERS; i++, m = v.n[m].next) {
 		long long port, node, mb;
 		char state[16];
-		int sl;
+		int sl, al;
 
-		if (m < 0 || v.n[m].type != 'm')
+		if (v.n[m].type != 'm')
 			continue;
 		al = pc_tv_get_str(&v, m, "addr", p->mem[n].addr,
 			sizeof p->mem[n].addr - 1);
@@ -112,13 +142,21 @@ static int parse_members(perfd_t *p, const unsigned char *tree, size_t tn)
 			? (int)mb : 0;
 		/* "ready" | "recovering" | "starting" | "draining"; DRAINING is usable: being
 		 * emptied, not doubted, it still answers for what it holds */
-		sl = pc_tv_get_str(&v, m, "state", state, sizeof state - 1);
-		p->mem[n].ready = sl < 0 ||
-			(sl == 5 && !memcmp(state, "ready", 5)) ||
-			(sl == 8 && !memcmp(state, "draining", 8));
+		sl = state_word(&v, m, state, sizeof state - 1);
+		p->mem[n].ready = state_usable(state, sl);
 		p->mem[n].draining = sl == 8 && !memcmp(state, "draining", 8);
 		p->mem[n].down = 0;
 		p->mem[n].returning = 0;
+		p->mem[n].why[0] = 0;
+		p->mem[n].retry_ms = 0;
+		p->mem[n].backoff_ms = 0;
+		for (k = 0; k < nkept; k++)
+			if (kept[k].node == p->mem[n].node) {
+				p->mem[n].backoff_ms = kept[k].backoff_ms;
+				p->mem[n].retry_ms = kept[k].retry_ms;
+				memcpy(p->mem[n].why, kept[k].why, sizeof p->mem[n].why);
+				break;
+			}
 		if (!p->mem[n].port)
 			continue;      /* a node that cannot be dialled */
 		n++;
@@ -429,7 +467,10 @@ static perfd_t *route_pick(perfd_t *p, const char *col, const char *key)
 			if (p->spare[i]->active_node == p->mem[owner].node)
 				return p->spare[i];
 	}
-	p->route_missed++;
+	/* only a call whose owner was known and not connected paid a forward: a handle that does not
+	 * route, and a keyless call, have no owner to miss */
+	if (r > 0)
+		p->route_missed++;
 	return p;
 }
 
@@ -557,13 +598,24 @@ static int dial_start(perfd_t *p, struct pd_member *m, int arm)
 	return dial_start_try(p, m, arm, 0, 0);
 }
 
+/* @m answers again: no longer down, its reason and backoff gone, counted as brought back */
+static void member_back(perfd_t *p, struct pd_member *m)
+{
+	if (m->down || m->returning)
+		p->recovered++;
+	m->down = 0;
+	m->returning = 0;
+	m->why[0] = 0;
+	m->backoff_ms = 0;
+}
+
 /* the handshake is done: a plain blocking link from here on.  Its look at where
  * it landed is one round trip on a link that has just answered, under a short bound */
 static void dial_done(perfd_t *p, struct pd_dial d)
 {
 	struct pd_member *m = member_of(p, d.node);
 	perfd_t *c = d.c;
-	int fl = fcntl(c->fd, F_GETFL, 0), mine, least, workers, was_down, look, serving = 1;
+	int fl = fcntl(c->fd, F_GETFL, 0), mine, least, workers, look, serving = 1;
 	struct timeval tv = { 0, DIAL_LOOK_MS * 1000L };
 	int cap = p->want_spares < 0 || p->want_spares > PERFD_MAX_SPARES
 		? PERFD_MAX_SPARES : p->want_spares;
@@ -604,13 +656,7 @@ static void dial_done(perfd_t *p, struct pd_dial d)
 	c->is_child = 1;
 	c->active_node = d.node;
 	c->last_reply_ms = now_ms_lib();   /* the handshake answered */
-	was_down = m->down || m->returning;
-	m->down = 0;
-	m->returning = 0;
-	m->why[0] = 0;
-	m->backoff_ms = 0;
-	if (was_down)
-		p->recovered++;
+	member_back(p, m);
 	if (p->want_spares && d.node != p->active_node &&
 	        spare_for(p, d.node) < 0 && p->nspare < cap)
 		p->spare[p->nspare++] = c;
@@ -706,6 +752,7 @@ static void adopt_conn(perfd_t *dst, perfd_t *src)
 	if (dst->fd >= 0)
 		close(dst->fd);
 	free(dst->rbuf);
+	q_wipe(dst);
 	free(dst->q);
 	free(dst->ids);
 	early_free(dst);
@@ -717,6 +764,7 @@ static void adopt_conn(perfd_t *dst, perfd_t *src)
 	dst->rbuf = src->rbuf; dst->rlen = src->rlen; dst->rcap = src->rcap;
 	dst->roff = src->roff;         /* the unread window moves with it */
 	dst->q = src->q; dst->qlen = src->qlen; dst->qcap = src->qcap;
+	dst->q_secret = src->q_secret;
 	dst->ids = src->ids; dst->nids = src->nids;
 	dst->idhead = src->idhead; dst->idcap = src->idcap;
 	dst->early = src->early;
@@ -730,8 +778,13 @@ static void adopt_conn(perfd_t *dst, perfd_t *src)
 	src->fd = -1;
 	src->rbuf = NULL; src->q = NULL; src->ids = NULL; src->early = NULL;
 	src->rlen = src->rcap = src->qlen = src->qcap = 0;
+	src->q_secret = 0;
 	src->roff = 0;
 	src->nids = src->idhead = src->idcap = 0;
+	/* the UDP stream and the subscriptions were the old connection's: the daemon dropped them
+	 * with it, and a handle still counting them would never move off a refusing node */
+	udp_lost(dst);
+	dst->ps_subs = 0;
 	/* privilege was the old connection's - raised again before
 	 * the next call (enable_replay), not here, inside a call's retry */
 	if (dst->enable_sec)
@@ -842,8 +895,7 @@ static int redial_any(perfd_t *p, long long until)
 			adopt_conn(p, c);
 			perfd_free(c);
 			p->active_node = m->node;
-			m->down = 0;
-			m->why[0] = 0;
+			member_back(p, m);         /* a bare handle's only way back, a down member's too */
 			p->last_reply_ms = now_ms_lib();
 			p->failovers++;
 			p->next_refresh_ms = 0;    /* re-learn, re-warm on the next call */
@@ -873,8 +925,7 @@ static int redial_own(perfd_t *p)
 		adopt_conn(p, c);
 		perfd_free(c);
 		p->active_node = node;
-		m->down = 0;
-		m->why[0] = 0;
+		member_back(p, m);
 		p->last_reply_ms = now_ms_lib();
 		p->next_refresh_ms = 0;
 		fleet_seen(p);
@@ -898,10 +949,7 @@ static int failover(perfd_t *p)
 		perfd_t *c = p->spare[k];
 
 		if (probe_child(p, c) == 0) {
-			/* the stream belonged to the connection that died */
-			if (p->udp)
-				udp_drop(p, 0);
-			adopt_conn(p, c);
+			adopt_conn(p, c);          /* the stream goes with the connection that died */
 			drop_spare(p, k);
 			p->last_reply_ms = now_ms_lib();
 			p->failovers++;
@@ -921,6 +969,10 @@ static int failover(perfd_t *p)
 int perfd_redial(perfd_t *p)
 {
 	if (!p)
+		return -1;
+	if (p->async)                  /* its dials would adopt a blocking socket */
+		return async_refused(p);
+	if (pd_forked(p))
 		return -1;
 	if (!p->poisoned)
 		return 0;

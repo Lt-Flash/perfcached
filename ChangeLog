@@ -1,3 +1,167 @@
+========================== Release 0.7.5.7 =============================
+
+2026-12-12  Yury Kirsanov
+        * [upgrade] 0.7.5.x to 0.7.5.7 is a rolling restart: members
+          first, the master last, one node at a time, each once its
+          stats.cluster.restart.safe says so.  libperfd 0.7.6.4 is a
+          drop-in update (same soname); php-perfcached 0.3.0 needs
+          libperfd 0.7.6.4.  Check perfcached-dashboard.conf: a secret
+          holding '#' must be quoted.
+        * [stats] cluster.role names the backup: master, backup or
+          member (joining before admission), the same word /members
+          gives each node.  It said member for the backup too, so a
+          tool reading it could not tell the standby from the rest.
+        * [perfcli] upgrade rolls the members, then the backup, the
+          master last.  It ranked the backup between them already, but
+          read the role from cluster.role, which never said backup, so
+          the backup was switched as a member, by its node id.  A
+          roll from 0.7.5.6 or older still orders the members by id: those
+          nodes say member for the backup.
+        * [libperfd] A handle used in a child after fork() now fails
+          with PERFD_E_STATE instead of sharing its parent's connection
+          and encryption state; dial again in the child.  Sockets are
+          close-on-exec.  An allocation failure is PERFD_E_NOMEM and no
+          longer marks a node down or moves the handle; perfd_keys fails
+          as a whole on a bad element; a NULL argument where a value
+          is required is PERFD_E_ARG (as perfd.h lists them); more
+          than eight secrets is refused.  WEIGHTED
+          routing no longer divides by zero on very large free_mb; the
+          member list is parsed in one pass.  Session keys and the
+          enable secret are wiped from every queue and buffer.  A
+          bare handle shows a member up again once it is back.
+          perfd_error(NULL) is per thread.  The header documents the
+          blocking name lookup of perfd_connect_async.
+        * [perfcli] Numbers and -p are read strictly: 1h, 5x or a
+          value out of range is a usage error.  After a lost connection
+          only reads and writes that are safe twice are sent again.  An
+          enable secret with a quote or backslash works.  A line over
+          1 MB in pipe mode is dropped whole.  The line editor moves by
+          whole UTF-8 characters, ignores unknown key sequences and
+          restores the terminal on SIGTERM.  -a and -E arguments are
+          blanked from the process list; SIGPIPE no longer kills it,
+          and once its output is gone it stops sending and exits 1.
+        * [perfcli] upgrade: one driver per journal (a second is
+          refused), a journal line that cannot be written stops the
+          roll, a plan with a blank in a path is refused, an abort also
+          stops a rollback, and a fleet over 64 members is refused.
+          ready_s=, gate_s= and epoch= are read strictly.  The switch
+          hook and tar get the default SIGPIPE and SIGCHLD.  A rollback
+          whose journal could not be written exits 1.
+        * [perfdump] [perfload] A path too long for the buffer, or a
+          collection name with '/', opens no file; --inspect refuses a
+          manifest that is not a regular file; an unknown name in
+          --collections is an error.  perfload's --no-route uses its own
+          connection, re-routes each record by its owner's node id and
+          re-sends only records on their first hop.  Both ignore
+          SIGPIPE, blank -a and --enable from the process list, and
+          read their children's exit status when SIGCHLD is ignored.
+        * [dashboard] The config file follows the daemon's value rule
+          (quoted secrets keep '#' and blanks; numbers are validated).
+          The login lockout never evicts a locked address.  Wrong
+          secrets from all addresses together are limited too: past
+          that budget only this host and addresses that logged in
+          within the last 10 x lockout_s are let in.  A login that
+          fails because no member answers is not counted (503).  The
+          admin image writes the secret quoted.
+        * [page] A collection named constructor or __proto__ renders;
+          values from the server are escaped.
+        * [php] Each handle keeps its own transport failure; PHP
+          references are accepted in arrays and options; mget with a
+          key object that closes the handle no longer uses it freed;
+          the persistent pool's key is a hash (no secret kept in the
+          table) and the pool holds at most 32 (pool()['max']);
+          subscribe stops on a signal, takes INF as no limit and maps
+          failures to the right exception.  Symfony: ids up to 4096
+          bytes, and an id the extension refuses reads as a miss.
+
+========================== Release 0.7.5.6 =============================
+
+2026-12-11  Yury Kirsanov
+        * [upgrade] 0.7.5.x to 0.7.5.6 is a rolling restart: members
+          first, the master last, one node at a time, each once its
+          stats.cluster.restart.safe says so.  The daemon is that of
+          0.7.5.5; the fixes are in the dashboard and its page.
+          libperfd stays 0.7.6.3.
+        * [dashboard] The fleet table could show one node's version,
+          rev and entries in every row.  A member that restarted is
+          pushed to the other members' clients as one that joined, so
+          the dashboard's per-member handles learned the fleet, and the
+          next dead link (that member's own restart) moved its handle
+          to another member, which then answered for it until the
+          dashboard restarted.  Each handle now stays on its own node
+          (opts.pin): a gone member is shown gone, and its row comes
+          back with its own figures once it answers again.
+        * [dashboard] Every node of a healthy fleet read "node N sees 0
+          of its 2 peers": the fleet check took the peers_up of the
+          node's cluster lane (0 without one) for the node's own.  The
+          cluster's own role, master, peers_up and refused peers are
+          read now.
+        * [dashboard] A fleet warning or split stood as text under calm
+          cards: the cards it names now blink, amber for a warning (a
+          node that sees fewer peers or refuses one) and red for a split
+          (two masters, members following different masters, a refused
+          master), and the header's fleet chip says so.  The text itself
+          does not blink.
+        * [libperfd] The header and lib/README said PERFD_SPARES_NONE
+          learns no fleet; it asks for no member list at connect, but
+          membership pushes still teach it one and a dead link can move
+          it.  opts.pin keeps a handle on its node.  Documentation
+          only; no behaviour change.
+
+========================== Release 0.7.5.5 =============================
+
+2026-12-03  Yury Kirsanov
+        * [upgrade] 0.7.5.x to 0.7.5.5 is a rolling restart: members
+          first, the master last, one node at a time, each once its
+          stats.cluster.restart.safe says so.  Create, drop or rename no
+          collection while the fleet is mixed.  From 0.7.5, 0.7.5.1 or
+          0.7.5.2, 0.7.5.3's stricter config check applies: run
+          perfcached -C on each node's config before restarting it.
+          libperfd stays 0.7.6.3.
+        * [code] The largest source files (the cluster, upstream, verb
+          and protocol code) are cut into modules, each with its own
+          unit test.  No cluster wire, config or /stats key changes, and
+          no log text change but the watermarks line at start; a fleet
+          mixing 0.7.5.3 and 0.7.5.5 nodes works as one.
+        * [stats] A collection's entries (/stats, and
+          perfcached_collection_entries on /metrics) count the
+          read-through copies it holds beside its records; how many are
+          copies is still upstream.shadow_entries.  A read-through
+          collection in store mode read close to 0 after a restart while
+          it served every key from copies.  The status page shows the
+          copies under the figure instead of adding them, and perfcli
+          upgrade's lost-records check leaves them out.
+        * [cluster] A node whose own deletes of an earlier run it had
+          confirmed only up to its last saved mark, below what its peers
+          confirmed, kept them retained on every peer for good and
+          raised cluster.acks_stuck naming itself; it now asks the
+          members for the rest and, when nobody resends them, moves its
+          mark past them.  And a node that dropped an earlier run of its
+          own, held whole, no longer has its peers keep that run's
+          deletes for it.
+        * [cluster] A finished run's numbering space that a node had
+          dropped came back at every restart, rebuilt from the older
+          deletes still in its WAL - below the mark it had been moved
+          to, so the run's deletes were held for it again.  The replay
+          now leaves out a space the snapshot's watermarks file does not
+          hold.  A node drops a finished run only once it holds as much
+          of it as its peers confirm, and a peer that holds nothing of a
+          finished run, ready and settled, no longer has the others keep
+          its deletes for it.  The watermarks line at start counts the
+          deletes left out.
+        * [cluster] A config mismatch from an IPv6 peer is logged; it
+          was refused but never said.
+        * [cluster] A node resynced or rejoined whose bootstrap had a
+          candidate announcing no acknowledgement marks no longer keeps
+          the resync's floor for a later bootstrap.
+        * [upgrade] A staged build relayed to the fleet: a member whose
+          copy could not be allocated is reported busy, and the members
+          after it still get theirs (they were left without a status).
+        * [stats] A connection that died while held for WAL room leaves
+          the held-writers count at once.
+        * [cluster] A cluster init refused after its sockets opened
+          closes them.
+
 ========================== Release 0.7.5.3 =============================
 
 2026-11-27  Yury Kirsanov

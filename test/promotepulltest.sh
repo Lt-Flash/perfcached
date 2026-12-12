@@ -73,7 +73,7 @@ wait_for 30 '[ "$(role 1)" = master ] && [ "$(state 1)" = ready ]' || bad "node 
 F=$(fill); [ "$F" = 200 ] && ok "node 1 founded and holds 200 records" || bad "node 1 stored $F of 200"
 # node 2 joins holding nothing; its pull is picked, then held 40 s on the bulk thread
 start 2 PERFCACHED_TEST_BOOT_DELAY_MS=40000 || exit 1
-wait_for 30 '[ "$(role 2)" = member ] && [ "$(state 2)" = recovering ]' \
+wait_for 30 'case "$(role 2)" in member|backup) true;; *) false;; esac && [ "$(state 2)" = recovering ]' \
 	&& ok "node 2 joined holding nothing and is RECOVERING, its bootstrap pull held" \
 	|| bad "node 2 is $(role 2)/$(state 2), not a member pulling its bootstrap"
 # an admitted member elects only 8 s after it went ONLINE

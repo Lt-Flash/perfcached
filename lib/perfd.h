@@ -25,8 +25,8 @@
 #define PERFD_VERSION_MAJOR 0
 #define PERFD_VERSION_MINOR 7
 #define PERFD_VERSION_PATCH 6
-#define PERFD_VERSION_TWEAK 3          /* the fourth number; 0: none */
-#define PERFD_VERSION "0.7.6.3"
+#define PERFD_VERSION_TWEAK 4          /* the fourth number; 0: none */
+#define PERFD_VERSION "0.7.6.4"
 /* the oldest daemon this binary wire works with: an older one answers the first request
  * with "unknown verb", which perfd_error() names */
 #define PERFD_NEEDS_PERFCACHED "0.4.5"
@@ -46,20 +46,28 @@ enum perfd_policy {
 	                                * upgrade cannot redistribute a live workload */
 	PERFD_POLICY_ROUND_ROBIN,      /* random start per client, then step: clients
 	                                * spread with zero coordination */
-	PERFD_POLICY_LEAST_CONN,       /* the member reporting the most free arena */
+	PERFD_POLICY_LEAST_CONN,       /* of two members drawn at random, the one reporting
+	                                * more free arena (every client choosing the emptiest
+	                                * would choose the same one) */
 	PERFD_POLICY_WEIGHTED          /* random, weighted by free bytes */
 };
 
-#define PERFD_SPARES_NONE (-2)         /* opts.spares: no standbys, no
-                                        * fleet learned - the bare handle */
+#define PERFD_SPARES_NONE (-2)         /* opts.spares: no standbys and no
+                                        * member list asked for at connect - the bare
+                                        * handle.  Membership pushes still teach it the
+                                        * fleet, and a dead link moves it to a member it
+                                        * learned; set opts.pin to keep it on its node */
 
 /* the options carry their own size so a shared libperfd can be replaced under an older program:
  * set it with PERFD_OPTS_INIT; 0 = this header's layout (a static caller only) */
 typedef struct perfd_opts {
 	size_t size;                   /* sizeof(perfd_opts) the caller saw */
-	const char *const *secrets;    /* NULL-terminated, tried in order (rotation: add new,
-	                                * drain old); NULL/empty = plaintext */
-	int connect_timeout_ms;        /* 0 = 5000; the dial: TCP and handshake, within io_timeout_ms */
+	const char *const *secrets;    /* NULL-terminated, at most 8 (more: PERFD_E_ARG), tried in
+	                                * order (rotation: add new, drain old) - the event-loop
+	                                * connect tries the first only; NULL/empty = plaintext */
+	int connect_timeout_ms;        /* 0 = 5000; each address's TCP connect, and each secret's
+	                                * handshake (at most io_timeout_ms): a dial may take
+	                                * addresses x secrets of it */
 	int io_timeout_ms;             /* 0 = 5000; per send/recv */
 	/* cluster awareness: with standbys the library learns the fleet on connect, so a node
 	 * failure costs a swap instead of a TCP+Noise handshake */
@@ -111,7 +119,10 @@ void perfd_opts_init_sz(perfd_opts *o, size_t size);
 #define perfd_opts_init(o) perfd_opts_init_sz((o), sizeof *(o))
 
 /* NULL on failure (perfd_error(NULL) says why); @opts NULL = defaults, plaintext.  A handle whose
- * fleet-learning request failed is still returned: check perfd_error_kind(p). */
+ * fleet-learning request failed is still returned: check perfd_error_kind(p).  A handle belongs to
+ * the process that opened it: in a fork() child every call on it is -1 with PERFD_E_STATE (dial
+ * anew there), and perfd_free on the inherited copy leaves the parent's connection alone.  The
+ * library's sockets are close-on-exec. */
 perfd_t *perfd_connect(const char *host, int port, const perfd_opts *opts);
 perfd_t *perfd_connect_unix(const char *path, const perfd_opts *opts);
 void perfd_free(perfd_t *p);
@@ -121,8 +132,10 @@ void perfd_free(perfd_t *p);
 #define PERFD_HAS_PSK_PREPARE 1
 int perfd_psk_prepare(const char *const *secrets);
 
-/* the last error on @p (NULL: the last failed connect), valid until the next call on it; a
- * transport failure poisons the handle, every later call fails until perfd_free() */
+/* the last error on @p (NULL: this thread's last failed connect), valid until the next call on it;
+ * a transport failure poisons the handle: every later call fails until perfd_redial() replaces the
+ * link, or perfd_free() - a handle that learned members (and is not pinned) replaces it itself at
+ * its next call */
 const char *perfd_error(const perfd_t *p);
 
 /* what KIND that error is - branch on this, never on the text (which
@@ -236,12 +249,17 @@ unsigned long long perfd_pings(const perfd_t *p);
 unsigned long long perfd_pings_failed(const perfd_t *p);
 long long perfd_last_reply_ms(const perfd_t *p);
 
-/* re-dial a FAILED handle through the members it learned, most recently alive first, the seed last
- * (a pinned handle: its own node only); 0 = usable again or was not failed, -1 = none answered */
+/* re-dial a FAILED handle: a standby that answers a probe (the one whose link last carried a reply
+ * first), else a fresh dial to each member it learned, those not found down first and the dead one
+ * last (a pinned handle: its own node only).  It keeps no seed: a handle that learned no members -
+ * a standalone daemon, or PERFD_SPARES_NONE before any push - cannot re-dial.  0 = usable again or
+ * was not failed, -1 = none answered */
 int perfd_redial(perfd_t *p);
 
 /* re-dial down members and drain membership pushes without a request: an idle handle acts on
- * nothing, so call this from a timer (a few times a second).  0, or -1 on a failed handle. */
+ * nothing, so call this from a timer (a few times a second).  0, or -1 on a failed handle.  This,
+ * perfd_redial, the typed verbs and perfd_flush are for blocking handles: an event-loop handle
+ * (perfd_connect_async) gets -1 and PERFD_E_STATE */
 int perfd_maintain(perfd_t *p);
 unsigned long long perfd_recovered(const perfd_t *p);   /* members brought back */
 
@@ -270,7 +288,10 @@ unsigned long long perfd_hint_stale(const perfd_t *p);
 int perfd_owner_of(perfd_t *p, const char *col, const char *key);
 
 /* ---- typed verbs: -1 = error (perfd_error set), else the documented value; out-buffers
- * are the caller's - release them with perfd_free_value() ---- */
+ * are the caller's - release them with perfd_free_value().  A NULL collection, key, field,
+ * channel, method or JSON text is -1 with PERFD_E_ARG, never a crash; get, hget and jget clear
+ * their value out-pointers first (NULL / 0 on a miss and on an error), and get's and hget's may
+ * be NULL ---- */
 
 /* 0 ok */
 PERFD_MUST_CHECK int perfd_set(perfd_t *p, const char *col, const char *key,
@@ -293,7 +314,8 @@ PERFD_MUST_CHECK int perfd_del_if(perfd_t *p, const char *col,
 		const char *key, const void *cmp, size_t cmplen, int ne);
 
 /* sliding-window rate limit: record a hit, drop those older than @window_ms; 1 = within @limit
- * (0 = none), 0 = over (still recorded), *@count the hits.  Never replayed after a failover. */
+ * (0 = none), 0 = over (still recorded), *@count the hits.  Never replayed after a failover.
+ * @window_ms 1..86400000 and @limit 0..5999, else PERFD_E_ARG */
 PERFD_MUST_CHECK int perfd_rl_hit(perfd_t *p, const char *col,
 		const char *key, long long window_ms, long long limit,
 		long long *count);
@@ -413,10 +435,13 @@ int perfd_punsubscribe(perfd_t *p, const char *pattern);
  * on a plaintext one (opts.encrypt = 0, the default) whoever reads the connection can read and
  * forge the datagrams - open the handle with encrypt = 1 where that matters (the first such call
  * in a process logs a warning) ---- */
+/* @port 0 = any; the connection must be IPv4 (PERFD_E_TRANSPORT otherwise) */
 PERFD_MUST_CHECK int perfd_pubsub_udp(perfd_t *p, int port, int timeout_ms);
 int perfd_pubsub_udp_fd(const perfd_t *p);
+/* the deliveries made, or -1: the daemon pruned the stream (every call), or - once - the stream
+ * and the handle's subscriptions ended with the connection a failover or re-dial replaced */
 int perfd_pubsub_udp_ready(perfd_t *p);
-int perfd_pubsub_udp_off(perfd_t *p);          /* 0; stops the stream */
+int perfd_pubsub_udp_off(perfd_t *p);          /* 0; stops the stream (-1 in a fork child) */
 struct perfd_udp_stats {
 	int active;                    /* confirmed and delivering */
 	int pruned;                    /* the daemon dropped it (see above) */
@@ -476,8 +501,14 @@ int perfd_events(const perfd_t *p);
 int perfd_state(const perfd_t *p);
 
 /* non-blocking connect: a handle in PERFD_ST_CONNECTING, the TCP connect and handshake driven by
- * the readiness calls; NULL only if no socket could be created.  It tries opts.secrets[0] only:
- * a node that refuses it fails the handle as PERFD_E_AUTH, and the caller dials again from the next */
+ * the readiness calls; NULL (perfd_error(NULL) says why) when the name does not resolve or no
+ * connect could start.  Resolving a NAME blocks (getaddrinfo) - pass a numeric address to keep the
+ * loop unblocked - and only the first address whose connect starts is used.  It tries
+ * opts.secrets[0] only: a node that refuses it fails the handle as PERFD_E_AUTH, and the caller
+ * dials again from the next.  The library keeps no deadline on an event-loop handle
+ * (connect_timeout_ms and io_timeout_ms are the blocking calls'): the loop owns them, and frees a
+ * handle still CONNECTING, or one whose request went unanswered, when its own timer says so -
+ * perfd_free runs no callback still in flight */
 perfd_t *perfd_connect_async(const char *host, int port,
 		const perfd_opts *opts);
 

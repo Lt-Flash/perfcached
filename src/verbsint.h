@@ -6,6 +6,7 @@
 #define PC_VERBSINT_H
 
 #include <stddef.h>
+#include <pthread.h>                    /* pthread_mutex_t */
 
 #include "core/pcache_htable.h"     /* pcache_htable_t */
 #include "core/pcache_arena.h"      /* PCACHE_CELL_MAX */
@@ -14,6 +15,8 @@ struct pc_jw;
 struct pc_enum_start;
 struct pc_member;
 struct pc_tw;
+struct pc_tv;
+struct pc_upg;
 
 #define VAL_MAX     PCACHE_CELL_MAX          /* largest storable value */
 #define KEY_MAX     4096
@@ -122,7 +125,47 @@ unsigned long long pc_verb_enable_fails(void);
 unsigned long long pc_verb_enable_lockouts(void);
 unsigned long long pc_verb_enable_refused(void);
 
+/* the helpers the moved families share with the op cores (a worker thread's): a relative ttl
+ * as absolute ticks, an eager write's push, a forward's failure code, the write gate */
+unsigned int ttl_to_abs(long long ttl);
+void eager_push(pcache_htable_t *ht, const str *k, const char *val,
+		size_t vlen, unsigned int exp, unsigned long long ver,
+		unsigned char type);
+int fwd_fail_code(void);
+int op_refused(pcache_htable_t *ht);
+/* the json path stripe of a key: the read-modify-write verbs serialize on it */
+pthread_mutex_t *jp_lock(const char *key, int klen);
+/* this thread's edit scratch (PC_HR_MAX + 64), made on first use */
+unsigned char *hr_buf(void);
+/* the deciding node's delete of a typed record: WAL and tombstones (a worker thread's) */
+void hash_drop_local(pcache_htable_t *ht, const str *k);
+/* a hash record stored on this node: WAL, push and negative-cache clear (a worker thread's) */
+int hash_store_local(pcache_htable_t *ht, const str *k,
+		const unsigned char *rec, size_t n, unsigned int exp);
+
+/* the most elements one mget or mset takes; the refusal texts name it */
+#define MULTI_MAX 65536u
+/* a native method's name is @name; a bytes parameter read in place (-1 = absent, not a 'b',
+ * or over @cap) */
+int m_is(const char *method, size_t mlen, const char *name);
+int get_bytes(const struct pc_tv *v, int map, const char *key,
+		const char **p, size_t *n, size_t cap);
+/* a delete or expire that did not happen: set's words for it, NULL otherwise */
+const char *op_fail_text(int rc);
+/* a binary frame's little-endian i64 */
+long long br_i64(const char *p);
+/* Redis's reply to a forwarded H command as the tree hcmd_exec builds */
+void up_reply_tree(struct pc_tw *t, const struct pc_upg *g);
+/* a RECOVERING or CONNECTING node refuses data verbs (any door; a worker thread's) */
+int serving_denied(void);
+/* the write gates the op cores ask: no node may take writes now, or this collection refuses */
+int writes_denied(void);
+int op_refused_col(const char *cn, size_t cl);
+
 /* the refusal texts the gates write */
+#define PC_NOTREADY_MSG "node is not READY (recovering or connecting) - retry, or use "\
+	"another member"
+
 const char *rl_gate_text(int lacking);
 const char *wr_refused_msg(void);
 extern const char cmp_mode_msg[], delex_type_msg[], rl_mode_msg[],

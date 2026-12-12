@@ -6,11 +6,26 @@ CONF=/etc/perfcached/perfcached-dashboard.conf
 if [ ! -s "$CONF" ] && [ -n "${PCD_SEEDS:-}" ]; then
 	SECRET=${PCD_SECRET:-}
 	[ -n "$SECRET" ] || [ -z "${PCD_SECRET_FILE:-}" ] || SECRET=$(cat "$PCD_SECRET_FILE")
+	# the secret is written quoted: the dashboard reads a quoted value as everything between the
+	# first and the last '"' of the line, so '#', blanks, quotes and backslashes all come back
+	# whole.  A line break cannot be written on one line, and the dashboard keeps 255 bytes.
+	NL='
+'
+	CR=$(printf '\r')
+	case $SECRET in
+	*"$NL"*|*"$CR"*)
+		echo "entrypoint: PCD_SECRET has a line break - the dashboard's config cannot hold one" >&2
+		exit 2;;
+	esac
+	[ "$(printf '%s' "$SECRET" | wc -c)" -le 255 ] || {
+		echo "entrypoint: PCD_SECRET is over 255 bytes - the dashboard keeps no more" >&2
+		exit 2
+	}
 	{
 		echo "[dashboard]"
 		echo "listen = 127.0.0.1:8090"
 		echo "seed = $PCD_SEEDS"
-		[ -z "$SECRET" ] || echo "secret = $SECRET"
+		[ -z "$SECRET" ] || printf 'secret = "%s"\n' "$SECRET"
 		[ -z "${PCD_SESSION_KEY:-}" ] || echo "session_key = $PCD_SESSION_KEY"
 		echo "trusted_proxy = 127.0.0.1"
 	} > "$CONF"

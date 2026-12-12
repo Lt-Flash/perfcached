@@ -545,6 +545,14 @@ perfd_apool *perfd_apool_new_seeds(const char *const *hosts, const int *ports,
 			errk(NULL, PERFD_E_ARG, "async pool: seed %d is not a host and a port 1-65535", i);
 			return NULL;
 		}
+	while (o->secrets && o->secrets[nsec])
+		nsec++;
+	if (nsec > PERFD_MAX_SECRETS) {        /* as a handle refuses them */
+		errk(NULL, PERFD_E_ARG, "async pool: at most %d secrets (%d given)", PERFD_MAX_SECRETS,
+			nsec);
+		return NULL;
+	}
+	nsec = 0;
 	if (!(pool = calloc(1, sizeof *pool)) ||
 	    !(pool->slot = calloc((size_t)max_conns, sizeof *pool->slot)))
 		goto nomem;

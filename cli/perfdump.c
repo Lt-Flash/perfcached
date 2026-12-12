@@ -3,6 +3,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <pthread.h>
+#include <signal.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -226,8 +227,12 @@ static int manifest_write(struct shared *sh)
 		pc_jw_free(&w);
 		return -1;
 	}
-	snprintf(tmp, sizeof tmp, "%s/manifest.json.tmp", sh->o->out);
-	snprintf(path, sizeof path, "%s/manifest.json", sh->o->out);
+	/* a cut path would write the manifest somewhere else and report it written */
+	if ((size_t)snprintf(tmp, sizeof tmp, "%s/manifest.json.tmp", sh->o->out) >= sizeof tmp ||
+	    (size_t)snprintf(path, sizeof path, "%s/manifest.json", sh->o->out) >= sizeof path) {
+		pc_jw_free(&w);
+		return -1;
+	}
 	f = fopen(tmp, "w");
 	if (!f || fwrite(w.buf, 1, w.len, f) != w.len || fclose(f) != 0) {
 		pc_jw_free(&w);
@@ -250,6 +255,7 @@ static int chunk_open(struct shared *sh, struct job *j, struct chunk *c)
 {
 	unsigned int seq;
 	struct chunkrec *r;
+	int bad = 0;
 
 	pthread_mutex_lock(&sh->mx);
 	seq = sh->chunkseq++;
@@ -267,13 +273,25 @@ static int chunk_open(struct shared *sh, struct job *j, struct chunk *c)
 	r = &sh->chunks[sh->nchunks];
 	memset(r, 0, sizeof *r);
 	snprintf(r->col, sizeof r->col, "%s", sh->cols[j->col]);
-	snprintf(r->file, sizeof r->file, "%s.%04u.pcd", sh->cols[j->col], seq);
+	/* a path cut short names one file for every chunk - the walkers would overwrite each
+	 * other's while the manifest lists them all; and the collection's name, from the node's
+	 * stats, must make a file in --out, nowhere else (the readers refuse anything but one) */
+	if ((size_t)snprintf(r->file, sizeof r->file, "%s.%04u.pcd", sh->cols[j->col], seq) >= sizeof r->file ||
+	    (size_t)snprintf(c->path, sizeof c->path, "%s/%s", sh->o->out, r->file) >= sizeof c->path)
+		bad = ENAMETOOLONG;
+	else if (!spawn_plain_name(r->file))
+		bad = EINVAL;
+	if (bad) {
+		pthread_mutex_unlock(&sh->mx);
+		c->f = NULL;
+		errno = bad;
+		return -1;
+	}
 	r->lo = j->lo;
 	r->hi = j->hi;
 	r->zstd = sh->o->zstd;
-	c->slot = sh->nchunks++;
 	/* r is inside the table another walker's open may realloc once the lock is let go */
-	snprintf(c->path, sizeof c->path, "%s/%s", sh->o->out, r->file);
+	c->slot = sh->nchunks++;
 	pthread_mutex_unlock(&sh->mx);
 
 	c->f = fopen(c->path, "wb");
@@ -561,13 +579,19 @@ static int inspect(const char *dir)
 		fprintf(stderr, "perfdump: no manifest in %s\n", dir);
 		return 1;
 	}
-	fseek(f, 0, SEEK_END);
-	n = ftell(f);
-	fseek(f, 0, SEEK_SET);
+	/* a manifest that cannot be measured (a FIFO in an unpacked tarball) is no manifest: -1
+	 * would size the buffer at nothing and let the read run on past it */
+	if (fseek(f, 0, SEEK_END) != 0 || (n = ftell(f)) < 0 || fseek(f, 0, SEEK_SET) != 0) {
+		fprintf(stderr, "perfdump: %s is not a regular file\n", path);
+		fclose(f);
+		return 1;
+	}
 	buf = malloc((size_t)n + 1);
 	/* a token takes at least two bytes of the text: no manifest outgrows this */
 	toks = malloc(((size_t)n / 2 + 8) * sizeof *toks);
 	if (!buf || !toks || fread(buf, 1, (size_t)n, f) != (size_t)n) {
+		free(buf);
+		free(toks);
 		fclose(f);
 		return 1;
 	}
@@ -576,6 +600,8 @@ static int inspect(const char *dir)
 	ntok = pc_json_parse(buf, (size_t)n, toks, (int)(n / 2 + 8));
 	if (ntok < 0) {
 		fprintf(stderr, "perfdump: manifest unparsable\n");
+		free(buf);
+		free(toks);
 		return 1;
 	}
 	i = pc_json_get(buf, toks, ntok, 0, "format_version");
@@ -678,6 +704,26 @@ static int inspect(const char *dir)
 	free(buf);
 	free(toks);
 	return bad ? 1 : 0;
+}
+
+/* a secret given as an argument: used from a copy, the argument overwritten - /proc/PID/cmdline
+ * is readable by every local user for as long as the run lasts.  The copies stay reachable. */
+static const char *arg_secret(char *arg)
+{
+	static char *kept[8];
+	static int nkept;
+	char *c = strdup(arg);
+
+	if (!c) {
+		fprintf(stderr, "perfdump: out of memory\n");
+		exit(1);
+	}
+	memset(arg, 'x', strlen(arg));
+	if (nkept < 8) {
+		kept[nkept] = c;
+		return kept[nkept++];
+	}
+	return c;
 }
 
 static void usage(FILE *f)
@@ -847,6 +893,30 @@ static int ready_gate(struct shared *sh, const char *res, const struct pc_jtok *
 	return -1;
 }
 
+/* how many names of the --collections list @list the node does not hold, each one said: a typo
+ * would otherwise leave that collection out of a dump that exits 0 */
+static int cols_missing(const struct shared *sh, const char *list)
+{
+	const char *s = list;
+	int i, n = 0;
+
+	while (*s) {
+		const char *e = strchr(s, ',');
+		size_t l = e ? (size_t)(e - s) : strlen(s);
+		int hit = 0;
+
+		for (i = 0; i < sh->ncols && !hit; i++)
+			hit = strlen(sh->cols[i]) == l && !strncmp(sh->cols[i], s, l);
+		if (l && !hit) {
+			fprintf(stderr, "perfdump: --collections names '%.*s', which the node does not "
+				"hold - nothing dumped\n", (int)l, s);
+			n++;
+		}
+		s = e ? e + 1 : s + l;
+	}
+	return n;
+}
+
 int main(int argc, char **argv)
 {
 	struct opts o;
@@ -866,13 +936,16 @@ int main(int argc, char **argv)
 	o.count = 1024;
 	o.chunk_mb = 64;
 	o.zstd = 3;
+	/* a connection the daemon reset is an error to report, not the end of the run:
+	 * libperfd writes with plain write(), and SIGPIPE would kill it silently */
+	signal(SIGPIPE, SIG_IGN);
 	o.secret = getenv("PERFCLI_AUTH");
 	for (i = 1; i < argc; i++) {
 		const char *a = argv[i], *v = i + 1 < argc ? argv[i + 1] : NULL;
 
 		if (!strcmp(a, "--from") && v) { o.host = v; i++; }
 		else if (!strcmp(a, "--out") && v) { o.out = v; i++; }
-		else if (!strcmp(a, "-a") && v) { o.secret = v; i++; }
+		else if (!strcmp(a, "-a") && v) { o.secret = arg_secret(argv[++i]); }
 		else if (!strcmp(a, "--collections") && v) { o.cols = v; i++; }
 		else if (!strcmp(a, "--threads") && v) { o.threads = atoi(v); i++; }
 		else if (!strcmp(a, "--count") && v) { o.count = atoi(v); i++; }
@@ -974,6 +1047,8 @@ int main(int argc, char **argv)
 	free(res);
 	free(toks);
 	perfd_free(p);
+	if (o.cols && cols_missing(&sh, o.cols) != 0)
+		return 1;
 	if (!sh.ncols) {
 		fprintf(stderr, "perfdump: no collection to dump\n");
 		return 1;

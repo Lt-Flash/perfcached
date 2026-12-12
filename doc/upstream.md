@@ -237,8 +237,16 @@ or for good when it has none.  Without it, a key deleted here, or one
 that expired here, would read through to the old value.  The companion is
 visible in `stats`; do not write to it.  The status page shows it on its
 collection's read-through line ("N keys written here, never read from the
-upstream again"), not as a row of its own, and counts the copies a
-read-through collection fetched in its entries.
+upstream again"), not as a row of its own.
+
+A read-through collection's `entries` in `stats` (and
+`perfcached_collection_entries` on `/metrics`) counts its records and the
+copies it fetched from the upstream, both served from this node; how many
+of them are copies is `upstream.shadow_entries` (0.7.5.5 - before it,
+`entries` counted the records alone).  In store mode a restarted node
+holds few records of the written-through keys - the tracking gap drops
+them, and they come back as copies when read (an eager node asks its peers
+for them whole) - so its entries are what it serves, not what it wrote.
 
 ## Tracking the upstream
 

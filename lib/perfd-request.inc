@@ -107,6 +107,13 @@ static int tv_bulk_dup(const struct pc_tv *v, int k, void **out, size_t *len)
 
 static int push_id(perfd_t *p, unsigned long long id)
 {
+	/* the collected head goes before the array grows: a pipeline kept one deep never runs
+	 * empty, and would otherwise keep every id of the connection's life */
+	if (p->nids == p->idcap && p->idhead > 0) {
+		memmove(p->ids, p->ids + p->idhead, sizeof *p->ids * (size_t)(p->nids - p->idhead));
+		p->nids -= p->idhead;
+		p->idhead = 0;
+	}
 	if (p->nids == p->idcap) {
 		int nc = p->idcap ? p->idcap * 2 : 64;
 		unsigned long long *ni = realloc(p->ids,
@@ -121,14 +128,60 @@ static int push_id(perfd_t *p, unsigned long long id)
 	return 0;
 }
 
+/* the queue's bytes stay after they are sent: one that held an enable frame is wiped, all of it */
+static void q_wipe(perfd_t *p)
+{
+	if (p->q_secret && p->q)
+		sodium_memzero(p->q, p->qcap);
+	p->q_secret = 0;
+}
+
+/* realloc for a buffer that may hold an enable frame (@secret): a block that moved would go back to
+ * the allocator with the secret in it, so the copy is made here and the old block wiped */
+static void *grow_wiped(void *b, size_t used, size_t oldcap, size_t cap, int secret)
+{
+	void *nb;
+
+	if (!secret)
+		return realloc(b, cap);
+	nb = malloc(cap);
+	if (nb && b) {
+		memcpy(nb, b, used);
+		sodium_memzero(b, oldcap);
+		free(b);
+	}
+	return nb;
+}
+
+/* room for @need more bytes in the request queue; nothing was framed or sent yet, so a failure is
+ * NOMEM with the link still usable (and the capacity left as it was) */
+static int queue_room(perfd_t *p, size_t need)
+{
+	size_t cap = p->qcap;
+	void *nb;
+
+	if (p->qlen + need <= cap)
+		return 0;
+	while (cap < p->qlen + need)
+		cap = cap ? cap * 2 : 65536;
+	nb = grow_wiped(p->q, p->qlen, p->qcap, cap, p->q_secret);
+	if (!nb)
+		return errk(p, PERFD_E_NOMEM, "out of memory");
+	p->q = nb;
+	p->qcap = cap;
+	return 0;
+}
+
 /* frame + queue one CMD request: [BV_CMD][mlen u8][method] then
  * the parameters as ONE tree item (@tree, @tlen bytes), or none. */
 static int enqueue_cmd(perfd_t *p, const char *method,
 		const unsigned char *tree, size_t tlen)
 {
-	size_t mlen = strlen(method), plen, need;
+	size_t mlen = method ? strlen(method) : 0, plen, need;
 	unsigned char *at;
 
+	if (pd_forked(p))
+		return -1;
 	if (p->poisoned)
 		return errk(p, PERFD_E_TRANSPORT, "connection poisoned");
 	if (!mlen || mlen > 255)
@@ -137,19 +190,8 @@ static int enqueue_cmd(perfd_t *p, const char *method,
 	if (plen > (1u << 20))
 		return errk(p, PERFD_E_ARG, "request too large");
 	need = BIN_HDR + plen;
-	if (p->qlen + need > p->qcap) {
-		while (p->qcap < p->qlen + need)
-			p->qcap = p->qcap ? p->qcap * 2 : 65536;
-		{
-			void *nb = realloc(p->q, p->qcap);
-
-			if (!nb) {
-				p->poisoned = 1;
-				return errk(p, PERFD_E_NOMEM, "out of memory");
-			}
-			p->q = nb;
-		}
-	}
+	if (queue_room(p, need) != 0)
+		return -1;
 	at = (unsigned char *)p->q + p->qlen;
 	at[0] = BIN_MAGIC;
 	at[1] = BIN_VER;
@@ -163,6 +205,9 @@ static int enqueue_cmd(perfd_t *p, const char *method,
 	memcpy(at, method, mlen);
 	if (tlen)
 		memcpy(at + mlen, tree, tlen);
+	/* the enable secret is in the queue now: wiped once the frame is sent or dropped */
+	if (mlen == 6 && !memcmp(method, "enable", 6))
+		p->q_secret = 1;
 	/* the in-order FIFO is the blocking collector's; an async handle correlates by callback
 	 * and would otherwise grow this array for the life of the connection */
 	if (!p->async && push_id(p, p->next_id) != 0)
@@ -181,6 +226,8 @@ static int enqueue_bin(perfd_t *p, int verb, const char *col,
 	size_t fixed = 0, plen, need;
 	unsigned char *at;
 
+	if (pd_forked(p))
+		return -1;
 	if (p->poisoned)
 		return errk(p, PERFD_E_TRANSPORT, "connection poisoned");
 	if (verb != BV_PING) {
@@ -199,19 +246,8 @@ static int enqueue_bin(perfd_t *p, int verb, const char *col,
 	if (vlen > (1u << 20) || (plen = 1 + fixed + cn + kn + vlen) > (1u << 20))
 		return errk(p, PERFD_E_ARG, "request too large");
 	need = BIN_HDR + plen;
-	if (p->qlen + need > p->qcap) {
-		while (p->qcap < p->qlen + need)
-			p->qcap = p->qcap ? p->qcap * 2 : 65536;
-		{
-			void *nb = realloc(p->q, p->qcap);
-
-			if (!nb) {
-				p->poisoned = 1;
-				return errk(p, PERFD_E_NOMEM, "out of memory");
-			}
-			p->q = nb;
-		}
-	}
+	if (queue_room(p, need) != 0)
+		return -1;
 	at = (unsigned char *)p->q + p->qlen;
 	at[0] = BIN_MAGIC;
 	at[1] = BIN_VER;

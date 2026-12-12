@@ -1,5 +1,6 @@
 /* clackftest.c - the members' announced marks (clackf.c): the lowest over members, incarnations,
- * keepalives, forgetting, bounds, walking, and when a member was heard or a mark moved. */
+ * keepalives, forgetting, bounds, walking, when a member was heard or a mark moved, and when it has
+ * sent its marks round. */
 #include <stdio.h>
 #include <stdlib.h>
 #include "../src/clackf.h"
@@ -199,6 +200,30 @@ int main(void)
 					"J: control - the same history with no grace: stuck at 300000, behind since 206000");
 			clackf_free(f);
 		}
+	}
+
+	/* ---- K: a member has sent its marks round twice (plus two beats) in slices: 25 spaces in slices
+	 * of 10 = 3 a round, so 8 beats; a new incarnation or a keepalive without marks starts over */
+	{
+		struct clackf *g = clackf_new();
+
+		clackf_member(g, 0xD, 1);
+		CHK(!clackf_rotated(g, 0xD, 10) && !clackf_rotated(g, 0xE, 10),
+			"K: no beat yet, and an unknown member: not round");
+		for (i = 0; i < 7; i++)
+			clackf_beat(g, 0xD, 25);
+		CHK(!clackf_rotated(g, 0xD, 10), "K: 7 beats of 25 spaces: not round twice");
+		clackf_beat(g, 0xD, 25);
+		CHK(clackf_rotated(g, 0xD, 10), "K: the 8th: round twice");
+		CHK(!clackf_rotated(g, 0xD, 0), "K: a slice of 0 never rounds");
+		clackf_member(g, 0xD, 2);
+		CHK(!clackf_rotated(g, 0xD, 10), "K: a new incarnation starts over");
+		clackf_beat(g, 0xD, 0);
+		clackf_beat(g, 0xD, 0);
+		CHK(clackf_rotated(g, 0xD, 10), "K: holding nothing: round after 2 beats");
+		clackf_clear(g, 0xD);
+		CHK(!clackf_rotated(g, 0xD, 10), "K: a keepalive without the marks starts over");
+		clackf_free(g);
 	}
 
 	printf("clackftest: %s\n", fails ? "FAILED" : "passed");

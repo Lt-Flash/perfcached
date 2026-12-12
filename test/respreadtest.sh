@@ -97,11 +97,12 @@ cue() { # cue <word>: the client asked for it, or it is gone
 for i in 1 2 3 4; do conf $i; done
 for i in 1 2 3; do start $i; sleep 0.3; done
 wait_ready 2 1 2 3 || { echo "  FAIL the fleet did not form: $(tail -2 "$D/n1.log")"; exit 1; }
-"$RT" 127.0.165.1 127.0.165.4 19651 19652 19653 19654 "$SEC" > "$D/out" 2>&1 &
+RSP_READY="$D/n4ready" "$RT" 127.0.165.1 127.0.165.4 19651 19652 19653 19654 "$SEC" > "$D/out" 2>&1 &
 RP=$!
 if cue ADD-NODE; then
 	start 4
 	wait_ready 3 4 || echo "  ..   the fourth node did not join: $(grep -E 'ERROR|WARNING' "$D/n4.log" | tail -2 | cut -c1-160)"
+	: > "$D/n4ready"
 fi
 if cue KILL-NODE; then
 	kill -9 "$P2"; wait "$P2" 2>/dev/null; P2=

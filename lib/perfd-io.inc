@@ -47,13 +47,12 @@ static int io_all(perfd_t *p, int wr, void *buf, size_t n)
 	return 0;
 }
 
-/* the transport scratch, made at the first encrypted transfer */
+/* the transport scratch, made at the first encrypted transfer: before a byte of the record is
+ * sent or read, so a failure leaves the stream in step and the link usable */
 static uint8_t *xbuf(perfd_t *p)
 {
-	if (!p->xbuf && !(p->xbuf = malloc(PERFD_XBUF))) {
-		p->poisoned = 1;
+	if (!p->xbuf && !(p->xbuf = malloc(PERFD_XBUF)))
 		errk(p, PERFD_E_NOMEM, "out of memory");
-	}
 	return p->xbuf;
 }
 
@@ -329,13 +328,13 @@ static int take_msg(perfd_t *p, unsigned long long *got, char **result,
 	return 1;
 }
 
-/* a malloc'd copy of a reply (out of order, or asked for owned) */
+/* a malloc'd copy of a reply (out of order, or asked for owned).  The reply was consumed whole, so a
+ * failure leaves the stream in step: NOMEM, not a dead link a failover would move off */
 static char *dup_reply(perfd_t *p, const char *r, size_t n)
 {
 	char *c = malloc(n ? n : 1);
 
 	if (!c) {
-		p->poisoned = 1;
 		errk(p, PERFD_E_NOMEM, "out of memory");
 		return NULL;
 	}
@@ -347,7 +346,8 @@ static char *dup_reply(perfd_t *p, const char *r, size_t n)
  * bound makes the writer "over", which tw_whole reports as an error, never a short request */
 static int tw_scratch(perfd_t *p, struct pc_tw *w, size_t need);
 
-/* grow-once - to the largest reply this handle has seen */
+/* grow-once - to the largest reply this handle has seen.  The reply copy and the request scratch:
+ * the stream is in step either way, so a failure is NOMEM and the link stays usable */
 static int grow_buf(perfd_t *p, void *bufp, size_t *capp, size_t need)
 {
 	void **b = bufp;
@@ -358,10 +358,8 @@ static int grow_buf(perfd_t *p, void *bufp, size_t *capp, size_t need)
 		return 0;
 	cap = need < 4096 ? 4096 : need;
 	nb = realloc(*b, cap);
-	if (!nb) {
-		p->poisoned = 1;
+	if (!nb)
 		return errk(p, PERFD_E_NOMEM, "out of memory");
-	}
 	*b = nb;
 	*capp = cap;
 	return 0;
@@ -432,10 +430,12 @@ static int park_msg(perfd_t *p, unsigned long long got, char *result,
 		p->poisoned = 1;
 		return errk(p, PERFD_E_NOMEM, "out of memory");
 	}
-	/* result points into rbuf (take_msg): keep a copy */
+	/* result points into rbuf (take_msg): keep a copy - without it a request waits for a reply
+	 * that has gone, so this one does poison the link */
 	e->result = NULL;
 	if (result && !(e->result = dup_reply(p, result, rlen))) {
 		free(e);
+		p->poisoned = 1;
 		return -1;
 	}
 	e->id = got;

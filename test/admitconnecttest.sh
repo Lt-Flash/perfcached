@@ -123,7 +123,7 @@ echo "--- 4: the master killed - node 5 is no candidate"
 OTHERS=$(for n in 1 2 3 4; do [ $n != "$M" ] && printf '%s ' $n; done)
 kill -9 "$(cat "$D/n$M.pid")" 2>/dev/null; rm -f "$D/n$M.pid"
 wait_for 40 '[ "$(master_of $OTHERS)" != 0 ]' && NM=$(master_of $OTHERS) || NM=0
-[ "$NM" != 0 ] && [ "$(role 5)" = member ] && ! grep -qE "elected master|founded the cluster" "$D/n5.log" \
+[ "$NM" != 0 ] && case "$(role 5)" in member|backup) true;; *) false;; esac && ! grep -qE "elected master|founded the cluster" "$D/n5.log" \
 	&& ok "4. the members elected node $NM; node 5 (the highest address, CONNECTING) stood for nothing" \
 	|| bad "4. new master $NM, node 5 role $(role 5): $(grep -E 'elected master|founded' "$D/n5.log" | head -1)"
 wait_for 30 '[ "$(stuck $NM)" = 1 ]' && [ "$(state 5)" = connecting ] \
