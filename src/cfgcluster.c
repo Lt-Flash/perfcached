@@ -229,6 +229,32 @@ int cfg_kv_cluster(struct pstate *ps, char *key, char *val)
 			&cfg->cl_max_pending);
 	if (!strcasecmp(key, "negative_ms"))
 		return parse_int(ps, val, 0, 60000, &cfg->cl_negative_ms);
+	/* S536: a peer that left a request unanswered is not asked for this long, unless it says
+	 * READY first; 0 turns the mark off, a minute is the most a silence is worth trusting */
+	if (!strcasecmp(key, "peer_unavailable_ms"))
+		return parse_int(ps, val, 0, 60000, &cfg->cl_peer_unavail_ms);
+	/* rule 7: a peer whose heartbeats stopped this long is not asked; 0 = off.  A beat is a
+	 * second, so under 1500 one late beat would take a healthy peer out */
+	if (!strcasecmp(key, "peer_suspect_ms")) {
+		if (parse_int(ps, val, 0, 60000, &cfg->cl_peer_suspect_ms) != 0)
+			return -1;
+		if (cfg->cl_peer_suspect_ms > 0 && cfg->cl_peer_suspect_ms < 1500) {
+			LM_ERR("config: peer_suspect_ms = %d - use 0 (off) or 1500 and "
+				"up: a heartbeat comes once a second\n",
+				cfg->cl_peer_suspect_ms);
+			return -1;
+		}
+		return 0;
+	}
+	/* S537: a peer whose beats or answers are lost over this share (of 30 s) is DEGRADED, and
+	 * leaves it once the 30 s are under the leave share; 0 for the timeout = a quarter of
+	 * pull_timeout_ms (the shorter wait a degraded holder gets in shard, proxy, spread) */
+	if (!strcasecmp(key, "degraded_enter_pct"))
+		return parse_int(ps, val, 1, 100, &cfg->cl_deg_enter_pct);
+	if (!strcasecmp(key, "degraded_leave_pct"))
+		return parse_int(ps, val, 0, 99, &cfg->cl_deg_leave_pct);
+	if (!strcasecmp(key, "degraded_timeout_ms"))
+		return parse_int(ps, val, 0, 5000, &cfg->cl_deg_timeout_ms);
 	if (!strcasecmp(key, "tombstone_ms"))
 		return parse_int(ps, val, 100, 60000, &cfg->cl_tombstone_ms);
 	if (!strcasecmp(key, "sweep_digests")) {

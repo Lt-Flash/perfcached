@@ -50,10 +50,16 @@ class PerfcachedAdapter extends AbstractAdapter
         try {
             try {
                 $got = $this->client->mget($this->collection, array_values($ids));
+            } catch (\PerfcachedUnavailableException $e) {
+                // the only node holding a key is silent (an extension that knows the class): asked again it is
+                // refused again, so its keys are misses for now - the rest read one by one
+                $got = $this->unavailable($ids, $e);
             } catch (\PerfcachedRefusedException $e) {
                 // a node did not answer in time, which is no miss: once more
                 $got = $this->client->mget($this->collection, array_values($ids));
             }
+        } catch (\PerfcachedUnavailableException $e) {
+            $got = $this->unavailable($ids, $e);
         } catch (\ValueError $e) {
             throw self::refused($e);
         }
@@ -134,6 +140,25 @@ class PerfcachedAdapter extends AbstractAdapter
             }
         }
         return $failed ?: true;
+    }
+
+    // each id on its own, a silent node's keys as misses - logged once, as a run of misses is
+    // the callback recomputing values the cache would have held
+    private function unavailable(array $ids, \PerfcachedException $first): array
+    {
+        $got = [];
+        $silent = 0;
+        foreach (array_values($ids) as $id) {
+            try {
+                $got[$id] = $this->client->get($this->collection, $id);
+            } catch (\PerfcachedUnavailableException $e) {
+                $got[$id] = null;
+                $silent++;
+            }
+        }
+        $this->log(LogLevel::WARNING, sprintf('perfcached: %d of %d key(s) of "%s" read as misses - %s',
+            $silent, count($ids), $this->collection, $first->getMessage()));
+        return $got;
     }
 
     // an id the extension refuses (a NUL byte in it) is a ValueError, an \Error that

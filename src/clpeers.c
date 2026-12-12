@@ -6,6 +6,19 @@
 
 #include "clpeers.h"
 
+int clpeers_suspect_ms = 2500;
+int clpeers_degraded_cut_ms;
+
+void clpeers_loss_reset(struct peer *p)
+{
+	/* clloss_pair_reset's work, inline: the peer table links without clloss */
+	__atomic_store_n(&p->loss.degraded, 0, __ATOMIC_RELAXED);
+	memset(&p->loss, 0, sizeof p->loss);
+	p->loss.beats_pct = p->loss.answers_pct = -1;
+	p->deg_verdict = p->told_deg = 0;
+	p->deg_verdict_since_ms = p->deg_clear_ms = 0;
+}
+
 struct peer *clpeers_by_id_live(struct clpeers *pt, int node, long long now)
 {
 	int i;
@@ -58,6 +71,43 @@ struct peer *clpeers_by_addr(struct clpeers *pt, const pc_addr *a)
 	return NULL;
 }
 
+struct peer *clpeers_by_id_askable(struct clpeers *pt, int node, long long now)
+{
+	struct peer *p = clpeers_by_id_live(pt, node, now);
+
+	return p && clpeers_askable(p, now) ? p : NULL;
+}
+
+int clpeers_count_askable(struct clpeers *pt, long long now)
+{
+	int i, n = 0;
+
+	for (i = 0; i < pt->n_peers; i++)
+		if (clpeers_askable(&pt->peers[i], now))
+			n++;
+	return n;
+}
+
+void clpeers_mark_unanswered(struct peer *p, long long now, int ms)
+{
+	if (ms > 0)
+		__atomic_store_n(&p->unavail_until_ms, now + ms, __ATOMIC_RELAXED);
+	__atomic_fetch_add(&p->pull_unanswered, 1, __ATOMIC_RELAXED);
+	if (!p->silent_since_ms)
+		p->silent_since_ms = now;
+	p->silent_last_ms = now;
+}
+
+void clpeers_mark_clear(struct peer *p)
+{
+	__atomic_store_n(&p->unavail_until_ms, 0, __ATOMIC_RELAXED);
+}
+
+void clpeers_heard_answer(struct peer *p)
+{
+	p->silent_since_ms = p->silent_last_ms = 0;
+}
+
 int clpeers_count_live(struct clpeers *pt, long long now)
 {
 	int i, n = 0;
@@ -106,6 +156,11 @@ struct peer *clpeers_upsert(struct clpeers *pt, const pc_addr *addr,
 		freep->alive_ms = 0;
 		freep->link_since_ms = freep->link_probe_ms = freep->link_ok_ms = 0;
 		memset(freep->link_tcp_ms, 0, sizeof freep->link_tcp_ms);
+		freep->unavail_until_ms = 0;
+		freep->silent_since_ms = freep->silent_last_ms = 0;
+		freep->unavail_since_ms = 0;
+		freep->told_unavail = 0;
+		clpeers_loss_reset(freep);
 		/* publish the slot after addr is in place */
 		freep->addr = *addr;
 		__atomic_store_n(&pt->n_peers, pt->n_peers + 1,
@@ -129,6 +184,13 @@ struct peer *clpeers_upsert(struct clpeers *pt, const pc_addr *addr,
 	freep->alive_ms = 0;
 	freep->link_since_ms = freep->link_probe_ms = freep->link_ok_ms = 0;
 	memset(freep->link_tcp_ms, 0, sizeof freep->link_tcp_ms);
+	/* a mark is the last occupant's silence, not this address's */
+	__atomic_store_n(&freep->unavail_until_ms, 0, __ATOMIC_RELAXED);
+	freep->pull_unanswered = 0;
+	freep->silent_since_ms = freep->silent_last_ms = 0;
+	freep->unavail_since_ms = 0;
+	freep->told_unavail = 0;
+	clpeers_loss_reset(freep);
 	freep->addr = *addr;
 	return freep;
 }

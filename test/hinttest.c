@@ -181,14 +181,17 @@ int main(int argc, char **argv)
 		"3. past the TTL: absent, and not sent by the dead entry");
 
 	/* 4. membership: node 3 killed - until it is purged its keys are refused as retryable (it
-	 * does not answer, which is no miss), then they answer absent; node 2's still hit */
+	 * does not answer, which is no miss) or, its located holder silent, unavailable (S536), then
+	 * they answer absent; node 2's still hit */
 	kill((pid_t)atoi(argv[5]), SIGKILL);
 	sleep(1);
 	for (i = 0, bad = 0; i < 20; i++) {
 		snprintf(key, sizeof key, "h3_%d", i);
-		bad += get_is(c, key, NULL) < 0 && perfd_error_kind(c) != PERFD_E_REFUSED;
+		bad += get_is(c, key, NULL) < 0 && perfd_error_kind(c) != PERFD_E_REFUSED &&
+			perfd_error_kind(c) != PERFD_E_UNAVAILABLE;
 	}
-	OK(!bad, "4. node 3 killed: reads of its keys answer absent or are refused as retryable, no other error");
+	OK(!bad, "4. node 3 killed: reads of its keys answer absent, owner unavailable, or are refused "
+		"as retryable, no other error");
 	for (n = 0; n < 15 && get_is(c, "h3_0", NULL) != 0; n++)
 		sleep(1);
 	for (i = 0, bad = 0; i < 20; i++) {

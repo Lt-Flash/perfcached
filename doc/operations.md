@@ -36,6 +36,27 @@ an address that asks faster with 429, and `http_cache_ms` (1000) builds
 readers - a page polls every 3 s, and loopback always reads them fresh.
 `perfcli stats` gives the same figures over the native door.
 
+**A node that is not answering (0.7.5.8).**  A member whose peers do not ask it - its heartbeats
+stopped, or it left a request unanswered ([cluster.md](cluster.md), "A node serves nothing until
+it is ready") - shows on its card in amber, "not answering - marked by 2 peers, 4s" under the
+dashboard (by this node on a node's own page), apart from `recovering` and `connecting`, and the
+header's fleet chip names it.  The dashboard's fleet table has a **serving** column: `yes`,
+`recovering` or `connecting` (not ready yet, so nothing is sent to it), or `unavailable` with the
+number of peers that mark it.  `stats cluster.peers[]` holds the figures behind it, and
+`cluster.peer_silent` warns when a peer says `ready` and answers nothing for 30 s.
+
+**A node that loses packets (0.7.5.8).**  A member the fleet finds DEGRADED - a majority of its
+peers lose a share of its heartbeats or answers ([cluster.md](cluster.md), "A lossy link makes a
+peer degraded") - shows on its card in amber, "degraded - 28% beats lost, 4% answers late", its
+state chip says `degraded`, the fleet table's serving column says `degraded`, and the header's chip
+names it.  `cluster.peer_degraded` says which members see it lossy and how much: all of them is
+that node's NIC, cable or switch port - look at its interface counters (`ethtool -S`, `ip -s
+link`) and the switch port; one pair only (`cluster.path_lossy`) is the path between those two;
+everyone (`cluster.network_lossy`) is the network they share.  The fleet keeps serving: nothing is
+resharded, a degraded standby is replaced and a degraded master hands over after a minute.
+Taking the node out (a clean stop, which drains it) is your call; the loss figures are in
+`stats cluster.peers[]` and `stats cluster.degraded`.
+
 
 ## Collections at runtime
 

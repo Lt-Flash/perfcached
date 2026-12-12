@@ -25,8 +25,8 @@
 #define PERFD_VERSION_MAJOR 0
 #define PERFD_VERSION_MINOR 7
 #define PERFD_VERSION_PATCH 6
-#define PERFD_VERSION_TWEAK 4          /* the fourth number; 0: none */
-#define PERFD_VERSION "0.7.6.4"
+#define PERFD_VERSION_TWEAK 5          /* the fourth number; 0: none */
+#define PERFD_VERSION "0.7.6.5"
 /* the oldest daemon this binary wire works with: an older one answers the first request
  * with "unknown verb", which perfd_error() names */
 #define PERFD_NEEDS_PERFCACHED "0.4.5"
@@ -145,16 +145,25 @@ enum perfd_error_kind {
 	PERFD_E_TRANSPORT,     /* connect, send, receive, a lost connection */
 	PERFD_E_AUTH,          /* the Noise handshake: wrong or missing secret */
 	PERFD_E_REFUSED,       /* the daemon declined and applied nothing: limits,
-	                        * not READY, busy, a forward lost, an mget timeout */
+	                        * not READY, busy, a forward lost, an mget timeout
+	                        * (a daemon before 0.7.5.8) */
 	PERFD_E_SERVER,        /* the daemon answered with any other error */
 	PERFD_E_NOTFOUND,      /* reserved: a miss is a return value today */
 	PERFD_E_ARG,           /* a bad argument: size, name, range */
 	PERFD_E_NOMEM,         /* out of memory, or the crypto library failed */
 	PERFD_E_PROTOCOL,      /* a reply this library could not read */
 	PERFD_E_STATE,         /* the call does not fit the handle's state */
-	PERFD_E_BACKOFF        /* perfd_url_connect holds off after a dial no seed answered */
+	PERFD_E_BACKOFF,       /* perfd_url_connect holds off after a dial no seed answered */
+	/* the only node(s) that can hold the key did not answer: the daemon's "owner unavailable
+	 * (node N)", or this handle's own mark on N (a reply naming it, or a link to it that died) -
+	 * failed at once, nothing sent, for 2 s (PERFD_UNAVAILABLE_MS in the environment when a handle
+	 * is made: 0 = never mark) or until the fleet says N serves; a mark the fleet pushed ("state
+	 * unavailable") holds until that word.  Not a miss and not retried on
+	 * another member: nobody else holds the key.  Appended - the values above stay */
+	PERFD_E_UNAVAILABLE
 };
 #define PERFD_HAS_ERROR_KIND 1
+#define PERFD_HAS_E_UNAVAILABLE 1
 int perfd_error_kind(const perfd_t *p);
 
 /* where the library's log lines go: @level 1 critical .. 6 debug, @msg ends in a newline; NULL =
@@ -237,7 +246,10 @@ unsigned long long perfd_failovers(const perfd_t *p);
 /* the node id currently serving this handle (0 = unknown/standalone) */
 int perfd_active_node(const perfd_t *p);
 /* member @i as THIS handle's dials found it: active, standby, down (@why gets the error),
- * not-ready, idle or unknown - never inferred from another node's view */
+ * not-ready, idle or unknown - never inferred from another node's view; "unavailable" (@why says
+ * for how long) while it is marked silent - see PERFD_E_UNAVAILABLE; else "degraded" while the
+ * fleet's verdict finds its link lossy (S537): it is ready and serves, still takes the keys only
+ * it holds, and other members go first wherever the handle has a choice */
 const char *perfd_member_state(const perfd_t *p, int i, char *why,
 		size_t wcap);
 /* the daemon version reported in the member list; "" until one was
@@ -379,13 +391,19 @@ PERFD_MUST_CHECK int perfd_add(perfd_t *p, const char *col, const char *key, lon
 PERFD_MUST_CHECK int perfd_sub(perfd_t *p, const char *col, const char *key, long long by,
 		long long *newval);
 
-/* 0 ok; values[i] NULL = miss (else malloc'd), arrays nkeys wide.  A key whose node did not
- * answer in time fails the whole call (PERFD_E_REFUSED - retry), never a miss. */
+/* 0 ok; values[i] NULL = miss (else malloc'd), arrays nkeys wide.  A key no ready node answered
+ * (perfcached 0.7.5.8, S536): under eager and store a miss (NULL; the daemon caches nothing for
+ * it, so it reads back once its node answers); under shard, proxy and spread, where only that
+ * node can hold it, the whole call fails PERFD_E_UNAVAILABLE "owner unavailable (node N)" and N
+ * is marked as a get marks it - at once, nothing sent, while this handle has N marked (shard,
+ * spread).  A daemon before 0.7.5.8 flags such a key unanswered instead: the whole call fails
+ * PERFD_E_REFUSED (retry), never a miss. */
 int perfd_mget(perfd_t *p, const char *col, const char *const *keys,
 		int nkeys, void **values, size_t *vlens);
 
-/* as perfd_mget with each key's outcome in @status: FOUND, ABSENT, or UNANSWERED (its node did
- * not answer in time - ask again); -1 only when the call failed as a whole */
+/* as perfd_mget with each key's outcome in @status: FOUND, ABSENT, or UNANSWERED (a daemon
+ * before 0.7.5.8: its node did not answer in time - ask again); -1 only when the call failed as a
+ * whole, PERFD_E_UNAVAILABLE included */
 #define PERFD_HAS_MGET_EX 1
 #define PERFD_MGET_ABSENT     0
 #define PERFD_MGET_FOUND      1
@@ -552,7 +570,8 @@ int perfd_push(perfd_t *p);
 #define PERFD_V_SUB     9
 
 /* async data verb on its fixed frame, no JSON either way: @val for SET (PING's echo), @by for
- * ADD/SUB, @ttl seconds for SET/EXPIRE, 0/NULL otherwise.  Otherwise as perfd_submit. */
+ * ADD/SUB, @ttl seconds for SET/EXPIRE, 0/NULL otherwise.  Otherwise as perfd_submit; a key whose
+ * holders this handle has marked silent is -1, PERFD_E_UNAVAILABLE, nothing queued. */
 int perfd_submit_kv(perfd_t *p, int verb, const char *col, const char *key,
 		const void *val, size_t vlen, long long by, long long ttl,
 		perfd_reply_cb cb, void *ctx);
@@ -632,7 +651,8 @@ perfd_apool *perfd_apool_new(perfd_url *u, const perfd_opts *o, int max_conns);
 void perfd_apool_free(perfd_apool *pool);     /* in-flight callbacks never run */
 
 /* submit GET @key: @cb gets the get reply ([u8 found][u32 ttl][value]) or NULL + errmsg.  The fd to
- * watch for reading, PERFD_APOOL_DONE (@cb already ran), or -1 (@cb not called; perfd_error(NULL)) */
+ * watch for reading, PERFD_APOOL_DONE (@cb already ran), or -1 (@cb not called; perfd_error(NULL) -
+ * PERFD_E_UNAVAILABLE, nothing sent, when the key's holders are marked silent) */
 #define PERFD_APOOL_DONE (-2)
 /* a new handle's dial blocks the get dial_wait_ms at most (500; connect_timeout if lower): one still
  * connecting fails the get at once (-1) and is finished, without blocking, by the gets after it */

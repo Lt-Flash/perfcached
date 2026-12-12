@@ -590,6 +590,63 @@ int main(void)
 			!(J.have & CLMEMB_J_CFG2) && (J.have & CLMEMB_J_EPOCH),
 			"cfg2: a JOIN_REQ without it reads as none sent");
 	}
+	/* ---- S537: the beat's number and the loss list, behind cfg2, read only whole ---- */
+	{
+		static unsigned char lb[CLMEMB_ALIVE_BUF + 64];
+		struct clmemb_alive in = { 0 };
+		size_t l0, l1, l2, l3;
+		int j;
+
+		in.node = 9; in.ident = ident; in.ext = 1; in.cfg2 = 1;
+		in.cfg_digest2 = 0x0123456789abcdefULL;
+		l0 = clmemb_alive_write(lb, sizeof lb, 8, &in);
+		CHK(clmemb_alive_parse(lb, l0, &A) && !(A.have & CLMEMB_A_SEQ) &&
+			!(A.have & CLMEMB_A_LOSS),
+			"S537: beat_seq 0 - no tail, the frame 0.7.5.7 sent, to the byte");
+		in.beat_seq = 0x01020304u;
+		l1 = clmemb_alive_write(lb, sizeof lb, 8, &in);
+		CHK(l1 == l0 + CLMEMB_TAIL_LEN && clmemb_alive_parse(lb, l1, &A) &&
+			(A.have & CLMEMB_A_CFG2) && (A.have & CLMEMB_A_SEQ) &&
+			(A.have & CLMEMB_A_LOSS) && A.beat_seq == 0x01020304u && A.nloss == 0 &&
+			A.loss_total == 0,
+			"S537: the number then an empty list: 4 + 2 + 1 bytes behind cfg2");
+		CHK(clmemb_alive_parse(lb, l0, &A) && (A.have & CLMEMB_A_CFG2) &&
+			A.cfg_digest2 == 0x0123456789abcdefULL && !(A.have & CLMEMB_A_SEQ),
+			"S537: an older parser stops at cfg2 - everything it knew, intact");
+		in.nloss = 3; in.loss_total = 5;
+		for (j = 0; j < 3; j++) {
+			in.loss[j].node = (uint16_t)(1000 + j);
+			in.loss[j].pct = (uint8_t)(40 - j);
+		}
+		l2 = clmemb_alive_write(lb, sizeof lb, 8, &in);
+		CHK(l2 == l1 + 3 * CLMEMB_LOSS_LEN && clmemb_alive_parse(lb, l2, &A) &&
+			A.nloss == 3 && A.loss_total == 5 && A.loss[2].node == 1002 &&
+			A.loss[2].pct == 38 && A.loss[0].node == 1000,
+			"S537: three entries of 3 bytes (node 2 B, loss % 1 B), the total of 5 beside them");
+		CHK(clmemb_alive_parse(lb, l2 - 1, &A) && (A.have & CLMEMB_A_SEQ) &&
+			!(A.have & CLMEMB_A_LOSS) && A.nloss == 0,
+			"S537: one byte short of the entries - the number stands, no entry is invented");
+		/* the cap: 70 asked, 64 written; a count past 64 on the wire is refused */
+		in.nloss = 70; in.loss_total = 70;
+		for (j = 0; j < CLMEMB_LOSS_MAX; j++) {
+			in.loss[j].node = (uint16_t)(1 + j);
+			in.loss[j].pct = 50;
+		}
+		l3 = clmemb_alive_write(lb, sizeof lb, 8, &in);
+		CHK(l3 == l1 + CLMEMB_LOSS_MAX * CLMEMB_LOSS_LEN && clmemb_alive_parse(lb, l3, &A) &&
+			A.nloss == CLMEMB_LOSS_MAX && A.loss_total == 70,
+			"S537: 70 asked - 64 entries written (CLMEMB_LOSS_MAX), the total says 70");
+		lb[l1 - 1] = CLMEMB_LOSS_MAX + 1;
+		CHK(clmemb_alive_parse(lb, l3, &A) && (A.have & CLMEMB_A_SEQ) &&
+			!(A.have & CLMEMB_A_LOSS),
+			"S537: a count over 64 is refused - no list");
+		/* the buffer the senders take holds the longest frame with the longest list */
+		in.ncols = 16; in.ncols_total = 16; in.ncfg = CLMEMB_CFG_MAX;
+		in.nmarks = CLMEMB_MARKS_MAX; in.nloss = CLMEMB_LOSS_MAX;
+		CHK(clmemb_alive_write(lb, CLMEMB_ALIVE_BUF, 8, &in) == CLMEMB_ALIVE_BUF,
+			"S537: the longest ALIVE with 64 entries is CLMEMB_ALIVE_BUF (send_alive clips the "
+			"list to max_datagram)");
+	}
 
 	/* ---- ASSIGN: header, records, and the bound on a lying count --- */
 	{

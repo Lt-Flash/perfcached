@@ -38,6 +38,13 @@ int clsend_to_node(struct clpeers *pt, int node, const unsigned char *pt_,
 int clsend_live(struct clpeers *pt, const unsigned char *msg, size_t n,
 		long long now);
 
+/* S536: one sealed datagram to every ASKABLE peer (clpeers_askable) - a request whose answers
+ * are awaited; @asked gets the bit of each node it reached (CLPEND_NODE_WORDS words, node ids
+ * 1..1023), *@skipped the lowest-id peer in a serving state left out only for its mark (0 none):
+ * a "no" from the rest does not confirm a miss that node may hold.  Returns how many were sent */
+int clsend_askable(struct clpeers *pt, const unsigned char *msg, size_t n,
+		long long now, uint64_t *asked, int *skipped);
+
 /* ---- the pieces, for a sender that holds the sealed bytes: the pub/sub relay seals once for many
  * peers and answers a probe from its own socket; the key and the cluster socket stay here ---- */
 

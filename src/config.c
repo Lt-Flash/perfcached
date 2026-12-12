@@ -682,6 +682,11 @@ int pc_config_load_km(const char *path, struct pc_config *cfg,
 	cfg->cl_ps_rx_threads = -1;    /* auto = half the workers; 0 = relays on the cluster socket */
 	cfg->cl_ps_port = 0;           /* 0 = the cluster port + 1 */
 	cfg->cl_negative_ms = 300;
+	cfg->cl_peer_unavail_ms = 2000;
+	cfg->cl_peer_suspect_ms = 2500;
+	cfg->cl_deg_enter_pct = 10;
+	cfg->cl_deg_leave_pct = 2;
+	cfg->cl_deg_timeout_ms = 0;
 	cfg->cl_tombstone_ms = 2000;
 	cfg->cl_sweep_digests = 1;
 	cfg->cl_reconcile_fast = 1;

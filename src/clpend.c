@@ -178,6 +178,43 @@ int clpend_fill(struct clpend *p, struct pending *slot, uint32_t req,
 	return 1;
 }
 
+void clpend_asked(struct clpend *p, struct pending *slot, uint32_t req,
+		const uint64_t *asked, int skipped)
+{
+	int i;
+
+	pthread_mutex_lock(&p->mx);
+	if (slot->req == req) {
+		for (i = 0; i < CLPEND_NODE_WORDS; i++)
+			slot->asked[i] |= asked[i];
+		slot->skipped_node = skipped;
+	}
+	pthread_mutex_unlock(&p->mx);
+}
+
+void clpend_nowait(struct clpend *p, struct pending *slot, uint32_t req,
+		const uint64_t *nowait)
+{
+	int i;
+
+	pthread_mutex_lock(&p->mx);
+	if (slot->req == req)
+		for (i = 0; i < CLPEND_NODE_WORDS; i++)
+			slot->nowait[i] |= nowait[i];
+	pthread_mutex_unlock(&p->mx);
+}
+
+/* the lowest node in @w, 0 = none */
+static int lowest(const uint64_t *w)
+{
+	int i;
+
+	for (i = 0; i < CLPEND_NODE_WORDS; i++)
+		if (w[i])
+			return i * 64 + __builtin_ctzll(w[i]);
+	return 0;
+}
+
 int clpend_sent(struct clpend *p, struct pending *slot, uint32_t req, int asked,
 		int sent)
 {
@@ -240,6 +277,27 @@ void clpend_cq_post(struct clpend *p, int worker, uint32_t req, int kind,
 		unsigned int ttl_left, const unsigned char *val, int vlen,
 		int jop, int count, unsigned long long ver, int timedout)
 {
+	struct pc_pull_done d;
+
+	memset(&d, 0, sizeof d);
+	d.req = req;
+	d.kind = kind;
+	d.timedout = timedout;
+	d.found = found;
+	d.ok = ok;
+	d.newval = newval;
+	d.from_node = from_node;
+	d.ttl_left = ttl_left;
+	d.ver = ver;
+	d.vlen = vlen;
+	d.jop = jop;
+	d.count = count;
+	d.val = (char *)val;               /* copied below */
+	clpend_cq_post_d(p, worker, &d);
+}
+
+void clpend_cq_post_d(struct clpend *p, int worker, const struct pc_pull_done *src)
+{
 	struct cqueue *q;
 	uint64_t one = 1;
 
@@ -250,23 +308,12 @@ void clpend_cq_post(struct clpend *p, int worker, uint32_t req, int kind,
 	if (q->q && q->tail - q->head < (unsigned int)p->cap) {
 		struct pc_pull_done *d = &q->q[q->tail & p->qmask];
 
-		d->req = req;
-		d->kind = kind;
-		d->timedout = timedout;
-		d->found = found;
-		d->ok = ok;
-		d->newval = newval;
-		d->from_node = from_node;
-		d->ttl_left = ttl_left;
-		d->ver = ver;
-		d->vlen = vlen;
-		d->jop = jop;
-		d->count = count;
+		*d = *src;
 		d->val = NULL;
-		if (vlen > 0 && val) {
-			d->val = malloc((size_t)vlen);
+		if (src->vlen > 0 && src->val) {
+			d->val = malloc((size_t)src->vlen);
 			if (d->val)
-				memcpy(d->val, val, (size_t)vlen);
+				memcpy(d->val, src->val, (size_t)src->vlen);
 			else
 				d->found = 0;
 		}
@@ -305,9 +352,11 @@ int clpend_retire(struct clpend *p, uint32_t req, int only_unanswered,
 
 	pthread_mutex_lock(&p->mx);
 	s = clpend_find(p, req);
+	p->retired_node = 0;
 	if (s && !(only_unanswered && s->answered)) {
 		*worker = s->worker;
 		*kind = s->kind;
+		p->retired_node = lowest(s->asked);
 		clpend_release_locked(p, s);
 		got = 1;
 	}
@@ -330,6 +379,22 @@ int clpend_answer(struct clpend *p, uint32_t req, int positive, int from_node,
 		return CLPEND_ANS_IGNORE;
 	}
 
+	/* a yes is an answer: the node is not silent, whatever the request makes of it */
+	if (positive && from_node > 0 && from_node < CLPEND_NODE_WORDS * 64)
+		s->pos_from[from_node >> 6] |= 1ull << (from_node & 63);
+	/* S537: a node asked but not waited for counts down nothing - the request waits for the
+	 * others only; its yes still answers (below), its no is recorded */
+	if (from_node > 0 && from_node < CLPEND_NODE_WORDS * 64 &&
+	    (s->nowait[from_node >> 6] & (1ull << (from_node & 63)))) {
+		uint64_t bit = 1ull << (from_node & 63);
+
+		if (!positive) {
+			s->neg_from[from_node >> 6] |= bit;
+			pthread_mutex_unlock(&p->mx);
+			return CLPEND_ANS_WAIT;
+		}
+		s->expect++;               /* undone by the yes's count-down below */
+	}
 	if (s->probe_op && positive) {
 		/* probe hit: the park becomes a FWD to the holder (same req); answered
 		 * stays 0 and expect is huge, so only the holder's ack frees the slot */
@@ -446,6 +511,9 @@ int clpend_answer(struct clpend *p, uint32_t req, int positive, int from_node,
 			out->stash_len = s->stash_len;
 			out->by = s->by;
 			out->ttl_rel = s->ttl_rel;
+			/* a node skipped for its mark may hold it: the
+			 * caller refuses rather than writes (S536 rule 4) */
+			out->unavail_node = s->skipped_node;
 			s->stash = NULL;
 			r = CLPEND_ANS_RESUME;
 		} else if (s->kind == PC_DONE_RECONCILE) {
@@ -458,6 +526,17 @@ int clpend_answer(struct clpend *p, uint32_t req, int positive, int from_node,
 			r = CLPEND_ANS_RECONCILE;
 		} else {
 			r = CLPEND_ANS_MISS;   /* everyone said no */
+			/* everyone ASKED: a node skipped for its mark may hold it */
+			out->unavail_node = s->skipped_node;
+			/* S537: one not waited for and not heard from may hold it too */
+			if (!out->unavail_node) {
+				uint64_t un[CLPEND_NODE_WORDS];
+				int w;
+
+				for (w = 0; w < CLPEND_NODE_WORDS; w++)
+					un[w] = s->nowait[w] & ~s->neg_from[w];
+				out->unavail_node = lowest(un);
+			}
 		}
 		clpend_release_locked(p, s);
 	} else if (s->expect <= 0) {
@@ -470,6 +549,34 @@ int clpend_answer(struct clpend *p, uint32_t req, int positive, int from_node,
 }
 
 int clpend_expire(struct clpend *p, long long now)
+{
+	return clpend_expire_cb(p, now, NULL, NULL);
+}
+
+/* the asked nodes that answered neither yes nor no, each told to @silent; the lowest, else the
+ * node skipped for its mark (0 = nobody known) */
+static int silent_nodes(const struct pending *s,
+		void (*silent)(int node, void *ctx), void *ctx)
+{
+	int w, b, first = 0;
+
+	for (w = 0; w < CLPEND_NODE_WORDS; w++) {
+		uint64_t m = s->asked[w] & ~(s->neg_from[w] | s->pos_from[w]);
+
+		for (b = 0; m && b < 64; b++)
+			if (m & (1ull << b)) {
+				m &= ~(1ull << b);
+				if (!first)
+					first = w * 64 + b;
+				if (silent)
+					silent(w * 64 + b, ctx);
+			}
+	}
+	return first ? first : s->skipped_node;
+}
+
+int clpend_expire_cb(struct clpend *p, long long now,
+		void (*silent)(int node, void *ctx), void *ctx)
 {
 	int i, worker, timeouts = 0;
 	uint32_t req;
@@ -484,6 +591,9 @@ int clpend_expire(struct clpend *p, long long now)
 			int jop = p->pend[i].jop;
 			int probe_op = p->pend[i].probe_op;
 			char *stash = p->pend[i].stash;
+			/* who left it unanswered: told (marked) whether or not a
+			 * positive already completed it - the silence is the same */
+			int unav = silent_nodes(&p->pend[i], silent, ctx);
 
 			req = p->pend[i].req;
 			worker = p->pend[i].worker;
@@ -492,21 +602,27 @@ int clpend_expire(struct clpend *p, long long now)
 			pthread_mutex_unlock(&p->mx);
 			free(stash);
 			if (!answered) {
+				struct pc_pull_done d;
+
 				timeouts++;
 				if (kind == PC_DONE_RECONCILE)
 					p->reconcile_expired++;
+				memset(&d, 0, sizeof d);
+				d.req = req;
+				d.timedout = 1;
+				d.unavail_node = unav;
 				if (probe_op) {
 					/* probe timed out: ambiguous - an honest
 					 * refusal beats a potential fork */
-					clpend_cq_post(p, worker, req,
-						PC_DONE_SET_RESUME, 0, 0, 0, 0,
-						0, NULL, 0, probe_op, 0, 0, 1);
+					d.kind = PC_DONE_SET_RESUME;
+					d.jop = probe_op;
 				} else {
 					/* timeouts surface as status 2 for JSON ops */
-					clpend_cq_post(p, worker, req, kind, 0,
-						kind == PC_DONE_JSON ? 2 : 0, 0,
-						0, 0, NULL, 0, jop, 0, 0, 1);
+					d.kind = kind;
+					d.ok = kind == PC_DONE_JSON ? 2 : 0;
+					d.jop = jop;
 				}
+				clpend_cq_post_d(p, worker, &d);
 			}
 			continue;
 		}

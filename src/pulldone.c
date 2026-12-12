@@ -148,6 +148,24 @@ static struct parked *park_find(unsigned int req)
 }
 
 static void pull_complete_body(const struct pc_pull_done *d, int rd);
+
+/* S536: a collection whose key has ONE possible holder (shard's owner, proxy's holder) or K
+ * (spread): a read nobody there answered cannot be a miss - only that node could say */
+static int single_holder(const char *col, size_t collen)
+{
+	pcache_htable_t *ht = pc_store_find(col, collen);
+
+	return pc_cluster_replicas() || (ht && (pc_store_shard_enabled(ht) ||
+		pc_store_proxy_enabled(ht)));
+}
+
+/* "owner unavailable (node N)": the native doors' text (RESP words it as Redis does) */
+static const char *unav_text(char *buf, size_t cap, int node)
+{
+	snprintf(buf, cap, "owner unavailable (node %d)", node);
+	return buf;
+}
+
 /* a read-through fetch this worker's connection waited on is done: release the hold and
  * run the parked command, then what the client pipelined behind it, in order */
 void pc_proto_upstream_complete(unsigned int req, int status)
@@ -246,7 +264,19 @@ static void mget_answer(struct pc_mget *m)
 	if (pc_mget_door(m) == PC_MGET_DOOR_CMD) {
 		uint64_t id = get64(pc_mget_id(m));
 		struct pc_tw w;
+		char ub[64];
+		int un;
 
+		if (pc_mget_unavail(m, &un)) {
+			/* a key only a silent node can hold fails the whole mget in a single GET's
+			 * words (S536): no per-key error in the reply's shape */
+			pc_mget_free(m);
+			unav_text(ub, sizeof ub, un);
+			bin_reply(c, id, PC_BIN_F_ERR, ub, strlen(ub));
+			if (conn_flush(c) < 0)
+				conn_destroy(c);
+			return;
+		}
 		if (!buf) {
 			pc_mget_free(m);
 			bin_reply(c, id, PC_BIN_F_ERR, "out of memory", 13);
@@ -306,10 +336,21 @@ void pc_proto_pull_complete(const struct pc_pull_done *d)
 	if ((d->kind == PC_DONE_JSON && d->jop == PC_JOP_HCMD_READ) ||
 	    d->kind == PC_DONE_PULL) {
 		struct parked *pk = park_find(d->req);
+		struct pc_pull_done un;
 		int st = d->ok;
 
 		if (!pk)
 			return;                /* conn died while pulling */
+		/* eager, store: a pull some peer left unanswered is a miss - every other node said
+		 * no or nothing - only one never cached (S536 rule 3) */
+		if (d->kind == PC_DONE_PULL && !d->found && pk->hargs && !pk->pres &&
+		    (d->timedout || d->unasked) && !single_holder(pk->col, pk->collen) &&
+		    !pc_upstream_pull_lost(pk->col, pk->collen, pk->key, pk->klen)) {
+			un = *d;
+			un.timedout = un.unasked = 0;
+			un.unconfirmed = 1;
+			d = &un;
+		}
 		if (d->kind == PC_DONE_PULL) {
 			char *frag = NULL;
 			int fl = 0;
@@ -408,8 +449,9 @@ static void pull_complete_body(const struct pc_pull_done *d, int rd)
 	struct parked *pk = NULL;
 	struct pc_conn *c;
 	long long resume_nv;
-	int resume_rc, pull_wrongtype = 0, busy;
+	int resume_rc, pull_wrongtype = 0, unav = 0, unconf = 0, unav_node = 0;
 	const char *pull_uperr = NULL;
+	char unav_buf[64];
 
 	pk = park_find(d->req);
 	if (!pk)
@@ -427,15 +469,53 @@ static void pull_complete_body(const struct pc_pull_done *d, int rd)
 	if (d->kind == PC_DONE_PULL && !d->found && d->timedout && !pk->pres)
 		pull_uperr = pc_upstream_pull_lost(pk->col, pk->collen, pk->key,
 			pk->klen);
-	/* a read nobody answered in time is no miss: refused as retryable, nothing cached */
-	busy = d->timedout && !pull_uperr &&
-		(d->kind == PC_DONE_PULL ? !d->found : rd);
+	/* S536 rule 3: a read some node did not answer (or was not asked, being silent or not
+	 * serving) is never "cluster busy".  Under shard, proxy and spread only that node could
+	 * hold the key: "owner unavailable (node N)", at once.  Under eager and store everyone else
+	 * said no or nothing: a miss, never cached.  A write that never left fails the same way */
+	if (!pull_uperr && (d->timedout || d->unasked ||
+	        (d->kind == PC_DONE_PULL && d->unconfirmed)) &&
+	    (d->kind == PC_DONE_PULL ? !d->found : rd)) {
+		if (d->kind == PC_DONE_PULL && !single_holder(pk->col, pk->collen))
+			unconf = 1;
+		else
+			unav = 1;
+	} else if (d->unasked && !rd && d->kind != PC_DONE_PULL &&
+	        d->kind != PC_DONE_SET_RESUME) {
+		unav = 1;
+	}
+	/* spread: K hold the key - one silent holder is not all of them, so ask the next one
+	 * once (its mark is set by now, so the pick passes it over) */
+	if (unav && d->kind == PC_DONE_PULL && pc_cluster_replicas() && !pk->retried &&
+	    !d->unasked) {
+		int h = pc_spread_pick_peer(pc_key_slot(pk->key, pk->klen),
+			pc_cluster_replicas());
+
+		if (h && h != d->unavail_node) {
+			unsigned int req2 = pc_pull_begin_at(pk->col, pk->collen,
+				pk->key, pk->klen, h);
+
+			if (req2) {
+				pk->retried = 1;
+				pk->target = h;
+				pk->req = req2;
+				return;
+			}
+		}
+	}
+	if (unav) {
+		unav_node = d->unavail_node ? d->unavail_node : pk->target;
+		unav_text(unav_buf, sizeof unav_buf, unav_node);
+	}
 	if (d->kind == PC_DONE_PULL && d->found) {
 		pc_pull_found_keep(pk->col, pk->collen, pk->key, pk->klen, d);
 	} else if (pull_uperr) {
 		/* the owner's upstream fetch failed: neither a miss nor a marker */
-	} else if (busy) {
+	} else if (unav) {
 		/* answered below */
+	} else if (unconf) {
+		/* a miss no READY node confirmed: no negative entry, no holder forgotten - the
+		 * silent node may have it, and says so once it answers */
 	} else if (d->kind == PC_DONE_PULL) {
 		pcache_htable_t *ht = pc_store_find(pk->col, pk->collen);
 
@@ -536,10 +616,15 @@ static void pull_complete_body(const struct pc_pull_done *d, int rd)
 		struct pc_jw w;
 
 		pc_jw_init(&w, nb, sizeof nb);
-		if (busy)
-			out_append(c, "-TRYAGAIN cluster busy, retry\r\n",
-				sizeof "-TRYAGAIN cluster busy, retry\r\n" - 1);
-		else switch (d->kind) {
+		if (unav) {
+			/* Redis's own words for a key whose slot no working node serves
+			 * (CLUSTER_REDIR_DOWN_UNBOUND), so cluster clients treat it as such */
+			char rb[96];
+			int rn = snprintf(rb, sizeof rb, "-CLUSTERDOWN Hash slot not served "
+				"(owner node %d unavailable)\r\n", unav_node);
+
+			out_append(c, rb, (size_t)rn);
+		} else switch (d->kind) {
 		case PC_DONE_PULL:
 			if (pk->pres) {
 				pc_pres_resp(&w, pk->pres, d->found,
@@ -807,8 +892,8 @@ static void pull_complete_body(const struct pc_pull_done *d, int rd)
 		default:
 			emsg = "protocol";     /* document ops park CMD frames only */
 		}
-		if (busy)
-			emsg = "cluster busy";  /* PERFD_E_REFUSED: retry */
+		if (unav)
+			emsg = unav_buf;        /* PERFD_E_UNAVAILABLE */
 		tn = park_moved(pk, &flags, trail);
 		if (!emsg)
 			tn += park_hint(pk, d, &flags, trail + tn);
@@ -868,10 +953,10 @@ static void pull_complete_body(const struct pc_pull_done *d, int rd)
 				conn_destroy(c);
 			goto done;
 		}
-		if (pull_uperr || busy) {
-			/* as the same read's local upstream failure answers; a read
-			 * nobody answered in time, as a busy cluster does */
-			const char *em = pull_uperr ? pull_uperr : "cluster busy";
+		if (pull_uperr || unav) {
+			/* as the same read's local upstream failure answers; a read or write
+			 * its only holder did not answer, as the data verbs' frame does */
+			const char *em = pull_uperr ? pull_uperr : unav_buf;
 
 			bin_reply(c, id, PC_BIN_F_ERR, em, strlen(em));
 			if (conn_flush(c) < 0)

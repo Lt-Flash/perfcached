@@ -1,7 +1,8 @@
 /* SPDX-License-Identifier: GPL-2.0-or-later
  * Copyright (c) 2026 Yury Kirsanov - see COPYING */
 /* mgetextest.c - libperfd's two mgets against one node of a fleet (test/mgetfantest.sh): <n> keys
- * written, then <m> nobody holds; bad counts a wrong value or an inconsistent status. */
+ * written, then <m> nobody holds; bad counts a wrong value or an inconsistent status.  The line
+ * ends with perfd_mget_ex's error kind and perfd_mget's error text (S536: the silent owner). */
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -13,8 +14,8 @@ int main(int argc, char **argv)
 	perfd_opts o = PERFD_OPTS_INIT;
 	perfd_t *p;
 	int n, m, t, i, rc, rce, kind = 0, found = 0, bad = 0;
-	int efound = 0, eabsent = 0, eunans = 0, ebad = 0;
-	char **keys, want[64];
+	int efound = 0, eabsent = 0, eunans = 0, ebad = 0, ekind = 0;
+	char **keys, want[64], err[256] = "";
 	void **vals;
 	size_t *lens;
 	int *st;
@@ -48,8 +49,10 @@ int main(int argc, char **argv)
 	}
 
 	rc = perfd_mget(p, argv[2], (const char *const *)keys, t, vals, lens);
-	if (rc != 0)
+	if (rc != 0) {
 		kind = perfd_error_kind(p);
+		snprintf(err, sizeof err, "%s", perfd_error(p));
+	}
 	for (i = 0; i < t; i++) {
 		if (!vals[i])
 			continue;
@@ -65,6 +68,8 @@ int main(int argc, char **argv)
 
 	rce = perfd_mget_ex(p, argv[2], (const char *const *)keys, t, vals,
 		lens, st);
+	if (rce != 0)
+		ekind = perfd_error_kind(p);
 	for (i = 0; rce == 0 && i < t; i++) {
 		snprintf(want, sizeof want, "v-%s", keys[i]);
 		switch (st[i]) {
@@ -89,8 +94,8 @@ int main(int argc, char **argv)
 		free(vals[i]);
 	}
 	printf("mget rc=%d kind=%d found=%d bad=%d | ex rc=%d found=%d "
-		"absent=%d unanswered=%d bad=%d\n", rc, kind, found, bad, rce,
-		efound, eabsent, eunans, ebad);
+		"absent=%d unanswered=%d bad=%d ekind=%d | %s\n", rc, kind, found, bad, rce,
+		efound, eabsent, eunans, ebad, ekind, err);
 	perfd_free(p);
 	for (i = 0; i < t; i++)
 		free(keys[i]);

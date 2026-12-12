@@ -41,6 +41,7 @@
 #include "clpeerg.h"
 #include "clrecwalk.h"
 #include "clsweep.h"
+#include "cldegr.h"                  /* S537 */
 #include "clmember.h"
 
 #define fnv1a64 clinit_fnv1a64
@@ -173,8 +174,14 @@ void handle_alive(const unsigned char *pt, size_t n,
 			 * only the other holder: forget them when it turns READY */
 			if (ns == PC_NST_READY && p->nstate != PC_NST_READY)
 				holders_forget(a.node, "is ready");
+			/* its own word that it serves, or a new state: the green light that
+			 * ends the mark an unanswered request left (S536) */
+			if (ns == PC_NST_READY || ns != p->nstate)
+				clpeers_mark_clear(p);
 			p->nstate = ns;
 		}
+		/* S537: its beat counted by number, its loss list kept */
+		cldeg_heard(p, &a, cl_now_ms());
 		/* an older build never sets the bit - reads as not */
 		p->reconciling = rx_hdr &&
 			(CLWIRE_HDR_FLAGS(rx_hdr) & CLWIRE_F_RECONCILING) != 0;

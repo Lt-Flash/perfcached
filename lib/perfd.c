@@ -42,6 +42,7 @@
 #define DEF_TIMEOUT_MS 5000
 #define DEF_KEEPALIVE_S   30       /* TCP keepalive idle */
 #define DEF_IDLE_PING_MS  30000    /* ping a standby idle this long */
+#define DEF_UNAV_MS       2000     /* S536: a member marked silent stays so this long */
 #define LOOK_QUIET_MS     100      /* look at a link this quiet before sending */
 #define KEY_MAX  4096
 /* no value ceiling here: the daemon is the authority on it, and a stale copy is how a client
@@ -183,8 +184,14 @@ struct perfd {
 		 * is skipped; 1 for a daemon too old to send the field, as the peer plane reads READY */
 		int ready;
 		int draining;          /* ready, but being emptied: no new traffic */
+		/* S537: the fleet's verdict finds its link lossy - still READY and serving, so
+		 * routed to for the keys only it holds, but the last choice where there is one */
+		int degraded;
 		int returning;         /* was down, then answered as not serving: a recovery when it serves */
 		char why[64];          /* this handle's last failed dial to it, "" = none */
+		/* S536: silent until then (ms clock, 0 = not marked) - a reply naming it "owner
+		 * unavailable", or a call whose link to it died: its keys fail at once, nothing sent */
+		long long unav_until_ms;
 		long long retry_ms;    /* next background re-dial */
 		int backoff_ms;        /* 1 s doubling to 30 s */
 	} mem[PERFD_MAX_MEMBERS];
@@ -240,6 +247,14 @@ struct perfd {
 	                                    * hint for the current call, or 0 */
 	int route_k;                       /* the fleet's copy factor (routing.replicas); 1 for
 	                                    * shard and for a daemon that does not publish it */
+	int route_strict;                  /* shard or spread: only a key's holders can answer it */
+	/* S536: how long a mark lasts (0 = never marked), the latest mark's end (0 = none live, so a
+	 * call looks no further), the member whose link died under the call now running, and the
+	 * calls failed at once on a mark */
+	int unav_ms;
+	long long unav_max;
+	int unav_dead;
+	unsigned long long unav_fast;
 	/* the options spares are opened with - the secrets are copied, so
 	 * the caller's array need not outlive the handle */
 	char *sec[PERFD_MAX_SECRETS + 1];
@@ -292,6 +307,13 @@ static int pd_usable(const struct pd_member *m)
 static int pd_spreadable(const struct pd_member *m)
 {
 	return pd_usable(m) && !m->draining;
+}
+
+/* where a choice goes first (S537): a serving member the fleet does not find lossy.  A degraded
+ * one is still taken when no other serving member is there to take */
+static int pd_preferred(const struct pd_member *m)
+{
+	return pd_spreadable(m) && !m->degraded;
 }
 
 static struct pd_member *member_of(perfd_t *p, int node)
@@ -403,8 +425,15 @@ static int pd_forked(perfd_t *p)
 		"child dials its own (perfd_free on the inherited one is safe)");
 }
 
+/* the daemon's words when the only node that can hold a key is silent (S536): "owner unavailable
+ * (node N)" */
+#define UNAV_WORDS "owner unavailable (node "
+/* a mark the fleet pushed ("state unavailable"): held until the fleet says the node serves */
+#define UNAV_PUSHED 0x7fffffffffffffffLL
+
 /* a daemon's error frame: refusals a client may retry later or elsewhere are REFUSED, the rest
- * SERVER; "forward failed" is answered before the forward is sent - nothing applied */
+ * SERVER; "forward failed" is answered before the forward is sent - nothing applied.  A silent
+ * owner is UNAVAILABLE: retried elsewhere it would only be refused again, nobody else holds it */
 static int server_kind(const char *msg)
 {
 	static const char *const refusals[] = {
@@ -413,6 +442,8 @@ static int server_kind(const char *msg)
 		"node is HEALING", "forward failed", NULL };
 	int i;
 
+	if (msg && !strncmp(msg, UNAV_WORDS, sizeof UNAV_WORDS - 1))
+		return PERFD_E_UNAVAILABLE;
 	for (i = 0; msg && refusals[i]; i++)
 		if (strstr(msg, refusals[i]))
 			return PERFD_E_REFUSED;

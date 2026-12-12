@@ -4,6 +4,7 @@
  * request table and the completion queues.  Workers, the peer thread and the bulk thread all
  * call it; the failure reason and the pull's cap are per thread. */
 #include <stdint.h>
+#include <string.h>
 #include <time.h>
 
 #include "compat/dprint.h"
@@ -12,6 +13,7 @@
 #include "clfwd.h"
 #include "clloc.h"
 #include "clpend.h"
+#include "clpeers.h"
 #include "clretain.h"
 #include "clstate.h"
 #include "clreq.h"
@@ -149,6 +151,21 @@ void post_done_ex(int worker, uint32_t req, int kind, int found,
 		ttl_left, val, vlen, jop, count, ver, timedout);
 }
 
+void post_done_unconfirmed(int worker, uint32_t req, int kind, int node,
+		int jop, int timedout)
+{
+	struct pc_pull_done d;
+
+	memset(&d, 0, sizeof d);
+	d.req = req;
+	d.kind = kind;
+	d.jop = jop;
+	d.timedout = timedout;
+	d.unconfirmed = 1;
+	d.unavail_node = node;
+	clpend_cq_post_d(&C.pd, worker, &d);
+}
+
 void post_done(int worker, uint32_t req, int found,
 		unsigned int ttl_left, const unsigned char *val, int vlen)
 {
@@ -231,9 +248,103 @@ uint32_t pend_alloc(int kind, int expect, int extra_ms,
 	return req;
 }
 
+void cl_st_unavail_fast(void)
+{
+	__atomic_fetch_add(&C.st.unavailable_fail_fast, 1, __ATOMIC_RELAXED);
+}
+
+/* [cluster] peer_unavailable_ms: how long a peer that left a request unanswered is not asked
+ * (S536); 0 = never marked (every request waits for it, as before) */
+static int peer_unavail_ms = 2000;
+
+void pc_cluster_set_peer_unavailable_ms(int ms)
+{
+	peer_unavail_ms = ms;
+}
+
+/* a request reached this node and the deadline came first: mark it, so the next requests do
+ * not wait for it too.  Peer thread, from the sweep */
+static void silent_peer(int node, void *ctx)
+{
+	struct peer *p = peer_by_node(node);
+	long long now = *(long long *)ctx;
+
+	C.st.pull_unanswered++;
+	if (p) {
+		clpeers_mark_unanswered(p, now, peer_unavail_ms);
+		clloss_pair_answer(&p->loss, 0, now);       /* S537: an answer lost or late */
+	}
+}
+
+void cl_answer_heard(int node)
+{
+	struct peer *p = node ? peer_by_node(node) : NULL;
+
+	if (p)
+		clloss_pair_answer(&p->loss, 1, cl_now_ms());
+}
+
+void pc_cluster_set_peer_suspect_ms(int ms)
+{
+	clpeers_suspect_ms = ms;
+}
+
+void pc_cluster_peer_silence(int node, unsigned long long *unanswered,
+		long long *until_wall_ms, long long *unavail_for_ms, const char **why)
+{
+	long long now = cl_now_ms();
+	int i;
+
+	*unanswered = 0;
+	*until_wall_ms = 0;
+	*unavail_for_ms = 0;
+	*why = "";
+	for (i = 0; node && i < C.pt.n_peers; i++) {
+		struct peer *p = &C.pt.peers[i];
+
+		if (__atomic_load_n(&p->node, __ATOMIC_ACQUIRE) != node)
+			continue;
+		*unanswered = __atomic_load_n(&p->pull_unanswered, __ATOMIC_RELAXED);
+		if (clpeers_marked(p, now)) {
+			struct timespec ts;
+
+			clock_gettime(CLOCK_REALTIME, &ts);
+			*until_wall_ms = (long long)ts.tv_sec * 1000 + ts.tv_nsec / 1000000 +
+				__atomic_load_n(&p->unavail_until_ms, __ATOMIC_RELAXED) - now;
+		}
+		if (clpeers_state_serves(p->nstate) && clpeers_unavailable(p, now)) {
+			long long since = p->unavail_since_ms;
+
+			*unavail_for_ms = since && now > since ? now - since : 1;
+			*why = clpeers_suspect(p, now) ? "silent" : "unanswered";
+		}
+		return;
+	}
+}
+
+/* silent for the alert: a READY peer whose requests went unanswered from silent_since_ms to
+ * silent_last_ms, no answer between (one resets both), the last within the past 5 s */
+int pc_cluster_peers_silent(int *nodes, int max, long long hold_ms)
+{
+	long long now = cl_now_ms();
+	int i, n = 0;
+
+	for (i = 0; i < C.pt.n_peers && n < max; i++) {
+		struct peer *p = &C.pt.peers[i];
+		long long since = p->silent_since_ms, last = p->silent_last_ms;
+
+		if (clpeers_live(p, now) && p->nstate == PC_NST_READY && since &&
+		    last - since >= hold_ms && now - last < 5000)
+			nodes[n++] = p->node;
+	}
+	return n;
+}
+
 void expire_pending(void)
 {
-	C.st.pull_timeouts += clpend_expire(&C.pd, cl_now_ms());
+	long long now = cl_now_ms();
+
+	C.st.pull_timeouts += clpend_expire_cb(&C.pd, now, silent_peer, &now);
 	C.recon.unruled += C.pd.reconcile_expired;
 	C.pd.reconcile_expired = 0;
 }

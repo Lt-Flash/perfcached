@@ -339,6 +339,10 @@ struct pc_config {
 	char *cl_advertise;            /* own unicast ip; NULL = auto-detect */
 	char *cl_site_salt;            /* [cluster] site_salt: mixed into a platform-derived identity */
 	int   cl_pull_timeout_ms, cl_negative_ms, cl_tombstone_ms;
+	int   cl_peer_unavail_ms;   /* S536: a silent peer is not asked this long (0 = off) */
+	int   cl_peer_suspect_ms;   /* S536: heartbeats stopped this long: not asked (0 = off) */
+	int   cl_deg_enter_pct, cl_deg_leave_pct;   /* S537: DEGRADED over / back under, % */
+	int   cl_deg_timeout_ms;    /* S537: a degraded holder's pull timeout, 0 = pull/4 */
 	int   cl_sweep_digests;   /* the digest-gated sweep, default on */
 	int   cl_reconcile_fast;  /* the reconcile's fast path, default on */
 	int   cl_reconcile_rate_max;   /* walk probes a second at most */

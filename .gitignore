@@ -44,6 +44,7 @@ pcaddrtest
 arenadbgtest
 noiseboundtest
 clpeerstest
+cllosstest
 clpendtest
 clloctest
 clrestest

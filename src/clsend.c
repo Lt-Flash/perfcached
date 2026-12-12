@@ -102,6 +102,32 @@ int clsend_live(struct clpeers *pt, const unsigned char *msg, size_t n,
 	return sent;
 }
 
+int clsend_askable(struct clpeers *pt, const unsigned char *msg, size_t n,
+		long long now, uint64_t *asked, int *skipped)
+{
+	int i, sent = 0;
+
+	*skipped = 0;
+	for (i = 0; i < pt->n_peers; i++) {
+		struct peer *p = &pt->peers[i];
+		int node = __atomic_load_n(&p->node, __ATOMIC_ACQUIRE);
+
+		if (!clpeers_live(p, now) || !clpeers_state_serves(p->nstate))
+			continue;
+		if (clpeers_unavailable(p, now)) {
+			if (!*skipped || node < *skipped)
+				*skipped = node;
+			continue;
+		}
+		if (clsend_seal(&p->addr, msg, n) != 0)
+			continue;
+		sent++;
+		if (node > 0 && node < 1024)
+			asked[node >> 6] |= 1ull << (node & 63);
+	}
+	return sent;
+}
+
 size_t clsend_wrap(const unsigned char *pt, size_t n, unsigned char *out)
 {
 	return clwire_seal(send_psk, pt, n, out);

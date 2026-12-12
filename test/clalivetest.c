@@ -37,6 +37,24 @@
 #include "clfigs.h"
 #include "clrecwalk.h"
 #include "clalive.h"
+#include "cldegr.h"
+
+/* S537: this node's loss list - deg_n entries, node 100 + i at 90 - i % 80 %, worst first as
+ * cldeg_beat_list gives them (cllosstest covers the pick itself); the room it was offered */
+static int deg_n, deg_room = -1, max_dgram;
+int cldeg_beat_list(struct clmemb_loss *out, int room, int *total)
+{
+	int i, k = deg_n < room ? deg_n : room;
+
+	deg_room = room;
+	for (i = 0; i < k; i++) {
+		out[i].node = (uint16_t)(100 + i);
+		out[i].pct = (uint8_t)(90 - i % 80);
+	}
+	*total = deg_n;
+	return k < 0 ? 0 : k;
+}
+int cl_max_datagram(void) { return max_dgram; }
 
 static int fails;
 #define CHK(c, ...) do { if (c) printf("  ok   " __VA_ARGS__); \
@@ -350,6 +368,62 @@ int main(void)
 	sent_ms = now - 1000;
 	beat_pump();
 	CHK(ctl_sends == 3, "a joiner: nothing");
+
+	printf("--- G: S537 - the beat's number and the loss list, inside max_datagram\n");
+	{
+		uint32_t s1;
+		size_t l0;
+		int big;
+
+		C.role = PC_ROLE_MEMBER;
+		deg_n = 0;
+		ctl_sends = 0;
+		send_alive();
+		memset(&a, 0, sizeof a);
+		CHK(clmemb_alive_parse(last, last_n, &a) && (a.have & CLMEMB_A_SEQ) && a.beat_seq &&
+			(a.have & CLMEMB_A_LOSS) && a.nloss == 0 && a.loss_total == 0,
+			"a beat carries its number (%u) and an empty loss list on a healthy fleet",
+			a.beat_seq);
+		s1 = a.beat_seq;
+		l0 = last_n;
+		send_alive();
+		CHK(clmemb_alive_parse(last, last_n, &a) && a.beat_seq == s1 + 1,
+			"the next beat's number is one up (%u -> %u): a peer counts the gaps", s1,
+			a.beat_seq);
+		deg_n = 3;
+		send_alive();
+		CHK(clmemb_alive_parse(last, last_n, &a) && a.nloss == 3 && a.loss_total == 3 &&
+			a.loss[0].node == 100 && a.loss[0].pct == 90 && a.loss[2].node == 102,
+			"three lossy peers: three entries of 3 bytes, worst first");
+		/* everything lossy: 200 peers - the list is clipped to what fits sealed in the default
+		 * 1,232 bytes, and never past 64 */
+		deg_n = 200;
+		max_dgram = 0;
+		send_alive();
+		big = clmemb_alive_parse(last, last_n, &a);
+		CHK(big && a.loss_total == 200 && a.nloss <= 64 && a.nloss > 0 &&
+			last_n + CLMEMB_SEALED_OVER <= 1232,
+			"200 lossy peers: %d entries ride (of 200), the frame %zu bytes + %d sealed <= 1232",
+			a.nloss, last_n, CLMEMB_SEALED_OVER);
+		/* room for exactly ten entries past the empty-list frame (l0, below) */
+		max_dgram = (int)l0 + CLMEMB_SEALED_OVER + 10 * CLMEMB_LOSS_LEN + 2;
+		send_alive();
+		CHK(clmemb_alive_parse(last, last_n, &a) &&
+			last_n + CLMEMB_SEALED_OVER <= (size_t)max_dgram && a.loss_total == 200 &&
+			a.nloss == 10,
+			"max_datagram %d: %d entries (10 fit), %zu + %d inside it - the beat never needs "
+			"the lane", max_dgram, a.nloss, last_n, CLMEMB_SEALED_OVER);
+		max_dgram = (int)l0 + CLMEMB_SEALED_OVER - 1;
+		send_alive();
+		CHK(clmemb_alive_parse(last, last_n, &a) && a.nloss == 0 && a.loss_total == 200,
+			"no room at all: no entry rides, the total still says 200");
+		max_dgram = 9000;
+		send_alive();
+		CHK(clmemb_alive_parse(last, last_n, &a) && a.nloss == 64 && deg_room == 64,
+			"a large max_datagram: still 64 at most (offered %d)", deg_room);
+		deg_n = 0;
+		max_dgram = 0;
+	}
 
 	printf("clalivetest: %s\n", fails ? "FAILED" : "all passed");
 	return fails != 0;

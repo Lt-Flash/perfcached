@@ -559,6 +559,24 @@ dir = /var/lib/perfcached
 #pull_timeout_ms = 80
 # a confirmed fleet-wide miss is remembered this long
 #negative_ms = 300
+# a peer that left a pull or forward unanswered is not asked for this long,
+# unless its heartbeat says READY first: reads skip it (eager, store) or fail
+# with "owner unavailable" (shard, proxy, spread); 0 = never marked
+#peer_unavailable_ms = 2000
+# a peer whose heartbeats stopped this long is not asked until its next one;
+# 0 = off, else at least 1500 (a heartbeat comes once a second)
+#peer_suspect_ms = 2500
+# a peer whose heartbeats or answers this node loses over this share (of the
+# last 30 s) is DEGRADED from here: an eager/store miss does not wait for it,
+# a shard/proxy/spread read of its keys gets degraded_timeout_ms; it leaves once
+# the whole 30 s are under degraded_leave_pct (and 30 s after it entered).  A
+# majority of the fleet seeing one node lossy is the fleet's verdict: clients
+# are told "state degraded", a degraded master hands over, a degraded standby
+# is replaced.  Loss alone never moves keys and never starts an election
+#degraded_enter_pct = 10
+#degraded_leave_pct = 2
+# 0 = a quarter of pull_timeout_ms
+#degraded_timeout_ms = 0
 # deletes shield against racing pulls this long
 #tombstone_ms = 2000
 # a delete is forgotten once every member holds it (tombstone_acks = yes),

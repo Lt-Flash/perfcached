@@ -22,6 +22,40 @@ static int link_died(const perfd_t *t)
 	return t->poisoned && (t->err_kind == PERFD_E_TRANSPORT || t->err_kind == PERFD_E_PROTOCOL);
 }
 
+/* S536: a call whose key only marked members can answer - its holders by the map in shard or
+ * spread, every one of them known silent - fails here, nothing sent: no call waits for a node that
+ * left the last one unanswered.  A push already on the link is read first, as the READY it may carry
+ * ends the mark.  Left to the call's own path: a handle that refuses calls (a hook's, an event-loop
+ * one, a forked child's), which says so itself */
+static int unav_refused(perfd_t *p, const char *col, const char *key)
+{
+	const struct pd_member *m;
+	int node;
+
+	if (p->is_child || !unav_any(p) || p->hook_refuses || p->async || p->fork_gen != g_fork_gen ||
+	    unav_holder(p, col, key, &node) != -2)
+		return 0;
+	drain_notifications(p);
+	if (unav_holder(p, col, key, &node) != -2 || !(m = member_of(p, node)))
+		return 0;
+	return unav_fail(p, p, m);
+}
+
+/* S536: a call that failed marks what it found silent - the node the daemon named "owner
+ * unavailable", and the member whose link died under it (unav_dead: a call that then succeeded
+ * elsewhere returns 0 and marks nothing) */
+static void unav_after(perfd_t *p)
+{
+	int n;
+
+	if (p->is_child)
+		return;
+	if (p->err_kind == PERFD_E_UNAVAILABLE && (n = unav_node(p->err)))
+		unav_mark(p, n);
+	if (p->unav_dead)
+		unav_mark(p, p->unav_dead);
+}
+
 /* typed calls between perfd_append and perfd_next_reply are refused before anything else runs: an
  * expelled node's failover, or a move to another member, would drop the pipeline in flight */
 static int pipeline_refused(perfd_t *p)
@@ -86,7 +120,7 @@ static void spread_apply(perfd_t *p)
 		return;
 	m = member_of(p, p->active_node);
 	if (now > p->spread_until_ms || !spreading(p) ||
-	        (p->spread_node == -1 && m && pd_spreadable(m))) {
+	        (p->spread_node == -1 && m && pd_preferred(m))) {
 		p->spread_due = 0;
 		return;
 	}
@@ -95,14 +129,15 @@ static void spread_apply(perfd_t *p)
 		uint32_t seen = 0;
 		int j;
 
+		/* not onto a member the fleet finds lossy (S537): that is what is being left */
 		for (i = -1, j = 0; j < p->nspare; j++) {
 			m = member_of(p, p->spare[j]->active_node);
-			if (m && pd_spreadable(m) && randombytes_uniform(++seen) == 0)
+			if (m && pd_preferred(m) && randombytes_uniform(++seen) == 0)
 				i = j;
 		}
 	} else {
 		m = member_of(p, p->spread_node);
-		i = m && pd_spreadable(m) ? spare_for(p, p->spread_node) : -1;
+		i = m && pd_preferred(m) ? spare_for(p, p->spread_node) : -1;
 	}
 	if (i < 0)
 		return;
@@ -202,7 +237,7 @@ static int bin_roundtrip_body(perfd_t *p, int verb, const char *col,
 	struct pd_first f;
 	int rc, died;
 
-	if (pipeline_refused(p) != 0)
+	if (pipeline_refused(p) != 0 || unav_refused(p, col, key) != 0)
 		return -1;
 	if (p->active_stale && !p->is_child) {
 		p->active_stale = 0;
@@ -239,6 +274,8 @@ static int bin_roundtrip_body(perfd_t *p, int verb, const char *col,
 		if (!link_died(t) && !not_ready_refusal(t))
 			return errk(p, perfd_error_kind(t), "%s", perfd_error(t));
 		died = link_died(t);
+		if (died)                      /* marked silent if this call fails in the end */
+			p->unav_dead = t->active_node;
 		if (!died)                     /* not READY: this node answers */
 			member_down(p, t->active_node, "", perfd_error(t));
 		if (died && t->reply_late && !bin_verb_reads(verb)) {
@@ -283,6 +320,8 @@ static int bin_roundtrip_body(perfd_t *p, int verb, const char *col,
 			first_report(p, &f, 1);
 		return rc;
 	}
+	if (link_died(p) && !p->unav_dead)
+		p->unav_dead = p->active_node;
 	if (!link_died(p) || p->is_child || !p->nmem)
 		return rc;
 	if (p->reply_late && !bin_verb_reads(verb))
@@ -332,7 +371,10 @@ static int bin_roundtrip(perfd_t *p, int verb, const char *col,
 	if (pd_forked(p))
 		return -1;
 	p->in_call++;
+	p->unav_dead = 0;
 	rc = bin_roundtrip_body(p, verb, col, key, val, vlen, by, ttl, out, outlen);
+	if (rc != 0)
+		unav_after(p);
 	p->in_call--;
 	return rc;
 }
@@ -456,8 +498,10 @@ static int roundtrip_key(perfd_t *p, const char *method,
 		const char *key, char **out, size_t *outlen)
 {
 	perfd_t *t;
+	int dead, rc;
 
-	if (pipeline_refused(p) != 0)      /* the key's standby has no pipeline of its own */
+	/* the key's standby has no pipeline of its own */
+	if (pipeline_refused(p) != 0 || unav_refused(p, col, key) != 0)
 		return -1;
 	t = pick_live(p, col, key);
 	if (t == p)
@@ -469,8 +513,12 @@ static int roundtrip_key(perfd_t *p, const char *method,
 		after_routed(p, t);
 		return 0;
 	}
-	if (!link_died(t) && !not_ready_refusal(t))
-		return errk(p, perfd_error_kind(t), "%s", perfd_error(t));
+	if (!link_died(t) && !not_ready_refusal(t)) {
+		errk(p, perfd_error_kind(t), "%s", perfd_error(t));
+		p->unav_dead = 0;
+		unav_after(p);         /* the owner it named, if it was silent */
+		return -1;
+	}
 	if (!link_died(t)) {           /* refused, not applied - the active link carries it */
 		member_down(p, t->active_node, "", perfd_error(t));
 		route_retire(p, t);
@@ -478,20 +526,27 @@ static int roundtrip_key(perfd_t *p, const char *method,
 		p->hh_got = 0;
 		return roundtrip(p, method, tree, tlen, out, outlen);
 	}
+	dead = t->active_node;         /* silent, unless the call still succeeds elsewhere */
 	if (t->reply_late && !method_reads(method)) {
-		int rc = late_refusal(p, t);
-
+		rc = late_refusal(p, t);
 		route_retire(p, t);
+		unav_mark(p, dead);
 		return rc;
 	}
 	route_retire(p, t);            /* dead standby: we carry it */
-	if (!method_idempotent(method) || p->once)
+	if (!method_idempotent(method) || p->once) {
 		/* the standby may have applied it before it died and the primary would apply it
 		 * again - the rule of the primary's own failover in roundtrip() */
-		return errk(p, PERFD_E_TRANSPORT, "connection lost during '%s' on the key's node - "
+		rc = errk(p, PERFD_E_TRANSPORT, "connection lost during '%s' on the key's node - "
 			"NOT replayed (the verb is not idempotent); retry if the "
 			"operation is safe to repeat", method);
-	return roundtrip(p, method, tree, tlen, out, outlen);
+		unav_mark(p, dead);
+		return rc;
+	}
+	rc = roundtrip(p, method, tree, tlen, out, outlen);
+	if (rc != 0)
+		unav_mark(p, dead);
+	return rc;
 }
 
 static void name_replay(perfd_t *p);
@@ -545,6 +600,8 @@ static int roundtrip_body(perfd_t *p, const char *method,
 			first_report(p, &f, 1);
 		return rc;
 	}
+	if (link_died(p) && !p->unav_dead)
+		p->unav_dead = p->active_node;
 	if (!link_died(p) || p->is_child || !p->nmem)
 		return rc;
 	if (p->reply_late && !method_reads(method))
@@ -578,7 +635,10 @@ static int roundtrip(perfd_t *p, const char *method,
 	if (pd_forked(p))
 		return -1;
 	p->in_call++;
+	p->unav_dead = 0;
 	rc = roundtrip_body(p, method, tree, tlen, out, outlen);
+	if (rc != 0)
+		unav_after(p);
 	p->in_call--;
 	return rc;
 }

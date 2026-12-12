@@ -90,6 +90,8 @@ void cl_px_migrate_skipped_big(void) { skipped_big++; }
 void cl_px_placed_local(void) {}
 void cl_px_placed_remote(void) {}
 void cl_set_fail(int reason) { fail_reason = reason; }
+static unsigned long long unavail_fast;
+void cl_st_unavail_fast(void) { unavail_fast++; }
 static int nst;                     /* pc_node_state(): not READY until spread */
 int pc_node_state(void) { return nst; }
 /* cluster.c's pend_alloc: the clpend allocation, the reason on failure */
@@ -149,6 +151,7 @@ static void add(unsigned char last, int node, long long seen)
 	p->addr.in4.sin_addr.s_addr = htonl(0x7f001000u | last);
 	p->node = node;
 	p->last_seen_ms = seen;
+	p->nstate = PC_NST_READY;          /* heard READY: a request may go to it (S536) */
 }
 
 static void reset(void)
@@ -421,6 +424,153 @@ int main(void)
 		chk(pc_fwd_begin(7, 0, big, 256, "k", 1, "v", 1, 0, 0) == 0 && nout == 0 && fail_reason == PC_CLFAIL_ROUTE,
 			"a collection name past 255: refused before anything parks or leaves");
 	}
+
+	/* ---- S536: a request goes only to a peer that may be asked ------------ */
+	clpend_fini(&PD);
+	clpend_init(&PD, PEND_MIN);
+	clpend_cq_register(&PD, 0, -1);
+	{
+		struct pc_pull_done dd[4];
+		struct pending *s;
+		int nd;
+
+		/* a broadcast miss: node 5 RECOVERING is not asked, nor waited for */
+		PT.peers[0].nstate = PC_NST_RECOVERING;
+		reset();
+		req = pc_pull_begin("c", 1, "m1", 2);
+		clpend_lock(&PD);
+		s = clpend_find(&PD, req);
+		chk(req && nout == 1 && out[0].last == 7 && s && s->expect == 1 &&
+		    s->asked[0] == 1ull << 7 && !s->skipped_node,
+			"S536 pull: a RECOVERING peer is neither asked nor awaited; node 7 recorded as asked");
+		clpend_unlock(&PD);
+		/* ... and the same for the probe before a write */
+		reset();
+		req = pc_probe_fwd_begin(1, "c", 1, "pk", 2, "vv", 2, 0, 0);
+		clpend_lock(&PD);
+		s = clpend_find(&PD, req);
+		chk(req && nout == 1 && out[0].last == 7 && s && s->expect == 1,
+			"S536 probe: the RECOVERING peer is not asked");
+		clpend_unlock(&PD);
+		/* the joiner's own catch-up (a reconcile probe) still asks every live peer */
+		reset();
+		req = pc_pull_begin_kind("c", 1, "r1", 2, PC_DONE_RECONCILE);
+		chk(req && nout == 2, "S536 reconcile probe: this node's catch-up asks every live peer");
+		PT.peers[0].nstate = PC_NST_READY;
+
+		/* node 7 marked silent: a broadcast skips it and says so */
+		PT.peers[1].unavail_until_ms = NOW + 2000;
+		reset();
+		req = pc_pull_begin("c", 1, "m2", 2);
+		clpend_lock(&PD);
+		s = clpend_find(&PD, req);
+		chk(req && nout == 1 && out[0].last == 5 && s && s->expect == 1 &&
+		    s->asked[0] == 1ull << 5 && s->skipped_node == 7,
+			"S536 pull: the marked node 7 is skipped, and named as skipped (the miss is unconfirmed)");
+		clpend_unlock(&PD);
+
+		/* a pull to the marked holder: 0, UNAVAIL, node 7 - the caller decides */
+		reset();
+		chk(pc_pull_begin_at("c", 1, "k", 1, 7) == 0 && nout == 0 &&
+		    fail_reason == PC_CLFAIL_UNAVAIL && pc_cluster_last_unavail() == 7,
+			"S536 pull_at the marked holder: nothing sent, UNAVAIL naming node 7");
+		/* a forward to it: nothing sent, a request completed at once with the node named */
+		reset();
+		(void)clpend_cq_drain(&PD, 0, dd, 4);
+		used = clpend_used(&PD);
+		req = pc_fwd_begin(7, 0, "c", 1, "k", 1, "v", 1, 0, 0);
+		nd = clpend_cq_drain(&PD, 0, dd, 4);
+		chk(req && nout == 0 && clpend_used(&PD) == used && nd == 1 && dd[0].req == req &&
+		    dd[0].kind == PC_DONE_FWD_SET && dd[0].timedout && dd[0].unasked &&
+		    dd[0].unavail_node == 7 && unavail_fast == 1,
+			"S536 fwd to the marked holder: not sent, no slot held, completed at once (unasked, node 7)");
+		reset();
+		req = pc_fwd_json_begin(7, 4 /* PC_JOP_GET */, "c", 1, "doc", 3, "$", 1, "", 0, 0, 0, 0, 0, 0, 0);
+		nd = clpend_cq_drain(&PD, 0, dd, 4);
+		chk(req && nout == 0 && nd == 1 && dd[0].kind == PC_DONE_JSON && dd[0].ok == 2 &&
+		    dd[0].jop == 4 && dd[0].unasked && dd[0].unavail_node == 7,
+			"S536 json fwd to it: the same, status 2, its op kept");
+		/* both silent: nobody to ask - a miss completed at once, never a wait */
+		PT.peers[0].unavail_until_ms = NOW + 2000;
+		reset();
+		req = pc_pull_begin("c", 1, "m3", 2);
+		nd = clpend_cq_drain(&PD, 0, dd, 4);
+		chk(req && nout == 0 && nd == 1 && dd[0].unasked && dd[0].unavail_node == 5,
+			"S536 pull with every serving peer marked: completed at once, unconfirmed (node 5)");
+		/* ... and a probe before a write is refused for a retry, never placed here */
+		reset();
+		chk(pc_probe_fwd_begin(0, "c", 1, "pk", 2, "vv", 2, 0, 0) == 0 && nout == 0 &&
+		    fail_reason == PC_CLFAIL_BUSY,
+			"S536 probe with every serving peer marked: refused BUSY (the write is not placed)");
+		/* a RECOVERING target: NOTREADY */
+		PT.peers[0].unavail_until_ms = PT.peers[1].unavail_until_ms = 0;
+		PT.peers[0].nstate = PC_NST_CONNECTING;
+		reset();
+		chk(pc_pull_begin_at("c", 1, "k", 1, 5) == 0 && nout == 0 &&
+		    fail_reason == PC_CLFAIL_NOTREADY && pc_cluster_last_unavail() == 5,
+			"S536 pull_at a CONNECTING holder: NOTREADY naming node 5");
+		chk(pc_place() != 5, "S536 placement never picks a node that may not be asked");
+		PT.peers[0].nstate = PC_NST_READY;
+		/* rule 7: node 7's own heartbeats stopped 2.5 s ago - not asked, no request timed out */
+		PT.peers[1].alive_ms = NOW - 2500;
+		reset();
+		req = pc_pull_begin("c", 1, "m4", 2);
+		chk(req && nout == 1 && out[0].last == 5,
+			"S536 rule 7: a peer silent for peer_suspect_ms is skipped at once");
+		PT.peers[1].alive_ms = NOW - 10;
+
+		/* S537 rule 6: node 7 DEGRADED from here - asked, never waited for on a miss; a pull to
+		 * it alone gets the shorter wait */
+		{
+			long long d5, d7;
+
+			PT.peers[1].loss.degraded = 1;
+			clpeers_degraded_cut_ms = 300;
+			reset();
+			req = pc_pull_begin("c", 1, "m5", 2);
+			clpend_lock(&PD);
+			s = clpend_find(&PD, req);
+			chk(req && nout == 2 && s && s->expect == 1 &&
+			    s->asked[0] == (1ull << 5 | 1ull << 7) && s->nowait[0] == 1ull << 7,
+				"S537 pull: the degraded node 7 is asked (2 sent) but only node 5 is waited for");
+			clpend_unlock(&PD);
+			reset();
+			req = pc_pull_begin_at("c", 1, "k5", 2, 5);
+			clpend_lock(&PD);
+			s = clpend_find(&PD, req);
+			d5 = s ? s->deadline_ms : 0;
+			clpend_unlock(&PD);
+			reset();
+			req = pc_pull_begin_at("c", 1, "k7", 2, 7);
+			clpend_lock(&PD);
+			s = clpend_find(&PD, req);
+			d7 = s ? s->deadline_ms : 0;
+			clpend_unlock(&PD);
+			chk(req && nout == 1 && d5 && d7 && d5 - d7 == 300,
+				"S537 pull_at the degraded holder: sent, its deadline 300 ms sooner (the degraded "
+				"timeout)");
+			/* every peer degraded: nobody healthy decides - all waited for, the short wait */
+			PT.peers[0].loss.degraded = 1;
+			reset();
+			req = pc_pull_begin("c", 1, "m6", 2);
+			clpend_lock(&PD);
+			s = clpend_find(&PD, req);
+			chk(req && nout == 2 && s && s->expect == 2 && !s->nowait[0] &&
+			    s->deadline_ms == d7,
+				"S537 pull with every peer degraded: both waited for, with the degraded timeout");
+			clpend_unlock(&PD);
+			PT.peers[0].loss.degraded = PT.peers[1].loss.degraded = 0;
+			clpeers_degraded_cut_ms = 0;
+		}
+		reset();
+		req = pc_pull_begin_at("c", 1, "k", 1, 5);
+		clpend_lock(&PD);
+		s = clpend_find(&PD, req);
+		chk(req && s && s->asked[0] == 1ull << 5, "S536 pull_at: its one target recorded as asked");
+		clpend_unlock(&PD);
+	}
+	clpend_fini(&PD);
+	clpend_init(&PD, PEND_MIN);
 
 	/* ---- the write-path push: eager, every live peer ------------------- */
 	reset();

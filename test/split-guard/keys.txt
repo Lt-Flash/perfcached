@@ -32,6 +32,7 @@
 1	pc_tw_ctr cluster.pull_sent pull_sent
 1	pc_tw_ctr cluster.pull_served pull_served
 1	pc_tw_ctr cluster.pull_timeouts pull_timeouts
+1	pc_tw_ctr cluster.pull_unanswered pull_unanswered
 1	pc_tw_ctr cluster.repl_out repl_out
 1	pc_tw_ctr cluster.repl_pushed repl_pushed
 1	pc_tw_ctr cluster.repl_skipped_dying repl_skipped_dying
@@ -44,6 +45,7 @@
 1	pc_tw_ctr cluster.tomb_group tomb_group
 1	pc_tw_ctr cluster.tomb_own tomb_own
 1	pc_tw_ctr cluster.tomb_sent tomb_sent
+1	pc_tw_ctr cluster.unavailable_fail_fast unavailable_fail_fast
 1	pc_tw_ctr count
 1	pc_tw_ctr here
 1	pc_tw_ctr http.builds builds
@@ -194,6 +196,7 @@
 1	pc_tw_key allow_unsigned
 2	pc_tw_key allowed
 1	pc_tw_key answered
+2	pc_tw_key answers_lost_pct
 1	pc_tw_key appended_seq
 4	pc_tw_key applied
 1	pc_tw_key apply_backlog
@@ -247,6 +250,7 @@
 1	pc_tw_key bad_col_names
 3	pc_tw_key basis
 1	pc_tw_key bcast
+2	pc_tw_key beats_lost_pct
 3	pc_tw_key behind
 2	pc_tw_key binary
 1	pc_tw_key boot_failed
@@ -329,6 +333,10 @@
 1	pc_tw_key cut
 1	pc_tw_key days_left
 1	pc_tw_key db
+3	pc_tw_key degraded
+1	pc_tw_key degraded_since
+1	pc_tw_key degraded_verdict
+1	pc_tw_key degraded_verdict_since
 5	pc_tw_key deleted
 1	pc_tw_key demotes_applied
 1	pc_tw_key demotes_kept
@@ -366,6 +374,7 @@
 1	pc_tw_key enable_refused
 1	pc_tw_key encrypted
 1	pc_tw_key end
+1	pc_tw_key enter_pct
 7	pc_tw_key entries
 2	pc_tw_key epoch
 1	pc_tw_key epoch_refused
@@ -438,6 +447,7 @@
 2	pc_tw_key got
 1	pc_tw_key guard
 1	pc_tw_key handover_to
+1	pc_tw_key handovers
 3	pc_tw_key handshakes
 3	pc_tw_key hash
 1	pc_tw_key hb_sent
@@ -535,6 +545,7 @@
 1	pc_tw_key last_seq
 2	pc_tw_key last_unix
 1	pc_tw_key least
+1	pc_tw_key leave_pct
 1	pc_tw_key leg_drained
 1	pc_tw_key leg_splits
 1	pc_tw_key leg_stuck
@@ -553,6 +564,9 @@
 1	pc_tw_key loc_hits
 1	pc_tw_key local
 1	pc_tw_key locked_bytes
+1	pc_tw_key loss_reported_pct
+1	pc_tw_key lossy_paths
+1	pc_tw_key lossy_reported_by
 1	pc_tw_key lost
 1	pc_tw_key lowered
 2	pc_tw_key mail
@@ -604,9 +618,11 @@
 1	pc_tw_key native
 1	pc_tw_key native_resp
 1	pc_tw_key neg_displaced
+1	pc_tw_key network_lossy
 1	pc_tw_key next_reset
+1	pc_tw_key no_healthy_standby
 7	pc_tw_key node
-1	pc_tw_key nodes
+2	pc_tw_key nodes
 1	pc_tw_key nofall_hits
 1	pc_tw_key nofall_written
 1	pc_tw_key nomem_inplace
@@ -637,6 +653,8 @@
 1	pc_tw_key p999_us
 1	pc_tw_key p99_us
 1	pc_tw_key pages_freed
+1	pc_tw_key pair_entered
+1	pc_tw_key pair_left
 3	pc_tw_key params
 1	pc_tw_key pass_max_kb
 1	pc_tw_key passed
@@ -685,6 +703,7 @@
 1	pc_tw_key published
 1	pc_tw_key pubsub
 1	pc_tw_key pull_held_recovered
+1	pc_tw_key pull_unanswered
 1	pc_tw_key punch_calls
 1	pc_tw_key punch_groups
 1	pc_tw_key pushed
@@ -790,7 +809,7 @@
 1	pc_tw_key replicas_short
 1	pc_tw_key reply
 2	pc_tw_key reporting
-1	pc_tw_key reports
+2	pc_tw_key reports
 2	pc_tw_key request
 1	pc_tw_key request_waiting
 1	pc_tw_key requested
@@ -852,8 +871,10 @@
 1	pc_tw_key segments_max
 1	pc_tw_key segments_min
 1	pc_tw_key segments_retired
-2	pc_tw_key self
+3	pc_tw_key self
 1	pc_tw_key self_late
+1	pc_tw_key self_reported_by
+1	pc_tw_key self_since
 1	pc_tw_key send_errors
 1	pc_tw_key sender_refused
 2	pc_tw_key sent
@@ -911,10 +932,11 @@
 1	pc_tw_key stalled_for_ms
 1	pc_tw_key start
 4	pc_tw_key started
-11	pc_tw_key state
+12	pc_tw_key state
 1	pc_tw_key state_dir
 1	pc_tw_key state_on_tmpfs
 1	pc_tw_key state_reason
+1	pc_tw_key state_told_now
 2	pc_tw_key status
 2	pc_tw_key still_s
 1	pc_tw_key still_up
@@ -957,6 +979,7 @@
 1	pc_tw_key through
 1	pc_tw_key ticks_shed
 1	pc_tw_key tier
+1	pc_tw_key timeout_ms
 1	pc_tw_key timeouts
 2	pc_tw_key tls
 3	pc_tw_key to
@@ -979,6 +1002,10 @@
 1	pc_tw_key udp_restored
 1	pc_tw_key unadmitted
 3	pc_tw_key unanswered
+1	pc_tw_key unavailable
+2	pc_tw_key unavailable_ms
+1	pc_tw_key unavailable_until_ms
+2	pc_tw_key unavailable_why
 1	pc_tw_key unchecked
 1	pc_tw_key uncompared
 1	pc_tw_key unhealed

@@ -175,6 +175,10 @@ struct pc_cl_stats {
 	unsigned int rx_queue, rx_rcvbuf;
 	unsigned long long pull_sent, pull_served, pull_hits, pull_misses,
 		pull_timeouts;
+	/* S536: requests a peer left unanswered at their deadline (one per silent peer), and the
+	 * requests failed at once because their only target was marked or not serving */
+	unsigned long long pull_unanswered, unavailable_fail_fast;
+	unsigned long long state_told_now;  /* state changes announced off the beat */
 	/* pulls of a through key this node owns in shard mode that fetched from Redis first, and
 	 * the answers sent once fetched */
 	unsigned long long pull_fetching, pull_fetched;
@@ -381,7 +385,17 @@ void pc_cluster_beat_thread(volatile int *stop);
 #define PC_CLFAIL_BUSY   2     /* parked-request table full: BACKPRESSURE,
                                 * and the only one worth retrying */
 #define PC_CLFAIL_SEND   3     /* the datagram did not leave */
+/* S536: the target is live but may not be asked - in no serving state (STARTING, RECOVERING,
+ * CONNECTING, STALLED: NOTREADY) or marked for leaving a request unanswered (UNAVAIL);
+ * pc_cluster_last_unavail() names it */
+#define PC_CLFAIL_NOTREADY 4
+#define PC_CLFAIL_UNAVAIL  5
 int pc_cluster_last_fail(void);
+int pc_cluster_last_unavail(void);
+/* a request that fails at once with "owner unavailable (node @node)": parked and completed in
+ * the same breath (timedout, unasked), so every door answers it as it answers a timed-out one,
+ * with no wait.  0 when the table is full.  Worker */
+uint32_t pc_unavail_begin(int kind, int node);
 /* parked-request capacity (0 = cluster off): a worker's park table must not out-park it, or
  * the cluster's own backpressure never speaks */
 int pc_cluster_pend_cap(void);
@@ -432,6 +446,11 @@ struct pc_pull_done {
 	/* no answer came back, as distinct from a holder that answered NO (both ok = 0); a JSON
 	 * op's ok = 2 for a timeout cannot generalise, since 2 is truthy */
 	int timedout;
+	/* S536: the answer is not the fleet's - node @unavail_node did not answer by the deadline
+	 * (timedout), or was not asked for its mark (a "no" from every other node: unconfirmed);
+	 * unasked = the request never left, its target being marked or not serving.  0 = known */
+	int unavail_node;
+	unsigned char unconfirmed, unasked;
 	char *val;                     /* malloc'd, consumer frees */
 	int vlen;
 	int jop;                       /* JSON kind: the PC_JOP_* code */
@@ -456,6 +475,12 @@ void pc_cluster_set_retain(int retain_s, int max);
 void pc_cluster_set_acks(int on);
 /* [cluster] resync_after_s - a node away longer resyncs (0: never by time) */
 void pc_cluster_set_resync_after(int s);
+/* [cluster] peer_unavailable_ms - how long a peer that left a pull or forward unanswered is
+ * not asked again, unless it says READY first (S536); 0 = off.  Before pc_cluster_init */
+void pc_cluster_set_peer_unavailable_ms(int ms);
+/* [cluster] peer_suspect_ms - a peer whose heartbeats stopped this long is not asked until its
+ * next one (S536 rule 7); 0 = off.  Before pc_cluster_init */
+void pc_cluster_set_peer_suspect_ms(int ms);
 /* [cluster] data_multicast - 0 keeps the per-peer delete sends
  * on a multicast fleet; before pc_cluster_init */
 void pc_cluster_set_data_multicast(int on);
@@ -763,6 +788,9 @@ int pc_spread_in_set(unsigned slot, int node_id, int k);
  * local miss */
 int pc_spread_pick_peer(unsigned slot, int k);
 int pc_spread_pick_peer_except(unsigned slot, int k, int except);
+/* S536: the best-ranked live holder that may NOT be asked (in no serving state, or marked
+ * silent), 0 = none - with no askable holder left, a read fails on it instead of a broadcast */
+int pc_spread_pick_unavail(unsigned slot, int k);
 /* 1 when every member of @slot's K-set is LIVE: the reclaim pass drops a surplus copy only
  * then, never while a member sits in its departure grace */
 int pc_spread_set_live(unsigned slot, int k);
@@ -923,6 +951,55 @@ const char *pc_cluster_forget(int node);
 /* bumped by every forget applied - the alerts' fleet size shrinks with it */
 unsigned int pc_cluster_forget_gen(void);
 int  pc_cluster_peers(struct pc_cl_peer_info *out, int max);
+/* S536: the requests node @node left unanswered, until when its rule-5 mark lasts (wall-clock
+ * ms, 0 = not marked), for how long it has not been asked (ms, 0 = it is) and why ("silent":
+ * its heartbeats stopped, "unanswered": a request timed out, "" = it is asked); all 0 / ""
+ * for a node not in the table */
+void pc_cluster_peer_silence(int node, unsigned long long *unanswered,
+		long long *until_wall_ms, long long *unavail_for_ms, const char **why);
+/* the READY peers silent to every request for @hold_ms or more, up to @max node ids */
+int pc_cluster_peers_silent(int *nodes, int max, long long hold_ms);
+/* ---- S537: a lossy link makes a peer DEGRADED ---- */
+/* [cluster] degraded_enter_pct (10), degraded_leave_pct (2), degraded_timeout_ms (0 = a quarter
+ * of pull_timeout_ms).  Before pc_cluster_init */
+void pc_cluster_set_degraded(int enter_pct, int leave_pct, int timeout_ms);
+/* this node's view of one peer: its beats and answers lost over the last 30 s (-1 = too few to
+ * say), DEGRADED from here (pair) since when (wall ms), the fleet's verdict on it since when, and
+ * how many members report it lossy, the worst of them; zeros (-1 shares) for a node not known */
+struct pc_cl_loss_peer {
+	int beats_pct, answers_pct;
+	int pair;
+	long long pair_since_wall_ms;
+	int verdict;
+	long long verdict_since_wall_ms;
+	int reported_by, worst_pct;
+};
+void pc_cluster_peer_loss(int node, struct pc_cl_loss_peer *out);
+/* the verdict as of the last beat */
+#define PC_CL_DEG_MAX 16
+#define PC_CL_PATH_MAX 8
+struct pc_cl_degraded {
+	int self;                          /* the verdict on this node */
+	long long self_since_wall_ms;
+	int self_reported_by, self_worst_pct;
+	int network;                       /* everyone lossy: no verdict, no role moves */
+	int nmem;
+	int ndeg, deg[PC_CL_DEG_MAX];      /* the members the verdict finds DEGRADED */
+	int npath, path_more;              /* lossy paths between healthy members */
+	int path_a[PC_CL_PATH_MAX], path_b[PC_CL_PATH_MAX], path_pct[PC_CL_PATH_MAX];
+	int no_healthy_standby, standby_kept;
+	unsigned long long handovers, entered, left, reports;
+	int enter_pct, leave_pct, timeout_ms;
+};
+void pc_cluster_degraded(struct pc_cl_degraded *out);
+/* the verdict on member @node (this node included): 1 while it holds.  Any thread */
+int pc_cluster_member_degraded(int node);
+/* an alert's condition and its text: 1 with @t filled while it holds */
+#define PC_DEG_AL_PEER     0          /* cluster.peer_degraded */
+#define PC_DEG_AL_PATH     1          /* cluster.path_lossy */
+#define PC_DEG_AL_NETWORK  2          /* cluster.network_lossy */
+#define PC_DEG_AL_STANDBY  3          /* cluster.no_healthy_standby */
+int pc_cluster_degraded_alert(int which, char *t, size_t n);
 /* peers holding a node id, up or not, plus silent ones purged with their id still reserved */
 int  pc_cluster_peers_known(void);
 

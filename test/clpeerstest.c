@@ -182,6 +182,64 @@ int main(void)
 	check(clpeers_dup_persisted(&PT, &a, now + 6 * DUP_GRACE_MS),
 		"the new episode, refreshed, is persistent a grace after its start");
 
+	/* ---- S536: who may be ASKED - one predicate for every request path ---- */
+	fill(3, now);
+	PT.n_peers = 3;
+	for (i = 0; i < 3; i++)
+		PT.peers[i].nstate = PC_NST_READY;
+	check(clpeers_askable(&PT.peers[0], now) && clpeers_count_askable(&PT, now) == 3,
+		"S536: a live READY peer may be asked; all three counted");
+	{
+		static const int serves[] = { PC_NST_READY };
+		static const int silent[] = { PC_NST_STARTING, PC_NST_RECOVERING,
+			PC_NST_CONNECTING, PC_NST_STALLED, PC_NST_HEALING, PC_NST_FAILED,
+			PC_NST_DRAINING };
+		int ok_all = 1;
+
+		for (i = 0; i < 1; i++) {
+			PT.peers[1].nstate = serves[i];
+			ok_all &= clpeers_askable(&PT.peers[1], now);
+		}
+		for (i = 0; i < 7; i++) {
+			PT.peers[1].nstate = silent[i];
+			ok_all &= !clpeers_askable(&PT.peers[1], now) &&
+				clpeers_live(&PT.peers[1], now);
+		}
+		check(ok_all, "S536: only READY may be asked; STARTING, RECOVERING, CONNECTING, "
+			"STALLED, HEALING, FAILED and DRAINING may not, though live");
+	}
+	check(clpeers_count_askable(&PT, now) == 2 && clpeers_count_live(&PT, now) == 3 &&
+		!clpeers_by_id_askable(&PT, 101, now) && clpeers_by_id_live(&PT, 101, now) &&
+		clpeers_by_id_askable(&PT, 102, now) == &PT.peers[2],
+		"S536: a STALLED peer: live, but not counted nor found as askable");
+	PT.peers[1].nstate = PC_NST_READY;
+	clpeers_mark_unanswered(&PT.peers[2], now, 2000);
+	check(!clpeers_askable(&PT.peers[2], now) && clpeers_marked(&PT.peers[2], now + 1999) &&
+		PT.peers[2].pull_unanswered == 1 && PT.peers[2].silent_since_ms == now,
+		"S536: an unanswered request marks it 2000 ms, counted, its silence begins");
+	check(!clpeers_marked(&PT.peers[2], now + 2000) &&
+		clpeers_askable(&PT.peers[2], now + 2000),
+		"S536: the mark ends by itself at 2000 ms");
+	clpeers_mark_unanswered(&PT.peers[2], now + 500, 2000);
+	check(PT.peers[2].pull_unanswered == 2 && PT.peers[2].silent_since_ms == now &&
+		PT.peers[2].silent_last_ms == now + 500,
+		"S536: a second one re-marks it; the silence keeps its start");
+	clpeers_mark_clear(&PT.peers[2]);
+	check(clpeers_askable(&PT.peers[2], now + 501) && PT.peers[2].silent_since_ms == now,
+		"S536: the green light (READY) ends the mark at once - not the silence");
+	clpeers_heard_answer(&PT.peers[2]);
+	check(!PT.peers[2].silent_since_ms && !PT.peers[2].silent_last_ms,
+		"S536: an answer ends the silence");
+	clpeers_mark_unanswered(&PT.peers[2], now, 0);
+	check(clpeers_askable(&PT.peers[2], now) && PT.peers[2].pull_unanswered == 3,
+		"S536: peer_unavailable_ms 0 - counted, never marked");
+	clpeers_mark_unanswered(&PT.peers[2], now, 2000);
+	PT.peers[2].node = 0;              /* purged: the slot is reused for a new address */
+	a = A(9);
+	p = clpeers_upsert(&PT, &a, now, &created);
+	check(p == &PT.peers[2] && !created && !clpeers_marked(p, now) && !p->pull_unanswered &&
+		!p->silent_since_ms, "S536: a reused slot inherits no mark and no count");
+
 	printf("clpeerstest: %d passed, %d failed\n", pass, fail);
 	return fail ? 1 : 0;
 }

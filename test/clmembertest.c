@@ -40,6 +40,17 @@
 #include "clrecwalk.h"
 #include "clsweep.h"
 #include "clmember.h"
+#include "cldegr.h"
+
+/* S537: the loss counting is cldegr's (cllosstest); here only that the ALIVE reaches it */
+static int deg_heard;
+void cldeg_heard(struct peer *p, const struct clmemb_alive *a, long long now)
+{
+	(void)p;
+	(void)a;
+	(void)now;
+	deg_heard++;
+}
 
 static int fails;
 #define CHK(c, ...) do { if (c) printf("  ok   " __VA_ARGS__); \
@@ -378,6 +389,8 @@ int main(void)
 	next_a.cfg_digest = 0x55;
 	handle_alive(frame, sizeof frame, &from3);
 	CHK(C.cfg_refused == 2 && publishes == 2, "a node that declared no collections enforces nothing");
+	CHK(deg_heard == 3, "S537: each ALIVE taken (3) reaches the loss count, none refused does (%d)",
+		deg_heard);
 
 	world(PC_ROLE_MEMBER, 1);
 	next_a.node = 3;

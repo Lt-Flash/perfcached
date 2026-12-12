@@ -22,7 +22,9 @@
 #include "clstate.h"
 #include "clalive.h"
 #include "clident.h"
+#include "cldegr.h"                  /* S537: the verdict on this node */
 #include "clpeerg.h"
+#include "cladmit.h"                 /* the link checks */
 
 /* may the fleet hold a record type needing @feat?  Only if every live member advertises it (an
  * older one keeps it as untyped bytes for good); 0 sets *@lacking; outside a cluster, always 1 */
@@ -134,6 +136,18 @@ const char *pc_cluster_master_prefer(int node)
 	return NULL;
 }
 
+/* not a node state: what clients are told of a member that may not be asked (S536 rule 7) */
+#define CLIENT_ST_UNAVAILABLE 100
+/* not a node state either: a READY member the fleet's verdict finds DEGRADED (S537) - routable,
+ * preferred last by clients that have a choice */
+#define CLIENT_ST_DEGRADED    101
+
+/* the word clients are told for a READY peer: degraded while the verdict holds */
+static int client_word(const struct peer *p)
+{
+	return p->deg_verdict && p->nstate == PC_NST_READY ? CLIENT_ST_DEGRADED : p->nstate;
+}
+
 /* tell this node's OWN clients a member joined or left; "members" lets a client check its next
  * member list.  A ptree map in a NOTIFY frame, keys in the JSON line's order. */
 static void clients_tell(const char *event, const pc_addr *addr, int port, int node,
@@ -165,7 +179,8 @@ static void clients_tell(const char *event, const pc_addr *addr, int port, int n
 	pc_tw_key(&w, "members");
 	pc_tw_i64(&w, members);
 	pc_tw_key(&w, "state");
-	pc_tw_str(&w, pc_node_state_name(state));
+	pc_tw_str(&w, state == CLIENT_ST_UNAVAILABLE ? "unavailable"
+		: state == CLIENT_ST_DEGRADED ? "degraded" : pc_node_state_name(state));
 	pc_tw_end(&w);
 	if (pc_tw_done(&w) == 0) {
 		pc_clients_notify((const char *)w.b, w.n);
@@ -178,7 +193,8 @@ static void clients_tell(const char *event, const pc_addr *addr, int port, int n
 void clients_membership(const char *event, struct peer *p, int node)
 {
 	clients_tell(event, &p->addr, p->client_port, node,
-		p->has_ident ? p->ident : NULL, p->nstate);
+		p->has_ident ? p->ident : NULL, client_word(p));
+	p->told_deg = (unsigned char)(client_word(p) == CLIENT_ST_DEGRADED);
 }
 
 /* a client linked to this node hears no peer report this node's state: tell it ourselves,
@@ -187,10 +203,75 @@ void self_state_tick(void)
 {
 	int st = pc_node_state();
 
+	/* S537: the verdict on this node is told to its own clients as well */
+	if (st == PC_NST_READY && cldeg_self_degraded())
+		st = CLIENT_ST_DEGRADED;
 	if (st == C.told_self_state || !C.cfg_client_port || !C.node_id)
 		return;
 	C.told_self_state = st;
 	clients_tell("state", &C.self_addr, C.cfg_client_port, C.node_id, C.self_ident, st);
+}
+
+/* S536 rule 7: a peer in a serving state that may not be asked - its heartbeats stopped, or it
+ * left a request unanswered - is told to this node's clients as "unavailable", so a client fails
+ * its keys without sending; its real state is told again the moment that ends */
+static void unavail_tick(long long now)
+{
+	int i;
+
+	for (i = 0; i < C.pt.n_peers; i++) {
+		struct peer *p = &C.pt.peers[i];
+		int node = __atomic_load_n(&p->node, __ATOMIC_ACQUIRE);
+		int un = node && clpeers_live(p, now) &&
+			clpeers_state_serves(p->nstate) && clpeers_unavailable(p, now);
+
+		if (un && !p->unavail_since_ms) {
+			p->unavail_since_ms = now;
+			LM_NOTICE("cluster: node %d (%s) is not answering (%s) - requests "
+				"no longer go to it or wait for it\n", node,
+				pc_addr_str(&p->addr), clpeers_suspect(p, now)
+				? "its heartbeats stopped" : "it left a request unanswered");
+		} else if (!un && p->unavail_since_ms) {
+			if (node)
+				LM_NOTICE("cluster: node %d (%s) answers again after %lld ms\n",
+					node, pc_addr_str(&p->addr), now - p->unavail_since_ms);
+			p->unavail_since_ms = 0;
+		}
+		if (p->clients_told && un != p->told_unavail) {
+			p->told_unavail = (unsigned char)un;
+			p->told_deg = (unsigned char)(client_word(p) == CLIENT_ST_DEGRADED);
+			clients_tell("state", &p->addr, p->client_port, p->told_node,
+				p->has_ident ? p->ident : NULL,
+				un ? CLIENT_ST_UNAVAILABLE : client_word(p));
+		} else if (p->clients_told && !un &&
+		           p->told_deg != (client_word(p) == CLIENT_ST_DEGRADED)) {
+			/* S537: the verdict reached, or cleared - its word, or the real one */
+			p->told_deg = (unsigned char)(client_word(p) == CLIENT_ST_DEGRADED);
+			clients_tell("state", &p->addr, p->client_port, p->told_node,
+				p->has_ident ? p->ident : NULL, client_word(p));
+		}
+	}
+}
+
+/* A READY node is the peers' green light: their mark on it ends with its ALIVE, so that ALIVE
+ * leaves now, not on the next beat - nor its clients' state push.  Any other change goes the
+ * same way, as a fresh state is news too */
+void loop_tick(long long now)
+{
+	static int said = -1;
+	int st = pc_node_state();
+
+	cladmit_link_tick(now);            /* every 500 ms while a link check runs */
+	unavail_tick(now);
+	if (st == said)
+		return;
+	if (said >= 0 && C.node_id &&
+	        (C.role == PC_ROLE_MEMBER || C.role == PC_ROLE_MASTER)) {
+		send_alive();
+		self_state_tick();
+		C.st.state_told_now++;
+	}
+	said = st;
 }
 
 /* a member left this node's view (purged, goodbye or forgotten): reserve its id, tell the

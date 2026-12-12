@@ -1,3 +1,66 @@
+========================== Release 0.7.5.8 =============================
+
+2026-12-12  Yury Kirsanov
+        * [upgrade] 0.7.5.x to 0.7.5.8 is a rolling restart: members
+          first, the master last, one node at a time, each once its
+          stats.cluster.restart.safe says so.  libperfd 0.7.6.5 is a
+          drop-in update (same soname); php-perfcached 0.4.0 needs
+          libperfd 0.7.6.5.
+        * [cluster] A node is asked nothing until it is ready: a peer
+          that is starting, recovering, connecting, stalled, healing,
+          failed or draining is sent no pull, probe or forward and no
+          request waits for it.  It keeps syncing meanwhile - its log,
+          its catch-up, every replicated write and repair.  A restarted
+          node was asked while it recovered, dropped the asks, and every
+          miss on its peers waited out the pull timeout and answered
+          "cluster busy" for the 20-30 s it took.
+        * [cluster] A node that turns ready tells its peers and its
+          clients at once, not on the next heartbeat.
+        * [cluster] A read no ready node answered: in eager and store a
+          miss, never cached (a confirmed miss is cached as before); in
+          shard, proxy and spread the owner is the only holder, so it
+          fails as "owner unavailable (node N)" - RESP "-CLUSTERDOWN
+          Hash slot not served (owner node N unavailable)".  An mget
+          follows the same rule: nil for those keys in eager and store,
+          the whole call unavailable in shard, proxy and spread.
+          Conditional writes (NX, add on a missing key, setIfEq,
+          delIfEq) still refuse as "cluster busy" when a holder did not
+          answer.
+        * [cluster] A peer that leaves requests unanswered is marked
+          unavailable for peer_unavailable_ms (2 s), and one whose
+          heartbeats stop for peer_suspect_ms (2.5 s) at once; nothing
+          waits on a marked peer, and its ready heartbeat clears the
+          mark.  /stats shows each peer's unanswered count and mark;
+          the alert cluster.peer_silent (warning) names a peer that
+          stays silent; the dashboard shows it on the card and in a
+          "serving" column of the fleet table.
+        * [cluster] A lossy link no longer hides as "up": each node counts
+          the heartbeats and answers it loses from every peer over 30 s.
+          A peer losing over degraded_enter_pct (10%) is not waited on
+          for a miss and gets a shorter timeout where only it holds the
+          key; it clears after 30 s under degraded_leave_pct (2%).  When
+          a majority of the members see loss to the same node it is
+          DEGRADED fleet-wide: clients are told and prefer other members,
+          it is replaced as backup, and a degraded master hands over to a
+          healthy member (after 60 s, at most once per 5 min).  Loss never
+          moves keys or starts an election.  One bad path or a lossy
+          network is reported (cluster.path_lossy, cluster.network_lossy)
+          and degrades no node; cluster.peer_degraded and
+          cluster.no_healthy_standby name the rest.  The heartbeat carries
+          the loss list (3 bytes per lossy peer, at most 64) inside
+          max_datagram; an older node is not measured by beats.
+        * [libperfd] 0.7.6.5: PERFD_E_UNAVAILABLE, appended (existing
+          kinds keep their values).  A member the daemon or a failed
+          call says is unavailable is marked: calls whose key only it
+          can answer fail at once with nothing sent, until a push says
+          it is ready (PERFD_UNAVAILABLE_MS, default 2000).  Only ready
+          members are routed to.  A degraded member stays routable for
+          the keys only it holds and is taken last wherever there is a
+          choice.
+        * [php] 0.4.0: PerfcachedUnavailableException (a subclass of
+          PerfcachedRefusedException); the Symfony adapter reads an
+          unavailable key as a miss.
+
 ========================== Release 0.7.5.7 =============================
 
 2026-12-12  Yury Kirsanov

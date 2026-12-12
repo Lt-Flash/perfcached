@@ -37,6 +37,7 @@
 #include "cldigest.h"
 #include "clfigs.h"
 #include "clrecwalk.h"
+#include "cldegr.h"                  /* S537: the loss list */
 #include "clalive.h"
 
 /* the settings the fleet must agree on: set once before the threads start, read by them after;
@@ -304,7 +305,30 @@ void send_alive(void)
 		a.ncfg = put_facts(a.cfg_name, a.cfg_val, a.ncfg,
 			CLMEMB_CFG_MAX, a.features);
 	}
-	len = clmemb_alive_write(msg, sizeof msg, M_ALIVE, &a);
+	/* S537: the beat's number, so each peer counts the ones it lost, and this node's loss list -
+	 * clipped so the sealed frame stays inside max_datagram (a beat never takes the TCP lane) */
+	{
+		static uint32_t seq;
+		int cap = cl_max_datagram() > 0 ? cl_max_datagram() : 1232, room;
+
+		a.beat_seq = ++seq ? seq : ++seq;
+		len = clmemb_alive_write(msg, sizeof msg, M_ALIVE, &a);
+		room = ((int)cap - CLMEMB_SEALED_OVER - (int)len) / CLMEMB_LOSS_LEN;
+		if (room > CLMEMB_LOSS_MAX)
+			room = CLMEMB_LOSS_MAX;
+		if (room > 0 && len) {
+			a.nloss = cldeg_beat_list(a.loss, room, &a.loss_total);
+			if (a.nloss)
+				len = clmemb_alive_write(msg, sizeof msg, M_ALIVE, &a);
+		} else {
+			int t;
+
+			a.nloss = cldeg_beat_list(a.loss, 0, &t);
+			a.loss_total = t;
+			if (t)
+				len = clmemb_alive_write(msg, sizeof msg, M_ALIVE, &a);
+		}
+	}
 	ctl_send(msg, len);
 	C.st.hb_sent++;
 	/* publish for the watchdog; a non-master's stale MASTER_ALIVE

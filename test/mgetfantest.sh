@@ -1,6 +1,9 @@
 #!/bin/sh
 # mgetfantest.sh - an mget across owners: the asked node reads what it holds and looks up the rest
-# at once under one deadline; a key whose node does not answer is reported so, never as a miss.
+# at once under one deadline.  A key no ready node answered (S536, the operator 12-12: "mget per
+# mode: nil for eager/store, unavailable for shard") is nil under eager and store - never cached,
+# so it reads back once its node answers - and under shard, proxy and spread (all of a key's
+# holders silent) fails the whole mget "owner unavailable (node N)", at once when N is known silent.
 set -u
 PYTHONPATH=$(cd "$(dirname "$0")" && pwd)${PYTHONPATH:+:$PYTHONPATH}; export PYTHONPATH
 BIN=${1:-./perfcached}
@@ -209,7 +212,9 @@ if fleet 1 "mode = shard"; then
 			bad "E. refused, but mget_refused = $RF";;
 		*) bad "E. the cap: $R";; esac
 
-	# F: node 3 frozen - still a member for seconds, answering nothing
+	# F: node 3 frozen - still a member for seconds, answering nothing.  Its keys only it can hold:
+	# the whole mget fails naming it - after one pull_timeout_ms the first time, at once after
+	N3=$(python3 "$DRV" cstat 16913 node)
 	kill -STOP "$PID13"
 	T0=$(date +%s%N)
 	RN=$(python3 "$DRV" nmget 16911 sk 60 0)
@@ -217,21 +222,30 @@ if fleet 1 "mode = shard"; then
 	RX=$("$EX" 16911 0 sk 60 0)
 	T1=$(date +%s%N)
 	kill -CONT "$PID13"
-	echo "  (node 3 frozen for $(( (T1 - T0) / 1000000 )) ms; it holds $E3 of the keys)"
-	[ "$(val "$RN" unanswered)" = "$E3" ] && [ "$(val "$RN" found)" = $((60 - E3)) ] && [ "$(val "$RN" bad)" = 0 ] &&
+	echo "  (node 3 = node $N3 frozen for $(( (T1 - T0) / 1000000 )) ms; it holds $E3 of the keys)"
+	case "$RN" in "err=owner unavailable (node $N3) "*)
 		[ "$(val "$RN" ms)" -lt $((PT * 2)) ] &&
-		ok "F. native: node 3's $E3 keys unanswered, the other $((60 - E3)) found, in $(val "$RN" ms) ms (pull_timeout_ms $PT)" ||
-		bad "F. native with node 3 frozen: $RN (node 3 holds $E3)"
-	case "$RR" in "err=-TRYAGAIN mget: $E3 key(s) not answered "*)
-		[ "$(val "$RR" ms)" -lt $((PT * 2)) ] &&
-			ok "F. RESP: -TRYAGAIN mget: $E3 key(s) not answered - no values beside nils ($(val "$RR" ms) ms)" ||
-			bad "F. RESP answered, but in $(val "$RR" ms) ms - pull_timeout_ms is $PT";;
-		*) bad "F. RESP with node 3 frozen: $RR";; esac
-	echo "$RX" | grep -q "^mget rc=-1 kind=3 found=0 bad=0 | ex rc=0 found=$((60 - E3)) absent=0 unanswered=$E3 bad=0$" &&
-		ok "F. libperfd: perfd_mget fails (PERFD_E_REFUSED), perfd_mget_ex: $E3 unanswered, $((60 - E3)) found" ||
+			ok "F. native: the whole mget fails 'owner unavailable (node $N3)', no values beside it ($(val "$RN" ms) ms, pull_timeout_ms $PT)" ||
+			bad "F. native failed as unavailable, but in $(val "$RN" ms) ms - pull_timeout_ms is $PT";;
+		*) bad "F. native with node 3 frozen: $RN (want: err=owner unavailable (node $N3))";; esac
+	case "$RR" in "err=-CLUSTERDOWN Hash slot not served (owner node $N3 unavailable) "*)
+		[ "$(val "$RR" ms)" -lt "$PT" ] &&
+			ok "F. RESP, node $N3 now known silent: -CLUSTERDOWN naming it, at once ($(val "$RR" ms) ms), not -TRYAGAIN" ||
+			bad "F. RESP -CLUSTERDOWN, but in $(val "$RR" ms) ms - node $N3 was known silent, so no wait";;
+		*) bad "F. RESP with node 3 frozen: $RR (want: -CLUSTERDOWN ... (owner node $N3 unavailable))";; esac
+	echo "$RX" | grep -q "^mget rc=-1 kind=11 found=0 bad=0 | ex rc=-1 found=0 absent=0 unanswered=0 bad=0 ekind=11 | owner unavailable (node $N3)" &&
+		ok "F. libperfd: perfd_mget and perfd_mget_ex fail PERFD_E_UNAVAILABLE naming node $N3" ||
 		bad "F. libperfd with node 3 frozen: $RX"
 	U=$(python3 "$DRV" cstat 16911 mget_unanswered)
 	[ "${U:-0}" != missing ] && [ "${U:-0}" -ge 3 ] && ok "F. counted: mget_unanswered $U" || bad "F. mget_unanswered: $U"
+	i=0; R=""
+	while [ $i -lt 30 ]; do
+		R=$(python3 "$DRV" nmget 16911 sk 60 0)
+		[ "$(val "$R" found)" = 60 ] && break
+		sleep 0.2; i=$((i + 1))
+	done
+	[ "$(val "$R" found)" = 60 ] && [ "$(val "$R" bad)" = 0 ] &&
+		ok "F. node 3 answering again: all 60 found" || bad "F. after node 3 came back: $R"
 else
 	bad "shard: the fleet did not start"
 fi
@@ -239,7 +253,8 @@ stop_arm 1
 
 # ---- store ---------------------------------------------------------------
 if fleet 2 "mode = store
-max_pending = 64" "pull = 1"; then
+max_pending = 64
+negative_ms = 60000" "pull = 1"; then
 	S=$(( $(python3 "$DRV" fill 16921 st 0 10) + $(python3 "$DRV" fill 16922 st 10 20) + $(python3 "$DRV" fill 16923 st 20 30) ))
 	E1=$(python3 "$DRV" ent 16921)
 	[ "$S" = 30 ] && [ "$E1" = 10 ] && ok "store: 10 written through each node, node 1 holds its own $E1" ||
@@ -253,6 +268,30 @@ max_pending = 64" "pull = 1"; then
 	[ "$(val "$R2" found)" = 30 ] && [ "$F2" = "$F1" ] &&
 		ok "store: asked again, all 30 answered from node 1's copies - nobody asked (mget_fanout stays $F1)" ||
 		bad "store: the second mget: $R2, mget_fanout $F1 -> $F2"
+	# S536: node 3 frozen - its keys are nil beside node 2's values, and that miss is not
+	# cached (negative_ms is 60 s here): once node 3 answers again the same mget reads them
+	S2=$(( $(python3 "$DRV" fill 16922 su 0 5) + $(python3 "$DRV" fill 16923 su 5 10) ))
+	kill -STOP "$PID23"
+	RR=$(python3 "$DRV" rmget 16921 su 10 0)
+	RN=$(python3 "$DRV" nmget 16921 su 10 0)
+	kill -CONT "$PID23"
+	[ "$S2" = 10 ] && [ "$(val "$RR" found)" = 5 ] && [ "$(val "$RR" nil)" = 5 ] && [ "$(val "$RR" bad)" = 0 ] &&
+		[ "$(val "$RR" ms)" -lt $((PT * 2)) ] &&
+		ok "store, node 3 frozen: RESP MGET gives node 2's 5 values and 5 nils, not -TRYAGAIN ($(val "$RR" ms) ms)" ||
+		bad "store, node 3 frozen: stored $S2, RESP MGET $RR"
+	[ "$(val "$RN" found)" = 5 ] && [ "$(val "$RN" absent)" = 5 ] && [ "$(val "$RN" unanswered)" = 0 ] &&
+		[ "$(val "$RN" ms)" -lt "$PT" ] &&
+		ok "store, node 3 known silent: native mget 5 found, 5 nil, none flagged, at once ($(val "$RN" ms) ms)" ||
+		bad "store, node 3 known silent: native mget $RN"
+	i=0; R=""
+	while [ $i -lt 30 ]; do
+		R=$(python3 "$DRV" rmget 16921 su 10 0)
+		[ "$(val "$R" found)" = 10 ] && break
+		sleep 0.2; i=$((i + 1))
+	done
+	[ "$(val "$R" found)" = 10 ] && [ "$(val "$R" bad)" = 0 ] &&
+		ok "store, node 3 answering again: all 10 read - its nils were not cached" ||
+		bad "store, after node 3 came back (negative_ms 60 s): $R - the unconfirmed misses were cached"
 	kill -STOP "$PID22" "$PID23"
 	R=$(python3 "$DRV" rmget 16921 st 0 60 sg)
 	R2=$(python3 "$DRV" rmget 16921 st 0 40 sh)
@@ -260,9 +299,9 @@ max_pending = 64" "pull = 1"; then
 	case "$R" in "err=-TRYAGAIN mget: the cluster's pending table is busy - retry, or split the mget "*)
 		ok "store: 60 lookups, 64 pending slots, peers frozen: refused -TRYAGAIN, a quarter kept for everything else ($(val "$R" ms) ms)";;
 		*) bad "store: the pending-slot guard: $R";; esac
-	case "$R2" in "err=-TRYAGAIN mget: 40 key(s) not answered "*)
-		ok "store: 40 lookups fit beside the reserve: taken, and unanswered by the frozen peers";;
-		*) bad "store: 40 lookups with the peers frozen: $R2";; esac
+	[ "$(val "$R2" found)" = 0 ] && [ "$(val "$R2" nil)" = 40 ] && [ "$(val "$R2" bad)" = 0 ] &&
+		ok "store: 40 lookups fit beside the reserve: taken, and 40 nils with the peers frozen, not -TRYAGAIN" ||
+		bad "store: 40 lookups with the peers frozen: $R2"
 else
 	bad "store: the fleet did not start"
 fi
@@ -278,6 +317,19 @@ if fleet 3 "mode = proxy"; then
 		ok "proxy: node 1 holds $E1 of 30; through it all 30 found, 2 absent" ||
 		bad "proxy: stored $S, node 1 holds $E1, mget $R"
 	[ "$(val "$R2" found)" = 30 ] && ok "proxy: again, the locator steering: all 30 found" || bad "proxy: the second mget: $R2"
+	# S536: the holder the locator names is the only one - frozen, the mget fails naming it
+	E3=$(python3 "$DRV" ent 16933)
+	N3=$(python3 "$DRV" cstat 16933 node)
+	if [ "${E3:-0}" -gt 0 ]; then
+		kill -STOP "$PID33"
+		R=$(python3 "$DRV" rmget 16931 px 30 0)
+		kill -CONT "$PID33"
+		case "$R" in "err=-CLUSTERDOWN Hash slot not served (owner node $N3 unavailable) "*)
+			ok "proxy, node 3 (holding $E3) frozen: -CLUSTERDOWN naming node $N3";;
+			*) bad "proxy, node 3 frozen: $R (want -CLUSTERDOWN naming node $N3)";; esac
+	else
+		ok "proxy: node 3 holds none of the keys - nothing to freeze"
+	fi
 else
 	bad "proxy: the fleet did not start"
 fi
@@ -292,6 +344,14 @@ replicas = 2" "pull = 1"; then
 	R="$(python3 "$DRV" nmget 16941 sp 40 0) / $(python3 "$DRV" nmget 16942 sp 40 0) / $(python3 "$DRV" nmget 16943 sp 40 0)"
 	[ "$S" = 40 ] && [ "$(echo "$R" | grep -o "found=40 absent=0 unanswered=0 bad=0" | wc -l)" = 3 ] &&
 		ok "spread K=2: held $E, through each node all 40 found" || bad "spread: stored $S, held $E: $R"
+	# S536: node 3 frozen - a key it holds with node 2 is read from node 2: one silent holder is
+	# not all of them
+	kill -STOP "$PID43"
+	R=$(python3 "$DRV" nmget 16941 sp 40 0)
+	kill -CONT "$PID43"
+	[ "$(val "$R" found)" = 40 ] && [ "$(val "$R" unanswered)" = 0 ] && [ "$(val "$R" bad)" = 0 ] &&
+		ok "spread, node 3 frozen: through node 1 all 40 found - its keys from their other holder ($(val "$R" ms) ms)" ||
+		bad "spread, node 3 frozen: $R"
 else
 	bad "spread: the fleet did not start"
 fi
@@ -305,6 +365,14 @@ if fleet 5 "mode = eager" "pull = 1"; then
 	[ "$(val "$R" absent)" = 10 ] && [ "$F1" = $((F0 + 1)) ] &&
 		ok "eager, not settled: 10 keys nobody holds - the node asked (mget_fanout $F0 -> $F1), absent" ||
 		bad "eager: $R, mget_fanout $F0 -> $F1"
+	# S536: node 3 frozen - node 2 says no, node 3 nothing: a miss, not -TRYAGAIN
+	kill -STOP "$PID53"
+	R=$(python3 "$DRV" rmget 16951 eg 0 10 eh)
+	kill -CONT "$PID53"
+	F2=$(python3 "$DRV" cstat 16951 mget_fanout)
+	[ "$(val "$R" nil)" = 10 ] && [ "$F2" = $((F1 + 1)) ] &&
+		ok "eager, not settled, node 3 frozen: the node asked (mget_fanout $F1 -> $F2), 10 nils, not -TRYAGAIN ($(val "$R" ms) ms)" ||
+		bad "eager, node 3 frozen: $R, mget_fanout $F1 -> $F2"
 else
 	bad "eager: the fleet did not start"
 fi

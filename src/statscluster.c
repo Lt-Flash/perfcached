@@ -588,6 +588,51 @@ void stats_tree_cluster(struct pc_tw *out)
 				pc_tw_i64(out, pi[k].ident_ver);
 				pc_tw_key(out, "free_mb");
 				pc_tw_i64(out, pi[k].free_mb);
+				{
+					/* S536: the requests it left unanswered, and until
+					 * when it is not asked (wall ms, 0 = not marked) */
+					unsigned long long pu = 0;
+					long long until = 0, ufor = 0;
+					const char *why = "";
+
+					pc_cluster_peer_silence(pi[k].node, &pu, &until,
+						&ufor, &why);
+					pc_tw_key(out, "pull_unanswered");
+					pc_tw_i64(out, (long long)pu);
+					pc_tw_key(out, "unavailable_until_ms");
+					pc_tw_i64(out, until);
+					/* not asked now (either mark), for how long, why */
+					pc_tw_key(out, "unavailable");
+					pc_tw_bool(out, ufor > 0);
+					pc_tw_key(out, "unavailable_ms");
+					pc_tw_i64(out, ufor);
+					pc_tw_key(out, "unavailable_why");
+					pc_tw_str(out, why);
+					pc_tw_key(out, "state");
+					pc_tw_str(out, pc_node_state_name(pi[k].state));
+				}
+				{
+					/* S537: what this node loses of it over the last 30 s (-1 = too
+					 * few samples), DEGRADED from here since (wall ms, 0 = not),
+					 * the fleet's verdict on it and how many members report it */
+					struct pc_cl_loss_peer lp;
+
+					pc_cluster_peer_loss(pi[k].node, &lp);
+					pc_tw_key(out, "beats_lost_pct");
+					pc_tw_i64(out, lp.beats_pct);
+					pc_tw_key(out, "answers_lost_pct");
+					pc_tw_i64(out, lp.answers_pct);
+					pc_tw_key(out, "degraded");
+					pc_tw_bool(out, lp.pair);
+					pc_tw_key(out, "degraded_since");
+					pc_tw_i64(out, lp.pair_since_wall_ms);
+					pc_tw_key(out, "degraded_verdict");
+					pc_tw_bool(out, lp.verdict);
+					pc_tw_key(out, "degraded_verdict_since");
+					pc_tw_i64(out, lp.verdict_since_wall_ms);
+					pc_tw_key(out, "lossy_reported_by");
+					pc_tw_i64(out, lp.reported_by);
+				}
 				pc_tw_end(out);
 			}
 			pc_tw_end(out);
@@ -598,6 +643,59 @@ void stats_tree_cluster(struct pc_tw *out)
 		pc_tw_ctr(out, "cluster.pull_hits", "pull_hits", (unsigned long long)(cs.pull_hits));
 		pc_tw_ctr(out, "cluster.pull_misses", "pull_misses", (unsigned long long)(cs.pull_misses));
 		pc_tw_ctr(out, "cluster.pull_timeouts", "pull_timeouts", (unsigned long long)(cs.pull_timeouts));
+		pc_tw_ctr(out, "cluster.pull_unanswered", "pull_unanswered", cs.pull_unanswered);
+		pc_tw_ctr(out, "cluster.unavailable_fail_fast", "unavailable_fail_fast",
+			cs.unavailable_fail_fast);
+		pc_tw_key(out, "state_told_now");
+		pc_tw_i64(out, (long long)cs.state_told_now);
+		{
+			/* S537: the fleet's verdict as this node takes it */
+			struct pc_cl_degraded dg;
+			int j;
+
+			pc_cluster_degraded(&dg);
+			pc_tw_key(out, "degraded");
+			pc_tw_map(out);
+			pc_tw_key(out, "self");
+			pc_tw_bool(out, dg.self);
+			pc_tw_key(out, "self_since");
+			pc_tw_i64(out, dg.self_since_wall_ms);
+			pc_tw_key(out, "self_reported_by");
+			pc_tw_i64(out, dg.self_reported_by);
+			pc_tw_key(out, "nodes");
+			pc_tw_arr(out);
+			for (j = 0; j < dg.ndeg; j++)
+				pc_tw_i64(out, dg.deg[j]);
+			pc_tw_end(out);
+			pc_tw_key(out, "network_lossy");
+			pc_tw_bool(out, dg.network);
+			pc_tw_key(out, "lossy_paths");
+			pc_tw_arr(out);
+			for (j = 0; j < dg.npath; j++) {
+				char pb[48];
+
+				snprintf(pb, sizeof pb, "%d<->%d", dg.path_a[j], dg.path_b[j]);
+				pc_tw_str(out, pb);
+			}
+			pc_tw_end(out);
+			pc_tw_key(out, "no_healthy_standby");
+			pc_tw_bool(out, dg.no_healthy_standby);
+			pc_tw_key(out, "handovers");
+			pc_tw_i64(out, (long long)dg.handovers);
+			pc_tw_key(out, "pair_entered");
+			pc_tw_i64(out, (long long)dg.entered);
+			pc_tw_key(out, "pair_left");
+			pc_tw_i64(out, (long long)dg.left);
+			pc_tw_key(out, "reports");
+			pc_tw_i64(out, (long long)dg.reports);
+			pc_tw_key(out, "enter_pct");
+			pc_tw_i64(out, dg.enter_pct);
+			pc_tw_key(out, "leave_pct");
+			pc_tw_i64(out, dg.leave_pct);
+			pc_tw_key(out, "timeout_ms");
+			pc_tw_i64(out, dg.timeout_ms);
+			pc_tw_end(out);
+		}
 		pc_tw_ctr(out, "cluster.pull_served", "pull_served", (unsigned long long)(cs.pull_served));
 		pc_tw_ctr(out, "cluster.pull_fetching", "pull_fetching", (unsigned long long)(cs.pull_fetching));
 		pc_tw_ctr(out, "cluster.pull_fetched", "pull_fetched", (unsigned long long)(cs.pull_fetched));

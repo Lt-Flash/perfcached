@@ -229,6 +229,13 @@ static int probe_busy(void)
 	return pc_cluster_last_fail() == PC_CLFAIL_BUSY;
 }
 
+/* the last begin refused its target as one that may not be asked (S536) */
+static int owner_unavailable(void)
+{
+	return pc_cluster_last_fail() == PC_CLFAIL_NOTREADY ||
+		pc_cluster_last_fail() == PC_CLFAIL_UNAVAIL;
+}
+
 /* defined beside serving_denied(), where the two gates are explained */
 int writes_denied(void);
 /* each data-verb core is a hot-key sample point (store.c keeps 1 in pc_store_hot_rate()); a SET
@@ -250,10 +257,15 @@ int op_get_miss(pcache_htable_t *ht, str *k, unsigned int *park)
 				(size_t)k->len);
 			unsigned int req = 0;
 
-			if (owner)
+			if (owner) {
 				req = pc_pull_begin_at(cn, strlen(cn), k->s,
 					(size_t)k->len, owner);
-			else if (pc_shard_grace())
+				/* an owner that may not be asked (not serving, or
+				 * silent a moment ago): the read fails at once, S536 */
+				if (!req && owner_unavailable())
+					req = pc_unavail_begin(PC_DONE_PULL,
+						pc_cluster_last_unavail());
+			} else if (pc_shard_grace())
 				req = pc_pull_begin(cn, strlen(cn), k->s,
 					(size_t)k->len);
 			if (req) {
@@ -279,18 +291,20 @@ int op_get_miss(pcache_htable_t *ht, str *k, unsigned int *park)
 			const char *cn = col_name_of(ht);
 
 			if (!pc_neg_hit(cn, strlen(cn), k->s, (size_t)k->len)) {
-				int h = pc_spread_pick_peer(
-					pc_key_slot(k->s, (size_t)k->len), kk);
+				unsigned slot = pc_key_slot(k->s, (size_t)k->len);
+				int h = pc_spread_pick_peer(slot, kk);
+				unsigned int req = 0;
 
-				if (h) {
-					unsigned int req = pc_pull_begin_at(cn,
-						strlen(cn), k->s,
+				if (h)
+					req = pc_pull_begin_at(cn, strlen(cn), k->s,
 						(size_t)k->len, h);
-
-					if (req) {
-						*park = req;
-						return PC_OP_PARKED;
-					}
+				/* no holder may be asked, but one is live: it fails at once
+				 * rather than a broadcast non-holders all answer no to */
+				else if ((h = pc_spread_pick_unavail(slot, kk)) != 0)
+					req = pc_unavail_begin(PC_DONE_PULL, h);
+				if (req) {
+					*park = req;
+					return PC_OP_PARKED;
 				}
 			}
 		}
@@ -309,6 +323,17 @@ int op_get_miss(pcache_htable_t *ht, str *k, unsigned int *park)
 			if (holder)
 				req = pc_pull_begin_at(cn, strlen(cn), k->s,
 					(size_t)k->len, holder);
+			/* S536: a remembered proxy holder that is not serving is no holder (forget it,
+			 * ask the fleet); one silent a moment ago fails the read at once.  Eager's
+			 * doubted peer is only a first guess: the fleet is asked */
+			if (holder && !req && pc_store_proxy_enabled(ht)) {
+				if (pc_cluster_last_fail() == PC_CLFAIL_NOTREADY)
+					pc_loc_clear(cn, strlen(cn), k->s,
+						(size_t)k->len);
+				else if (pc_cluster_last_fail() == PC_CLFAIL_UNAVAIL)
+					req = pc_unavail_begin(PC_DONE_PULL,
+						pc_cluster_last_unavail());
+			}
 			if (!req)
 				req = pc_pull_begin(cn, strlen(cn), k->s,
 					(size_t)k->len);
@@ -634,6 +659,17 @@ int op_del(pcache_htable_t *ht, str *k, unsigned int *park)
 				h = pc_spread_pick_peer_except(kslot,
 					pc_cluster_replicas(), h);
 			}
+			/* no holder may be asked but one is live (S536): the delete fails at
+			 * once naming it - "absent" would leave its copy undeleted, unsaid */
+			if (!tries && (h = pc_spread_pick_unavail(kslot,
+			        pc_cluster_replicas())) != 0) {
+				unsigned int req = pc_unavail_begin(PC_DONE_FWD_DEL, h);
+
+				if (req) {
+					*park = req;
+					return PC_OP_PARKED;
+				}
+			}
 			return tries ? fwd_fail_code() : PC_OP_ABSENT;
 		}
 		if (pc_store_pull_enabled(ht) &&
@@ -720,13 +756,22 @@ int op_expire(pcache_htable_t *ht, str *k, long long ttl,
 		return PC_OP_ABSENT;
 	} else if (pc_cluster_replicas() && pc_cluster_enabled() &&
 	        pcache_ht_probe(ht, k, NULL, NULL, NULL) != 0) {
-		int h = pc_spread_pick_peer(pc_key_slot(k->s, (size_t)k->len),
-			pc_cluster_replicas());
+		unsigned kslot = pc_key_slot(k->s, (size_t)k->len);
+		int h = pc_spread_pick_peer(kslot, pc_cluster_replicas());
 
 		cn = col_name_of(ht);
 		if (h) {
 			unsigned int req = pc_fwd_begin(h, 3, cn, strlen(cn),
 				k->s, (size_t)k->len, NULL, 0, ttl_rel, 0);
+
+			if (req) {
+				*park = req;
+				return PC_OP_PARKED;
+			}
+		} else if ((h = pc_spread_pick_unavail(kslot,
+		        pc_cluster_replicas())) != 0) {
+			/* as the delete: a holder known silent fails it at once (S536) */
+			unsigned int req = pc_unavail_begin(PC_DONE_FWD_TOUCH, h);
 
 			if (req) {
 				*park = req;

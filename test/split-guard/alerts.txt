@@ -2,8 +2,13 @@
 2	cluster.acks_stuck
 2	cluster.admission_stuck
 2	cluster.autoscale
+2	cluster.network_lossy
+2	cluster.no_healthy_standby
+2	cluster.path_lossy
 2	cluster.peer_absent
+2	cluster.peer_degraded
 2	cluster.peer_refused
+2	cluster.peer_silent
 2	cluster.term_unpersisted
 2	cluster.tombstones
 2	fleet.majority

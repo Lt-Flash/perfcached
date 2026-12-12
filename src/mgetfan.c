@@ -1,7 +1,10 @@
 /* SPDX-License-Identifier: GPL-2.0-or-later
  * Copyright (c) 2026 Yury Kirsanov - see COPYING */
-/* mgetfan.c - an mget waiting on several remote lookups at once (mgetfan.h).  A lookup that did
- * not answer is unanswered, never a miss: no negative cache, no "absent" unheard from the fleet. */
+/* mgetfan.c - an mget waiting on several remote lookups at once (mgetfan.h).  A key no READY node
+ * answered is read as a single GET reads it (S536 rule 3, the operator 12-12: "mget per mode: nil
+ * for eager/store, unavailable for shard"): under eager and store a miss that is never cached;
+ * under shard, proxy and spread, where only the silent node can hold it, the whole mget fails
+ * "owner unavailable (node N)" - at once, the other lookups dropped. */
 #include <stdlib.h>
 #include <string.h>
 
@@ -13,6 +16,8 @@
 #include "ptree.h"
 #include "json.h"
 #include "respout.h"
+#include "upstream.h"                  /* pc_upstream_pull_lost */
+#include "pc_slot.h"                   /* pc_key_slot: a spread key's next holder */
 #include "compat/timer.h"
 
 /* a retry needs at least this long before the deadline to be worth it */
@@ -26,7 +31,7 @@ struct mref {                          /* a key of an mget: (mget, index) */
 struct mkey {
 	uint32_t req;                      /* the pull it waits on */
 	unsigned char st;                  /* PC_MK_* */
-	unsigned char retried;             /* asked everyone once already */
+	unsigned char retried;             /* asked again: everyone once, or the next spread holder */
 	int target;                        /* a unicast pull's node, 0: all */
 	char *key;                         /* copied while it waits */
 	size_t klen;
@@ -43,6 +48,8 @@ struct pc_mget {
 	char col[256];
 	size_t collen;
 	unsigned int n, waiting, unanswered;
+	unsigned int unconfirmed;          /* eager/store misses a silent node left unconfirmed */
+	int unav, unav_node;               /* shard/proxy/spread: a silent owner fails it, named */
 	int count;                         /* pc_mget_set_count */
 	int over;                          /* past PC_MGET_MAX_BYTES */
 	size_t bytes;                      /* the hits' value bytes */
@@ -250,7 +257,7 @@ void pc_mget_tree(const struct pc_mget *m, struct pc_tw *w)
 			pc_tw_bulk(w, k->val, (size_t)k->vlen);
 			pc_tw_key(w, "ttl");
 			pc_tw_i64(w, !k->exp ? -1 : ttl > 0 ? ttl : 0);
-		} else if (k->st == PC_MK_UNANSWERED) {
+		} else if (k->st == PC_MK_UNANSWERED || k->st == PC_MK_UNAVAIL) {
 			pc_tw_key(w, "unanswered");
 			pc_tw_bool(w, 1);
 		}
@@ -268,9 +275,17 @@ void pc_mget_resp(const struct pc_mget *m, struct pc_jw *w)
 		w->overflow = 1;
 		return;
 	}
+	if (m->unav) {
+		/* a single GET's words for a key only a silent node can hold: Redis's for a slot no
+		 * working node serves, so cluster clients treat it as they already do */
+		pc_jw_lit(w, "-CLUSTERDOWN Hash slot not served (owner node ");
+		pc_jw_i64(w, (long long)m->unav_node);
+		pc_jw_lit(w, " unavailable)\r\n");
+		return;
+	}
 	if (m->unanswered) {
-		/* all or nothing: never values beside nils for keys it could
-		 * not reach - a nil would read as "absent" */
+		/* left only for a key its owner's upstream fetch lost (and out of memory): all or
+		 * nothing, never values beside nils for keys it could not read */
 		pc_jw_lit(w, m->count ? "-TRYAGAIN exists: " :
 			"-TRYAGAIN mget: ");
 		pc_jw_i64(w, (long long)m->unanswered);
@@ -375,6 +390,12 @@ const char *pc_mget_id(const struct pc_mget *m)
 	return m->id;
 }
 
+int pc_mget_unavail(const struct pc_mget *m, int *node)
+{
+	*node = m->unav_node;
+	return m->unav;
+}
+
 void pc_mget_drop_conn(void *conn)
 {
 	struct pc_mget *m = live, *nx;
@@ -392,6 +413,51 @@ static void unanswered(struct pc_mget *m, struct mkey *k)
 {
 	k->st = PC_MK_UNANSWERED;
 	m->unanswered++;
+}
+
+/* S536: a collection whose key has ONE possible holder (shard's owner, proxy's holder) or K
+ * (spread) - a lookup nobody there answered cannot be a miss, as pulldone.c's single GET reads it */
+static int single_holder(pcache_htable_t *ht)
+{
+	return pc_cluster_replicas() || (ht && (pc_store_shard_enabled(ht) ||
+		pc_store_proxy_enabled(ht)));
+}
+
+/* the key's only possible holder @node did not answer: the whole mget fails with its name; the
+ * first such node is the one named */
+static void owner_unavailable(struct pc_mget *m, struct mkey *k, int node)
+{
+	k->st = PC_MK_UNAVAIL;
+	if (!m->unav) {
+		m->unav = 1;
+		m->unav_node = node;
+	}
+}
+
+/* spread: K nodes hold the key, so a silent one is not all of them - ask the best holder not yet
+ * asked (the silent one is marked by now, so the pick passes it over), up to K - 1 times.  The
+ * retry gets a pull's own timeout, as a GET's does: the mget's deadline is spent by then */
+static int ask_next_holder(struct pc_mget *m, unsigned int i, int silent)
+{
+	struct mkey *k = &m->k[i];
+	int kk = pc_cluster_replicas(), h;
+	uint32_t req;
+
+	if (k->retried >= kk - 1)
+		return 0;
+	h = pc_spread_pick_peer(pc_key_slot(k->key, k->klen), kk);
+	if (!h || h == silent || h == k->target)
+		return 0;
+	req = pc_pull_begin_at(m->col, m->collen, k->key, k->klen, h);
+	if (!req)
+		return 0;
+	k->req = req;
+	k->retried++;
+	k->target = h;
+	k->st = PC_MK_WAIT;
+	link_key(m, i);
+	m->waiting++;
+	return 1;
 }
 
 /* ask everyone once more, inside the deadline: 1 when it was asked */
@@ -450,9 +516,27 @@ static void settle(struct pc_mget *m, unsigned int i,
 		k->st = PC_MK_HIT;
 		return;
 	}
-	if (d->timedout) {
-		/* not everyone asked answered by the deadline */
-		unanswered(m, k);
+	if (d->timedout || d->unconfirmed || d->unasked) {
+		/* a node asked did not answer by the deadline, or one silent a moment ago was not
+		 * asked (S536 rule 3).  An owner whose upstream fetch failed says nothing either:
+		 * that key stays unanswered, as a GET answers it with the upstream's error */
+		if (d->timedout && pc_upstream_pull_lost(m->col, m->collen, k->key,
+		        k->klen)) {
+			unanswered(m, k);
+			return;
+		}
+		if (!single_holder(ht)) {
+			/* eager, store: everyone else said no or nothing - a miss, but no negative
+			 * entry and no holder forgotten: the silent node may have it, and says so
+			 * once it answers */
+			k->st = PC_MK_ABSENT;
+			m->unconfirmed++;
+			return;
+		}
+		if (pc_cluster_replicas() && !d->unasked &&
+		    ask_next_holder(m, i, d->unavail_node))
+			return;
+		owner_unavailable(m, k, d->unavail_node ? d->unavail_node : k->target);
 		return;
 	}
 	if (ht && pc_store_shard_enabled(ht)) {
@@ -491,8 +575,9 @@ int pc_mget_pull_done(const struct pc_pull_done *d, struct pc_mget **done)
 	m->k[r.i].req = 0;
 	m->waiting--;
 	settle(m, r.i, d);
-	if (!m->waiting) {
-		if (m->unanswered)
+	/* a silent owner fails the whole mget at once: what it still waits on is dropped with it */
+	if (!m->waiting || m->unav) {
+		if (m->unanswered || m->unconfirmed || m->unav)
 			__atomic_add_fetch(&n_unanswered, 1, __ATOMIC_RELAXED);
 		*done = m;
 	}

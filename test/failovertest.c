@@ -591,9 +591,11 @@ member:
 
 			snprintf(key, sizeof key, "mk%03d", k);
 			/* a key whose one owner was just killed is refused until that owner
-			 * serves again: retried 3 s at most; anything else is the handle failing */
+			 * serves again - or, as that owner is silent, unavailable (S536): retried 3 s
+			 * at most; anything else is the handle failing */
 			for (t = 0; (rc = perfd_set(p, "c", key, "v", 1, 0)) != 0 &&
-			        perfd_error_kind(p) == PERFD_E_REFUSED &&
+			        (perfd_error_kind(p) == PERFD_E_REFUSED ||
+			         perfd_error_kind(p) == PERFD_E_UNAVAILABLE) &&
 			        own[k] == bp && t < 30; t++) {
 				if (!t)
 					refused++;

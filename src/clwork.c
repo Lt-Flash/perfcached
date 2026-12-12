@@ -212,19 +212,24 @@ int pc_spread_pick_peer(unsigned slot, int k)
 	return pc_spread_pick_peer_except(slot, k, 0);
 }
 
-/* the best-ranked live holder other than @except (0 = none) - the next one to try when a
- * forward to the best could not even be sent */
-int pc_spread_pick_peer_except(unsigned slot, int k, int except)
+/* the best-ranked holder other than @except (0 = none) that may be asked (S536: live, serving,
+ * not marked) - or, @unavail, the best-ranked live one that may NOT be: a holder the read must
+ * fail on rather than wait for */
+static int spread_pick(unsigned slot, int k, int except, int unavail)
 {
 	uint64_t kh = slot, best = 0, h;
 	long long now = cl_now_ms();
 	struct clpeers *pt = cl_peers();
-	int i, pick = 0;
+	int i, pick = 0, pick_deg = 0;
 
 	if (!cl_enabled() || k <= 0)
 		return 0;
 	for (i = 0; i < pt->n_peers; i++) {
-		if (!clpeers_usable(&pt->peers[i], now))
+		int deg;
+
+		if (unavail ? !clpeers_usable(&pt->peers[i], now) ||
+		        clpeers_askable(&pt->peers[i], now)
+		    : !clpeers_askable(&pt->peers[i], now))
 			continue;
 		if (except && pt->peers[i].node == except)
 			continue;
@@ -232,12 +237,28 @@ int pc_spread_pick_peer_except(unsigned slot, int k, int except)
 			continue;
 		h = pc_hrw_mix(kh, pt->peers[i].addr.in4.sin_addr.s_addr,
 			pt->peers[i].addr.in4.sin_port);
-		if (!pick || h > best) {
+		/* S537: a holder DEGRADED from here is picked only when no healthy co-holder is - the
+		 * ranking still decides among the healthy ones, so askers converge */
+		deg = !unavail && clpeers_pair_degraded(&pt->peers[i]);
+		if (!pick || (pick_deg && !deg) || (deg == pick_deg && h > best)) {
 			best = h;
 			pick = pt->peers[i].node;
+			pick_deg = deg;
 		}
 	}
 	return pick;
+}
+
+/* the best-ranked askable holder other than @except (0 = none) - the next one to try when a
+ * forward to the best could not even be sent */
+int pc_spread_pick_peer_except(unsigned slot, int k, int except)
+{
+	return spread_pick(slot, k, except, 0);
+}
+
+int pc_spread_pick_unavail(unsigned slot, int k)
+{
+	return spread_pick(slot, k, 0, 1);
 }
 
 /* keeping a surplus beats deleting the last copy we can prove exists: reclaim comes later */
@@ -337,8 +358,9 @@ int pc_place(void)
 	static unsigned int rr;
 	struct clpeers *pt = cl_peers();
 
+	/* a new key goes only to a node that answers what it is sent (S536) */
 	for (i = 0; i < pt->n_peers; i++)
-		if (clpeers_usable(&pt->peers[i], cl_now_ms()))
+		if (clpeers_askable(&pt->peers[i], cl_now_ms()))
 			cand[n++] = &pt->peers[i];
 	if (!n) {
 		cl_px_placed_local();
@@ -366,6 +388,111 @@ static __thread uint32_t fwd_target_req;   /* read by pc_fwd_target_of */
 static __thread int fwd_target_node;
 static __thread unsigned int fwd_target_ttl;
 
+/* ---- S536: a request goes only to a peer that may be asked, and fails at once otherwise ---- */
+
+static __thread int unav_node;             /* read by pc_cluster_last_unavail */
+
+int pc_cluster_last_unavail(void)
+{
+	return unav_node;
+}
+
+/* may @p be sent a request now: PC_CLFAIL_NONE, ROUTE (no such live peer), or NOTREADY /
+ * UNAVAIL with unav_node set - live, but in no serving state, or marked silent */
+static int target_check(const struct peer *p, long long now)
+{
+	if (!p)
+		return PC_CLFAIL_ROUTE;
+	if (clpeers_askable(p, now))
+		return PC_CLFAIL_NONE;
+	unav_node = p->node;
+	return clpeers_state_serves(p->nstate) ? PC_CLFAIL_UNAVAIL
+		: PC_CLFAIL_NOTREADY;
+}
+
+/* parked and completed together: the slot gives the request its handle and is gone again, and
+ * the completion - timed out, never sent - reaches this worker's queue on its next drain */
+static uint32_t unavail_req(int kind, int jop, int node)
+{
+	struct pending *slot = NULL;
+	struct pc_pull_done d;
+	uint32_t req = cl_pend_alloc(kind, 1, 0, &slot);
+
+	if (!req)
+		return 0;
+	cl_pend_release(slot);
+	memset(&d, 0, sizeof d);
+	d.req = req;
+	d.kind = kind;
+	d.jop = jop;
+	d.ok = kind == PC_DONE_JSON ? 2 : 0;
+	d.timedout = 1;
+	d.unasked = 1;
+	d.unavail_node = node;
+	clpend_cq_post_d(cl_pend(), pc_worker_id(), &d);
+	cl_st_unavail_fast();
+	return req;
+}
+
+uint32_t pc_unavail_begin(int kind, int node)
+{
+	return unavail_req(kind, 0, node);
+}
+
+/* the one node a unicast request goes to, as asked: no answer from it by the deadline reads
+ * as its silence (clpend_expire_cb) */
+static void asked_one(struct pending *slot, uint32_t req, int node)
+{
+	uint64_t a[CLPEND_NODE_WORDS];
+
+	memset(a, 0, sizeof a);
+	if (node > 0 && node < CLPEND_NODE_WORDS * 64)
+		a[node >> 6] |= 1ull << (node & 63);
+	clpend_asked(cl_pend(), slot, req, a, 0);
+}
+
+/* the askable peers, as bits, and the lowest serving node skipped only for its mark; @deg (NULL =
+ * not wanted) the askable ones DEGRADED from this node (S537), counted in *@ndeg */
+static int askable_set_deg(uint64_t *bits, int *skipped, long long now, uint64_t *deg,
+		int *ndeg)
+{
+	struct clpeers *pt = cl_peers();
+	int i, n = 0;
+
+	memset(bits, 0, CLPEND_NODE_WORDS * sizeof *bits);
+	if (deg) {
+		memset(deg, 0, CLPEND_NODE_WORDS * sizeof *deg);
+		*ndeg = 0;
+	}
+	*skipped = 0;
+	for (i = 0; i < pt->n_peers; i++) {
+		const struct peer *p = &pt->peers[i];
+		int node = __atomic_load_n(&p->node, __ATOMIC_ACQUIRE);
+
+		if (!clpeers_live(p, now) || !clpeers_state_serves(p->nstate))
+			continue;
+		if (clpeers_unavailable(p, now)) {
+			if (!*skipped || node < *skipped)
+				*skipped = node;
+			continue;
+		}
+		n++;
+		if (node > 0 && node < CLPEND_NODE_WORDS * 64) {
+			bits[node >> 6] |= 1ull << (node & 63);
+			if (deg && clpeers_pair_degraded(p)) {
+				deg[node >> 6] |= 1ull << (node & 63);
+				(*ndeg)++;
+			}
+		}
+	}
+	return n;
+}
+
+static int askable_set(uint64_t *bits, int *skipped, long long now)
+{
+	return askable_set_deg(bits, skipped, now, NULL, NULL);
+}
+
 uint32_t pc_pull_begin_at(const char *col, size_t collen, const char *key,
 		size_t klen, int holder_node)
 {
@@ -374,6 +501,7 @@ uint32_t pc_pull_begin_at(const char *col, size_t collen, const char *key,
 	struct peer *pr = clpeers_by_id_live(cl_peers(), holder_node, cl_now_ms());
 	uint32_t req;
 	size_t n;
+	int why;
 
 	cl_set_fail(PC_CLFAIL_NONE);
 	if (!cl_enabled() || !pr || collen > 255 || klen > 4096) {
@@ -381,8 +509,17 @@ uint32_t pc_pull_begin_at(const char *col, size_t collen, const char *key,
 		cl_st_fwd_no_route();
 		return 0;
 	}
-	req = cl_pend_alloc(PC_DONE_PULL, 1, pc_upstream_pull_extra_ms(col, collen),
-		&slot);                    /* the owner may be fetching it */
+	/* a holder that may not be asked is not asked: the caller fails the read (shard), forgets
+	 * the holder or asks the fleet (S536 rule 1) */
+	why = target_check(pr, cl_now_ms());
+	if (why) {
+		cl_set_fail(why);
+		return 0;
+	}
+	/* the owner may be fetching it; a holder DEGRADED from here (S537) gets the shorter wait -
+	 * only it can serve the key, and a lost answer should fail fast, not hold a worker */
+	req = cl_pend_alloc(PC_DONE_PULL, 1, pc_upstream_pull_extra_ms(col, collen) -
+		(clpeers_pair_degraded(pr) ? clpeers_degraded_cut_ms : 0), &slot);
 	if (!req)
 		return 0;
 	{
@@ -391,6 +528,7 @@ uint32_t pc_pull_begin_at(const char *col, size_t collen, const char *key,
 		if (!cl_pend_fill(slot, req, &f))
 			return 0;
 	}
+	asked_one(slot, req, holder_node);
 	n = clpull_req_frame(msg, sizeof msg, req, cl_node_id(), col, collen, key, klen);
 	if (clsend_seal(&pr->addr, msg, n) != 0) {
 		cl_pend_release(slot);
@@ -413,8 +551,9 @@ uint32_t pc_pull_begin_kind(const char *col, size_t collen,
 {
 	unsigned char msg[1 + 4 + 2 + 1 + 2 + 256 + 4096];
 	struct pending *slot = NULL;
+	uint64_t bits[CLPEND_NODE_WORDS], degb[CLPEND_NODE_WORDS] = { 0 };
 	uint32_t req;
-	int up = 0;
+	int up = 0, skipped = 0, ask = kind == PC_DONE_PULL, sent, ndeg = 0, cut = 0;
 	size_t n;
 
 	cl_set_fail(PC_CLFAIL_NONE);
@@ -423,11 +562,26 @@ uint32_t pc_pull_begin_kind(const char *col, size_t collen,
 		cl_st_fwd_no_route();
 		return 0;
 	}
-	up = clpeers_count_live(cl_peers(), cl_now_ms());
-	if (!up)
+	/* a client's miss asks only who may answer it (S536 rule 1); the reconcile probe is this
+	 * node's own catch-up and keeps asking every live peer, a late answer read as no verdict */
+	up = ask ? askable_set_deg(bits, &skipped, cl_now_ms(), degb, &ndeg)
+		: clpeers_count_live(cl_peers(), cl_now_ms());
+	if (!up) {
+		/* nobody to ask, but a node silent a moment ago may hold it: a miss nobody
+		 * confirmed, completed at once, never a wait */
+		if (ask && skipped)
+			return unavail_req(PC_DONE_PULL, 0, skipped);
 		return 0;
+	}
 
-	req = cl_pend_alloc(kind, up, 0, &slot);
+	/* S537 rule 6: a peer DEGRADED from here is asked but not waited for - the miss is the
+	 * healthy peers' to decide (unconfirmed while it has not said no).  With nobody healthy
+	 * the degraded ones are waited for, with the shorter wait */
+	if (ndeg && ndeg == up) {
+		cut = clpeers_degraded_cut_ms;
+		ndeg = 0;                      /* all of them waited for */
+	}
+	req = cl_pend_alloc(kind, up - ndeg, -cut, &slot);
 	if (!req)
 		return 0;                      /* saturated: answer local miss */
 	{
@@ -436,9 +590,22 @@ uint32_t pc_pull_begin_kind(const char *col, size_t collen,
 		if (!cl_pend_fill(slot, req, &f))
 			return 0;
 	}
+	if (ask)
+		clpend_asked(cl_pend(), slot, req, bits, skipped);
+	if (ndeg)
+		clpend_nowait(cl_pend(), slot, req, degb);
 
 	n = clpull_req_frame(msg, sizeof msg, req, cl_node_id(), col, collen, key, klen);
-	if (!cl_pend_sent(slot, req, up, clsend_live(cl_peers(), msg, n, cl_now_ms()))) {
+	if (ask) {
+		uint64_t got[CLPEND_NODE_WORDS];
+		int sk;
+
+		memset(got, 0, sizeof got);
+		sent = clsend_askable(cl_peers(), msg, n, cl_now_ms(), got, &sk);
+	} else {
+		sent = clsend_live(cl_peers(), msg, n, cl_now_ms());
+	}
+	if (!cl_pend_sent(slot, req, up, sent)) {
 		cl_set_fail(PC_CLFAIL_SEND);
 		cl_st_fwd_send_fail();
 		return 0;
@@ -475,12 +642,17 @@ uint32_t pc_fwd_begin(int node, int op, const char *col, size_t collen,
 		cl_st_fwd_no_route();
 		return 0;
 	}
+	/* the owner or holder may not be asked: nothing is sent, and the request fails at once
+	 * with "owner unavailable (node N)" - never a wait for a node known silent (S536) */
+	if (target_check(pr, cl_now_ms()))
+		return unavail_req(kind, 0, node);
 	/* forwards get deadline headroom over pulls (a late answer beats a false failure while the
 	 * holder stores anyway), plus the master fetch of a through collection's owner */
 	req = cl_pend_alloc(kind, 1, 700 + pc_upstream_pull_extra_ms(col, collen),
 		&slot);
 	if (!req)
 		return 0;
+	asked_one(slot, req, node);
 	n = clfwd_op_frame(msg, req, cl_node_id(), op, ttl_rel, delta, col,
 		collen, key, klen, val, vlen);
 	if (clsend_seal(&pr->addr, msg, n) != 0) {
@@ -517,7 +689,7 @@ uint32_t pc_probe_fwd_begin(int op, const char *col, size_t collen,
 	struct pending *slot = NULL;
 	char *stash = NULL, *klong = NULL;
 	uint32_t req;
-	int up;
+	int up, sent;
 	size_t n;
 
 	cl_set_fail(PC_CLFAIL_NONE);           /* BUSY only when the table refuses the slot */
@@ -525,7 +697,18 @@ uint32_t pc_probe_fwd_begin(int op, const char *col, size_t collen,
 	if (!cl_enabled() || collen >= sizeof slot->col || klen > CLPEND_KEY_MAX ||
 	        vlen > PC_MAX_FWD_VAL)
 		return 0;
-	up = clpeers_count_live(cl_peers(), cl_now_ms());
+	{
+		uint64_t bits[CLPEND_NODE_WORDS];
+		int skipped;
+
+		/* asked: who may answer (S536).  A node skipped for its mark may hold the key, so
+		 * with nobody else to ask the write is refused for a retry, never placed here */
+		up = askable_set(bits, &skipped, cl_now_ms());
+		if (!up && skipped) {
+			cl_set_fail(PC_CLFAIL_BUSY);
+			return 0;
+		}
+	}
 	if (!up)
 		return 0;
 	if (vlen) {
@@ -563,9 +746,18 @@ uint32_t pc_probe_fwd_begin(int op, const char *col, size_t collen,
 			return 0;
 		}
 	}
+	{
+		uint64_t bits[CLPEND_NODE_WORDS], got[CLPEND_NODE_WORDS];
+		int skipped, sk;
 
-	n = clpull_req_frame(msg, sizeof msg, req, cl_node_id(), col, collen, key, klen);
-	if (!cl_pend_sent(slot, req, up, clsend_live(cl_peers(), msg, n, cl_now_ms()))) {
+		(void)askable_set(bits, &skipped, cl_now_ms());
+		clpend_asked(cl_pend(), slot, req, bits, skipped);
+		n = clpull_req_frame(msg, sizeof msg, req, cl_node_id(), col, collen,
+			key, klen);
+		memset(got, 0, sizeof got);
+		sent = clsend_askable(cl_peers(), msg, n, cl_now_ms(), got, &sk);
+	}
+	if (!cl_pend_sent(slot, req, up, sent)) {
 		cl_set_fail(PC_CLFAIL_SEND);
 		cl_st_fwd_send_fail();
 		return 0;
@@ -592,6 +784,8 @@ uint32_t pc_fwd_json_begin(int node, int jop, const char *col,
 		cl_set_fail(PC_CLFAIL_ROUTE);
 		return 0;
 	}
+	if (target_check(pr, cl_now_ms()))
+		return unavail_req(PC_DONE_JSON, jop, node);   /* as pc_fwd_begin */
 	req = cl_pend_alloc(PC_DONE_JSON, 1, 700, &slot);
 	if (!req)
 		return 0;
@@ -601,6 +795,7 @@ uint32_t pc_fwd_json_begin(int node, int jop, const char *col,
 		if (!cl_pend_fill(slot, req, &f))
 			return 0;
 	}
+	asked_one(slot, req, node);
 	{
 		struct clfwd_json j = {
 			.req = req, .node = (unsigned int)cl_node_id(),

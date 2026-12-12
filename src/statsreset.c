@@ -203,6 +203,8 @@ void since_cl(struct pc_cl_stats *s)
 	SINCE(pull_hits);
 	SINCE(pull_misses);
 	SINCE(pull_timeouts);
+	SINCE(pull_unanswered);
+	SINCE(unavailable_fail_fast);
 	SINCE(pend_exhausted);
 	SINCE(pend_cq_dropped);
 	SINCE(fwd_no_route);

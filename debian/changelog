@@ -1,3 +1,14 @@
+perfcached (0.7.5.8-1) unstable; urgency=medium
+
+  * 0.7.5.8 (libperfd 0.7.6.5): a node is asked nothing until it is
+    ready and says so at once; a read a peer does not answer is a miss
+    (eager/store, never cached) or "owner unavailable" (shard, proxy,
+    spread), never "cluster busy"; silent peers are marked and skipped;
+    a peer behind a lossy link is measured and marked degraded.
+    Rolls from 0.7.5.x node by node.
+
+ -- Yury Kirsanov <yury@kfi.net.au>  Sat, 12 Dec 2026 15:00:00 +1100
+
 perfcached (0.7.5.7-1) unstable; urgency=medium
 
   * 0.7.5.7 (libperfd 0.7.6.4): /stats cluster.role names the backup;

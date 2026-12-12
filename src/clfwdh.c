@@ -254,9 +254,11 @@ void handle_fwd_ack(const unsigned char *pt, size_t n)
 	}
 	/* only_unanswered: a probe turned forward completes on the holder's ack, so a
 	 * stray second ack must not complete it twice */
-	if (clpend_retire(&C.pd, req, 1, &worker, &kind))
+	if (clpend_retire(&C.pd, req, 1, &worker, &kind)) {
+		cl_answer_heard(C.pd.retired_node);       /* S537: answered in time */
 		post_done_ex(worker, req, kind, 0, ok, newval, 0, 0, NULL, 0, 0,
 			0, 0, 0);
+	}
 }
 
 /* the birth-race loser drops its copy and records the winner */
@@ -408,6 +410,7 @@ void handle_fwd_jack(const unsigned char *pt, size_t n)
 	 * unlike the FWD ack above; see clpend_retire */
 	if (!clpend_retire(&C.pd, req, 0, &worker, &kind))
 		return;
+	cl_answer_heard(C.pd.retired_node);
 	if (kind != PC_DONE_JSON)
 		return;
 	post_done_ex(worker, req, PC_DONE_JSON, st == 0, st, newval, 0, 0,

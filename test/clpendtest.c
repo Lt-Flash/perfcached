@@ -35,6 +35,17 @@ static uint32_t park_rec(long long now, struct pending **out)
 	return clpend_alloc(&P, PC_DONE_RECONCILE, 1, 0, 0, now, TMO, out, &reason);
 }
 
+/* clpend_expire_cb's silent-node callback: the nodes, in the order told */
+static int sil_n;
+static void silent_note(int node, void *ctx)
+{
+	int *v = ctx;
+
+	if (sil_n < 8)
+		v[sil_n] = node;
+	sil_n++;
+}
+
 struct racer { int n; };
 static void *race_alloc(void *arg)
 {
@@ -586,6 +597,178 @@ int main(void)
 				if (d[k].req != (uint32_t)(101 + got))
 					inorder = 0;
 		chk(got == 6 && inorder, "J2 and drain in the order posted");
+	}
+	clpend_fini(&P);
+
+	/* ---- K. S536: who was asked, who answered, who was silent ------------ */
+	clpend_init(&P, CAP);
+	clpend_cq_register(&P, 0, -1);
+	{
+		uint64_t ask[CLPEND_NODE_WORDS];
+		struct clpend_ans_out a;
+		struct pc_pull_done kd[4];
+		int sil[8], ns = 0, k;
+
+		memset(ask, 0, sizeof ask);
+		ask[0] = 1ull << 5 | 1ull << 7;
+		ask[1] = 1ull << (70 - 64);
+		req = park(3, 0, 0, 1000, &sl);
+		clpend_asked(&P, sl, req, ask, 0);
+		chk(clpend_answer(&P, req, 0, 5, 0, 0, 0, &a) == CLPEND_ANS_WAIT,
+			"K1 node 5 says no: still waiting");
+		chk(clpend_answer(&P, req, 0, 5, 0, 0, 0, &a) == CLPEND_ANS_IGNORE,
+			"K1 its duplicate is one answer");
+		sil_n = 0;
+		n = clpend_expire_cb(&P, 1000 + TMO, silent_note, sil);
+		ns = sil_n;
+		chk(n == 1 && ns == 2 && sil[0] == 7 && sil[1] == 70,
+			"K2 at the deadline: the two asked that never answered (7, 70) are named, the one "
+			"that said no (5) is not");
+		k = clpend_cq_drain(&P, 0, kd, 4);
+		chk(k == 1 && kd[0].req == req && kd[0].timedout && !kd[0].found &&
+			kd[0].unavail_node == 7 && !kd[0].unasked,
+			"K3 the timeout completion names the lowest silent node (7)");
+
+		/* a yes is an answer too: the node that answered is not silent */
+		sil_n = 0;
+		req = park(2, 0, 0, 2000, &sl);
+		memset(ask, 0, sizeof ask);
+		ask[0] = 1ull << 5 | 1ull << 7;
+		clpend_asked(&P, sl, req, ask, 0);
+		chk(clpend_answer(&P, req, 1, 5, 9, 0, 0, &a) == CLPEND_ANS_HIT,
+			"K4 node 5 has it: a hit");
+		n = clpend_expire_cb(&P, 2000 + TMO, silent_note, sil);
+		chk(n == 0 && sil_n == 1 && sil[0] == 7 && clpend_cq_drain(&P, 0, kd, 4) == 0,
+			"K4 at the deadline: no timeout (answered), but node 7's silence is still told");
+
+		/* every node asked said no, one serving node was skipped for its mark */
+		sil_n = 0;
+		req = park(1, 0, 0, 3000, &sl);
+		memset(ask, 0, sizeof ask);
+		ask[0] = 1ull << 5;
+		clpend_asked(&P, sl, req, ask, 9);
+		chk(clpend_answer(&P, req, 0, 5, 0, 0, 0, &a) == CLPEND_ANS_MISS &&
+			a.unavail_node == 9,
+			"K5 a miss with node 9 skipped for its mark: unconfirmed, node 9 named");
+		req = park(1, 0, 0, 3000, &sl);
+		clpend_asked(&P, sl, req, ask, 0);
+		chk(clpend_answer(&P, req, 0, 5, 0, 0, 0, &a) == CLPEND_ANS_MISS &&
+			a.unavail_node == 0, "K5 the same miss with nobody skipped: confirmed");
+
+		/* a probe whose fleet-wide no left a node out: the write must not replay */
+		req = park(1, 0, 0, 3000, &sl);
+		{
+			struct clpend_fill f = { .col = "c", .collen = 1, .key = "k", .klen = 1,
+				.probe_op = 1 };
+
+			clpend_fill(&P, sl, req, &f);
+		}
+		clpend_asked(&P, sl, req, ask, 9);
+		chk(clpend_answer(&P, req, 0, 5, 0, 0, 0, &a) == CLPEND_ANS_RESUME &&
+			a.unavail_node == 9, "K6 a probe's no with node 9 skipped: RESUME names node 9 "
+			"(the caller refuses the write)");
+		free(a.stash);
+
+		/* a timed-out request nobody recorded as asked: no node named */
+		sil_n = 0;
+		req = park(1, 0, 0, 4000, &sl);
+		n = clpend_expire_cb(&P, 4000 + TMO, silent_note, sil);
+		k = clpend_cq_drain(&P, 0, kd, 4);
+		chk(n == 1 && sil_n == 0 && k == 1 && kd[0].unavail_node == 0,
+			"K7 a request with no asked set (a reconcile probe): timed out, nobody marked");
+
+		/* a request skipped a marked node and the rest never answered: the silent one first */
+		sil_n = 0;
+		req = park(1, 0, 0, 5000, &sl);
+		memset(ask, 0, sizeof ask);
+		ask[0] = 1ull << 12;
+		clpend_asked(&P, sl, req, ask, 3);
+		n = clpend_expire_cb(&P, 5000 + TMO, silent_note, sil);
+		k = clpend_cq_drain(&P, 0, kd, 4);
+		chk(n == 1 && sil_n == 1 && sil[0] == 12 && k == 1 && kd[0].unavail_node == 12,
+			"K8 silent (12) and skipped (3): the silent node is named, and only it marked");
+		sil_n = 0;
+		req = park(1, 0, 0, 6000, &sl);
+		memset(ask, 0, sizeof ask);
+		clpend_asked(&P, sl, req, ask, 3);
+		n = clpend_expire_cb(&P, 6000 + TMO, silent_note, sil);
+		k = clpend_cq_drain(&P, 0, kd, 4);
+		chk(sil_n == 0 && k == 1 && kd[0].unavail_node == 3,
+			"K8 only the skipped one: it is named, nobody newly marked");
+
+		/* the filled-in post carries the S536 fields through the ring */
+		{
+			struct pc_pull_done pd;
+
+			memset(&pd, 0, sizeof pd);
+			pd.req = 77;
+			pd.kind = PC_DONE_PULL;
+			pd.unconfirmed = 1;
+			pd.unasked = 1;
+			pd.unavail_node = 44;
+			pd.val = "xy";
+			pd.vlen = 2;
+			clpend_cq_post_d(&P, 0, &pd);
+			k = clpend_cq_drain(&P, 0, kd, 4);
+			chk(k == 1 && kd[0].req == 77 && kd[0].unconfirmed && kd[0].unasked &&
+				kd[0].unavail_node == 44 && kd[0].val && kd[0].val != pd.val &&
+				!memcmp(kd[0].val, "xy", 2), "K9 post_d: the fields intact, the value copied");
+			free(kd[0].val);
+		}
+	}
+	clpend_fini(&P);
+
+	/* ---- L. S537: asked but not waited for (degraded from here), the retired node --------- */
+	clpend_init(&P, CAP);
+	clpend_cq_register(&P, 0, -1);
+	{
+		uint64_t ask[CLPEND_NODE_WORDS], nw[CLPEND_NODE_WORDS];
+		struct clpend_ans_out a;
+		struct pc_pull_done kd[4];
+		int w, k;
+
+		/* 5 and 7 healthy, 9 degraded: the slot waits for two */
+		memset(ask, 0, sizeof ask);
+		memset(nw, 0, sizeof nw);
+		ask[0] = 1ull << 5 | 1ull << 7 | 1ull << 9;
+		nw[0] = 1ull << 9;
+		req = park(2, 0, 0, 7000, &sl);
+		clpend_asked(&P, sl, req, ask, 0);
+		clpend_nowait(&P, sl, req, nw);
+		chk(clpend_answer(&P, req, 0, 9, 0, 0, 0, &a) == CLPEND_ANS_WAIT,
+			"L1 the degraded node's no counts down nothing - still waiting");
+		chk(clpend_answer(&P, req, 0, 5, 0, 0, 0, &a) == CLPEND_ANS_WAIT &&
+			clpend_answer(&P, req, 0, 7, 0, 0, 0, &a) == CLPEND_ANS_MISS &&
+			a.unavail_node == 0,
+			"L1 the two healthy nos decide the miss - confirmed, the degraded one said no too");
+		/* its silence: the healthy decide, the miss is unconfirmed naming it */
+		req = park(2, 0, 0, 7000, &sl);
+		clpend_asked(&P, sl, req, ask, 0);
+		clpend_nowait(&P, sl, req, nw);
+		chk(clpend_answer(&P, req, 0, 5, 0, 0, 0, &a) == CLPEND_ANS_WAIT &&
+			clpend_answer(&P, req, 0, 7, 0, 0, 0, &a) == CLPEND_ANS_MISS &&
+			a.unavail_node == 9,
+			"L2 the degraded node not heard: the miss is the healthy nodes', unconfirmed (node 9)");
+		/* its yes first is taken, and the slot still waits for the healthy ones */
+		req = park(2, 0, 0, 7000, &sl);
+		clpend_asked(&P, sl, req, ask, 0);
+		clpend_nowait(&P, sl, req, nw);
+		chk(clpend_answer(&P, req, 1, 9, 3, 0, 0, &a) == CLPEND_ANS_HIT && a.from_node == 9,
+			"L3 the degraded node's yes, first: a hit from it");
+		chk(clpend_answer(&P, req, 0, 5, 0, 0, 0, &a) == CLPEND_ANS_WAIT,
+			"L3 and its yes counted down nothing: still waiting on node 7");
+		(void)clpend_expire(&P, 7000 + TMO);
+		while (clpend_cq_drain(&P, 0, kd, 4) > 0)
+			;
+		/* the retired node: a forward's ack names no sender - the slot does */
+		req = park(1, 0, 0, 8000, &sl);
+		memset(ask, 0, sizeof ask);
+		ask[1] = 1ull << (77 - 64);
+		clpend_asked(&P, sl, req, ask, 0);
+		chk(clpend_retire(&P, req, 1, &w, &k) == 1 && P.retired_node == 77,
+			"L4 a retired forward names the node it was sent to (77)");
+		chk(clpend_retire(&P, req, 1, &w, &k) == 0 && P.retired_node == 0,
+			"L4 a stray second ack retires nothing and names nobody");
 	}
 	clpend_fini(&P);
 

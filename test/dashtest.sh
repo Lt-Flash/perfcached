@@ -186,6 +186,10 @@ BV=$("$BIN" -V | head -1 | awk '{print $2}')      # the version this tree builds
 # each member's own peers_up, not its lane's (multicast with no lane_port: the lane's reads 0) - PROD 12-11: every
 # dashboard said "node N sees 0 of its 2 peers" for every node of a healthy fleet
 [ "$(jq1 "$D/body" "sorted(m['peers_up'] for m in d['members'] if m['state']=='connected')")" = "[1, 1]" ] && ok "/fleet: each member sees its 1 peer (the cluster's peers_up, not the lane's)" || bad "/fleet peers_up: $(jq1 "$D/body" "[(m['node'], m['peers_up']) for m in d['members']]")"
+# S536: what requests do with each member - both READY and heard: serving yes, marked by nobody
+[ "$(jq1 "$D/body" "sorted((m.get('serving'), m.get('marked_by'), m.get('node_state')) for m in d['members'] if m['state']=='connected')")" = "[('yes', 0, 'ready'), ('yes', 0, 'ready')]" ] && ok "/fleet: both serving, marked by no peer (S536's serving column)" || bad "/fleet serving: $(jq1 "$D/body" "[(m['node'], m.get('serving'), m.get('marked_by'), m.get('node_state')) for m in d['members']]")"
+# S537: no verdict on a healthy pair - degraded by nobody, no loss figures
+[ "$(jq1 "$D/body" "sorted((m.get('degraded_by'), m.get('beats_lost_pct'), m.get('answers_lost_pct')) for m in d['members'] if m['state']=='connected')")" = "[(0, -1, -1), (0, -1, -1)]" ] && ok "/fleet: degraded by no member, no loss figures (S537)" || bad "/fleet degraded: $(jq1 "$D/body" "[(m['node'], m.get('degraded_by'), m.get('beats_lost_pct')) for m in d['members']]")"
 req GET /members
 [ "$(jq1 "$D/body" "len(d['members'])")" = 2 ] && ok "/members has two entries" || bad "/members: $(head -c 300 "$D/body")"
 SELF1=$(jq1 "$D/body" "[m['node'] for m in d['members'] if m.get('self')][0]")

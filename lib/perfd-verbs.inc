@@ -587,8 +587,11 @@ int perfd_sub(perfd_t *p, const char *col, const char *key, long long by,
 	return counter(p, BV_SUB, col, key, by, 0, newval);
 }
 
-/* values are bulks, copied exact.  An unanswered key (owner too slow) fails the whole
- * call with @status NULL - it is not a miss; else it is PERFD_MGET_UNANSWERED */
+/* values are bulks, copied exact.  A key no ready node answered is the daemon's to read (S536,
+ * 0.7.5.8): a miss under eager and store, and under shard, proxy and spread the whole call's
+ * "owner unavailable (node N)" (PERFD_E_UNAVAILABLE, N marked as a get marks it).  A daemon before
+ * that flags such a key unanswered: that fails the whole call with @status NULL - it is not a
+ * miss; else it is PERFD_MGET_UNANSWERED */
 static int mget_call(perfd_t *p, const char *col, const char *const *keys,
 		int nkeys, void **values, size_t *vlens, int *status)
 {
@@ -609,6 +612,11 @@ static int mget_call(perfd_t *p, const char *col, const char *const *keys,
 		if (status)
 			status[i] = PERFD_MGET_ABSENT;
 	}
+	/* a key only members this handle has marked silent can hold (shard, spread) fails the whole
+	 * call at once, nothing sent - as a get of that key does (S536 rule 5) */
+	for (i = 0; i < nkeys; i++)
+		if (unav_refused(p, col, keys[i]) != 0)
+			return -1;
 	pc_tw_init(&w, NULL, 0);
 	pc_tw_map(&w);
 	pc_tw_key(&w, "col");

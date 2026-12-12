@@ -256,6 +256,23 @@ static perfd_t *conn_ready(perfd_t *p, long long dial_ms)
 
 static void free_now(perfd_t *p);
 
+/* S536: how long a member marked silent stays marked - DEF_UNAV_MS, or PERFD_UNAVAILABLE_MS from
+ * the environment (0 = never mark: every call goes out as before).  An environment word, not an
+ * option: perfd_opts cannot grow a field without changing its layout */
+static int unav_ms_env(void)
+{
+	const char *e = getenv("PERFD_UNAVAILABLE_MS");
+	char *end;
+	long v;
+
+	if (!e || !*e)
+		return DEF_UNAV_MS;
+	v = strtol(e, &end, 10);
+	if (*end || v < 0 || v > 600000)
+		return DEF_UNAV_MS;            /* not a number of ms: the default, not a surprise */
+	return (int)v;
+}
+
 /* shared by the blocking and the event-loop connect so the two cannot
  * drift on what an option means */
 static perfd_t *pd_alloc(const perfd_opts *opts)
@@ -316,6 +333,7 @@ static perfd_t *pd_alloc(const perfd_opts *opts)
 	p->ignore_push = o->ignore_member_push != 0;
 	p->worker_bal = o->worker_balance >= 0;
 	p->refresh_ms = o->refresh_ms > 0 ? o->refresh_ms : 30000;
+	p->unav_ms = unav_ms_env();
 	p->o_connect_ms = o->connect_timeout_ms;
 	p->o_io_ms = o->io_timeout_ms;
 	/* every one or none: a gap would shift the list, and hand the children a NULL - plaintext -

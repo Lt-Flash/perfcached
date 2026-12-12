@@ -64,6 +64,16 @@ struct pending {
 	unsigned int ttl_rel;
 	/* the nodes (1..PC_CL_NODE_MAX) whose negative is counted: a duplicated datagram is one */
 	uint64_t neg_from[CLPEND_NODE_WORDS];
+	/* S536: the nodes this request was sent to and the ones that answered yes; asked minus
+	 * both answer sets is who was silent at the deadline.  skipped_node: a serving node left
+	 * out for its mark, so a fleet-wide no is unconfirmed (0 = none) */
+	uint64_t asked[CLPEND_NODE_WORDS];
+	uint64_t pos_from[CLPEND_NODE_WORDS];
+	int skipped_node;
+	/* S537 rule 6: asked but not waited for - DEGRADED from this node.  Its answer is taken if it
+	 * comes first; its "no" is recorded but does not count down what the miss waits for, and a
+	 * miss it did not confirm is unconfirmed (never cached) */
+	uint64_t nowait[CLPEND_NODE_WORDS];
 };
 
 struct cqueue {
@@ -94,6 +104,9 @@ struct clpend {
 	unsigned long long reconcile_expired;
 	/* completions that found no queue (none allocated, or full): relaxed atomic */
 	unsigned long long cq_dropped;
+	/* S537: the node the last clpend_retire'd request was sent to (0 = none known) - a forward's
+	 * ack names no sender, and the ack counts as that node's answer.  The retiring thread's */
+	int retired_node;
 	struct cqueue cq[WORKERS_MAX];
 };
 
@@ -131,6 +144,16 @@ struct clpend_fill {
 int clpend_fill(struct clpend *p, struct pending *slot, uint32_t req,
 		const struct clpend_fill *f);
 
+/* S536: record whom @req was sent to (@asked, CLPEND_NODE_WORDS words) and the serving node
+ * skipped for its mark (0 none), under the lock while the slot is still @req's.  The caller
+ * records BEFORE it sends, so no answer can race it; a bit for a send that then failed is
+ * harmless, as clpend_sent takes that peer off what is awaited and it reads as silent */
+void clpend_asked(struct clpend *p, struct pending *slot, uint32_t req,
+		const uint64_t *asked, int skipped);
+/* S537: of what was asked, these nodes are not waited for (degraded from here) */
+void clpend_nowait(struct clpend *p, struct pending *slot, uint32_t req,
+		const uint64_t *nowait);
+
 /* a broadcast parked for @asked answers reached only @sent peers: what was never asked is not
  * awaited.  0 = none can answer any more - the slot is released (its stash freed), fail it */
 int clpend_sent(struct clpend *p, struct pending *slot, uint32_t req, int asked,
@@ -161,6 +184,8 @@ void clpend_cq_post(struct clpend *p, int worker, uint32_t req, int kind,
 		int jop, int count, unsigned long long ver, int timedout);
 int clpend_cq_drain(struct clpend *p, int worker, struct pc_pull_done *out,
 		int max);
+/* the same post from a filled-in completion (its val copied, as above) */
+void clpend_cq_post_d(struct clpend *p, int worker, const struct pc_pull_done *d);
 
 /* retire a parked request a FORWARD acked: 1 with *worker and *kind, 0 when it names nothing held;
  * @only_unanswered (the FWD ack, not JSON's) refuses one answered.  Locks itself; peer thread. */
@@ -201,6 +226,8 @@ struct clpend_ans_out {
 	int stash_len;
 	long long by;
 	unsigned int ttl_rel;
+	int unavail_node;              /* MISS: a serving node skipped for its mark - the miss
+	                                * is unconfirmed (S536), 0 = confirmed */
 };
 
 /* @ver, the version answered (0: cannot prove sameness), tells "same record" from "disagree";
@@ -212,5 +239,10 @@ int clpend_answer(struct clpend *p, uint32_t req, int positive, int from_node,
 /* sweep deadlines at or before `now`: release each slot, free its probe stash, post a timeout
  * completion for any not already answered; returns how many timed out.  Peer thread. */
 int clpend_expire(struct clpend *p, long long now);
+/* the same, and @silent(node, ctx) once for each node an expiring request was sent to that
+ * did not answer (S536's mark); the timeout completion names the lowest such node, else the
+ * node skipped for its mark */
+int clpend_expire_cb(struct clpend *p, long long now,
+		void (*silent)(int node, void *ctx), void *ctx);
 
 #endif /* PC_CLPEND_H */

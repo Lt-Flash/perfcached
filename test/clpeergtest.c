@@ -22,6 +22,13 @@
 #include "clalive.h"
 #include "clident.h"
 #include "clpeerg.h"
+#include "cldegr.h"
+
+/* S537: the verdict on this node - none in these cases */
+int cldeg_self_degraded(void)
+{
+	return 0;
+}
 
 static int fails;
 #define CHK(c, ...) do { if (c) printf("  ok   " __VA_ARGS__); \
@@ -42,6 +49,10 @@ static unsigned int ticks = 4321;
 static char notified[512];
 
 long long cl_now_ms(void) { return now; }
+/* the loop's other duties, counted (S536 rule 2: a new state is told at once) */
+static int link_ticks, alives;
+void cladmit_link_tick(long long t) { (void)t; link_ticks++; }
+void send_alive(void) { alives++; }
 unsigned int compat_ticks(void) { return ticks; }
 void compat_log(int level, const char *tag, const char *fmt, ...) { (void)level; (void)tag; (void)fmt; }
 int pc_cluster_enabled(void) { return enabled; }
@@ -318,6 +329,82 @@ int main(void)
 	C.cfg_client_port = 0;
 	self_state_tick();
 	CHK(notifies == 1, "no client port: never");
+
+	printf("--- H: S536 - a new state told at once; a peer not answering told as unavailable\n");
+	memset(&C.pt, 0, sizeof C.pt);
+	C.cfg_client_port = 7100;
+	C.node_id = 1;
+	C.role = PC_ROLE_MEMBER;
+	node_st = PC_NST_RECOVERING;
+	self_state_tick();                 /* its clients know it RECOVERING */
+	loop_tick(now);                    /* the first pass learns the state */
+	alives = notifies = 0;
+	loop_tick(now);
+	CHK(link_ticks == 2 && alives == 0 && notifies == 0, "the same state: nothing sent");
+	node_st = PC_NST_READY;
+	loop_tick(now);
+	CHK(alives == 1 && notifies == 1 && strstr(notified, "state=ready;") &&
+		C.st.state_told_now == 1,
+		"READY: an ALIVE to the fleet and the clients' state push in the same pass (%s)",
+		notified);
+	loop_tick(now);
+	CHK(alives == 1 && notifies == 1, "and once only");
+	C.role = PC_ROLE_JOINING;
+	node_st = PC_NST_DRAINING;
+	loop_tick(now);
+	CHK(alives == 1, "not a member yet: no ALIVE");
+	C.role = PC_ROLE_MEMBER;
+	node_st = PC_NST_READY;
+	loop_tick(now);
+	peer(0, 3);
+	C.pt.peers[0].nstate = PC_NST_READY;
+	C.pt.peers[0].alive_ms = now;
+	C.pt.peers[0].client_port = 7101;
+	C.pt.peers[0].clients_told = 1;
+	C.pt.peers[0].told_node = 3;
+	notifies = 0;
+	loop_tick(now);
+	CHK(notifies == 0 && !C.pt.peers[0].told_unavail, "a peer heard now: nothing told");
+	now += 2600;
+	C.pt.peers[0].last_seen_ms = now - 2600;
+	loop_tick(now);
+	CHK(notifies == 1 && strstr(notified, "state=unavailable;") && strstr(notified, "node=3;") &&
+		C.pt.peers[0].told_unavail && C.pt.peers[0].unavail_since_ms == now,
+		"its heartbeats stopped 2.6 s ago: its clients told 'unavailable' (%s)", notified);
+	loop_tick(now + 100);
+	CHK(notifies == 1, "told once");
+	C.pt.peers[0].alive_ms = C.pt.peers[0].last_seen_ms = now + 200;
+	loop_tick(now + 200);
+	CHK(notifies == 2 && strstr(notified, "state=ready;") && !C.pt.peers[0].told_unavail &&
+		!C.pt.peers[0].unavail_since_ms, "its next heartbeat: told its real state again (%s)",
+		notified);
+	clpeers_mark_unanswered(&C.pt.peers[0], now + 200, 2000);
+	loop_tick(now + 300);
+	CHK(notifies == 3 && strstr(notified, "state=unavailable;"),
+		"a request it left unanswered: unavailable too");
+	clpeers_mark_clear(&C.pt.peers[0]);
+	loop_tick(now + 400);
+	CHK(notifies == 4 && strstr(notified, "state=ready;"), "its READY heartbeat clears it");
+
+	printf("--- I: S537 - the fleet's DEGRADED verdict told to the clients, and its clearing\n");
+	C.pt.peers[0].deg_verdict = 1;
+	loop_tick(now + 500);
+	CHK(notifies == 5 && strstr(notified, "state=degraded;") && strstr(notified, "node=3;") &&
+		C.pt.peers[0].told_deg, "the verdict: its clients told 'degraded' (%s)", notified);
+	loop_tick(now + 600);
+	CHK(notifies == 5, "told once");
+	clpeers_mark_unanswered(&C.pt.peers[0], now + 600, 2000);
+	loop_tick(now + 700);
+	CHK(notifies == 6 && strstr(notified, "state=unavailable;"),
+		"unavailable (S536) goes before degraded while it lasts");
+	clpeers_mark_clear(&C.pt.peers[0]);
+	loop_tick(now + 800);
+	CHK(notifies == 7 && strstr(notified, "state=degraded;"),
+		"the mark over, the verdict still holds: degraded again, not ready");
+	C.pt.peers[0].deg_verdict = 0;
+	loop_tick(now + 900);
+	CHK(notifies == 8 && strstr(notified, "state=ready;") && !C.pt.peers[0].told_deg,
+		"the verdict cleared: its real state told (%s)", notified);
 
 	printf("clpeergtest: %s\n", fails ? "FAILED" : "all passed");
 	return fails != 0;

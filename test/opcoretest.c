@@ -385,12 +385,26 @@ uint32_t pc_pull_begin(const char *col, size_t collen, const char *key, size_t k
 	(void)col; (void)collen; (void)key; (void)klen;
 	return 0;
 }
+/* S536: a pull_at refused with last_fail as given, the unavailable node it names, and the
+ * fail-fast park it may turn into */
+static int unav_node, unav_calls, unav_kind, unav_req;
 uint32_t pc_pull_begin_at(const char *col, size_t collen, const char *key, size_t klen,
 		int holder_node)
 {
-	(void)col; (void)collen; (void)key; (void)klen; (void)holder_node;
+	(void)col; (void)collen; (void)key; (void)klen;
+	if (last_fail == PC_CLFAIL_NOTREADY || last_fail == PC_CLFAIL_UNAVAIL)
+		unav_node = holder_node;
 	return 0;
 }
+int pc_cluster_last_unavail(void) { return unav_node; }
+uint32_t pc_unavail_begin(int kind, int node)
+{
+	unav_calls++;
+	unav_kind = kind;
+	unav_node = node;
+	return (uint32_t)unav_req;
+}
+int pc_spread_pick_unavail(unsigned slot, int k) { (void)slot; (void)k; return 0; }
 void pc_pull_cancel(uint32_t req) { (void)req; }
 void pc_pull_cap_deadline(long long at_ms) { (void)at_ms; }
 int pc_spread_pick_peer(unsigned slot, int k) { (void)slot; (void)k; return 0; }
@@ -624,6 +638,28 @@ int main(void)
 	CHK(pc_op_cmp_apply("col", 3, "zz", 2, "", 0, "v", 1, 0, 99) == PC_OP_ERR_GET &&
 		pc_op_cmp_apply("nope", 4, "zz", 2, "", 0, "v", 1, 0, PC_CMP_SET_IFNE) == PC_OP_ERR_GET,
 		"F: the forwarded apply - a bad kind or an unknown collection refused");
+
+	/* H: S536 - a shard owner that may not be asked fails the read at once: the fail-fast park
+	 * (pc_unavail_begin, the owner named), not an answer of "absent" */
+	cl_on = shard_on = 1;
+	owner = 5;
+	unav_req = 77;
+	last_fail = PC_CLFAIL_UNAVAIL;
+	park = 0;
+	k = S("gone");
+	CHK(op_get_miss(HT, &k, &park) == PC_OP_PARKED && park == 77 && unav_calls == 1 &&
+		unav_kind == PC_DONE_PULL && unav_node == 5,
+		"H: shard, the owner marked silent - parked on the fail-fast request naming node 5");
+	last_fail = PC_CLFAIL_NOTREADY;
+	CHK(op_get_miss(HT, &k, &park) == PC_OP_PARKED && unav_calls == 2 && unav_node == 5,
+		"H: shard, the owner not serving (recovering) - the same");
+	last_fail = PC_CLFAIL_ROUTE;
+	CHK(op_get_miss(HT, &k, &park) == PC_OP_ABSENT && unav_calls == 2,
+		"H: shard, the owner gone from the table - absent as before, no fail-fast");
+	last_fail = PC_CLFAIL_NONE;
+	owner = 0;
+	unav_req = 0;
+	cl_on = shard_on = 0;
 
 	/* G: op_expire */
 	rput("e", "x", 0);

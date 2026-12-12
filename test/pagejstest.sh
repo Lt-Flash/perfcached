@@ -1310,6 +1310,76 @@ h8 = (ctx.eval("__els['plane']?__els['plane'].innerHTML:''") or "") + (ctx.eval(
     "T395 server fields are escaped: no raw markup, %d escaped copies (%s; %d listener(s), pub/sub %s, wal %s)" % (
     h8.count("&lt;i id=pwn&gt;"), e8 or "clean", len(px.get("listeners") or []),
     "yes" if isinstance(px.get("pubsub"), dict) else "no", "yes" if isinstance(px.get("wal"), dict) else "no"))
+# S536: a member requests do not go to (its heartbeats stopped, or a request left unanswered) - amber on
+# its card, apart from recovering, with who marks it and how long; named in the header chip; and under
+# the tool the fleet table's serving column, the card counting the peers that mark it
+ctx.execute("TOOL=null; FLM=null; FLD=null;")
+sm = mem(2, "ready"); sm["unavailable_ms"] = 4200; sm["unavailable_why"] = "silent"
+h9 = hal([mem(1, "ready", True), sm, mem(3, "ready")])
+fh9 = ctx.eval("__els['fleet']?__els['fleet'].innerHTML:''") or ""
+c2 = re.search(r'<a href="[^"]*" class="([^"]*)"[^>]*title="node 2 ', fh9)
+(ok if not h9[3] and "not answering - marked by this node, 4" in fh9 and c2 and "attn" in c2.group(1).split()
+    and "recovering" not in c2.group(1) else bad)(
+    "S536 a READY member this node does not ask: an amber card saying 'not answering - marked by this node' "
+    "(%s; class %s)" % (h9[3] or "clean", c2.group(1) if c2 else "no card"))
+(ok if h9[0] is False and h9[1] and "amber" in h9[1] and "node 2 not answering" in (h9[2] or "") else bad)(
+    "S536 and the header chip names it, amber (%s: %s)" % (h9[1], h9[2]))
+h9b = hal([mem(1, "ready", True), mem(2, "ready"), mem(3, "ready")])
+fh9b = ctx.eval("__els['fleet']?__els['fleet'].innerHTML:''") or ""
+(ok if "not answering" not in fh9b and "not answering" not in (h9b[2] or "") else bad)(
+    "S536 nobody marked: no 'not answering', no chip (%s)" % (h9b[2],))
+fl9 = [{"node": n, "addr": "127.0.0.%d" % n, "port": 1, "state": "connected", "version": "x", "install_mode": "local",
+        "staged": "", "collections": [], "node_state": st, "serving": sv, "marked_by": mb, "marked_ms": mm}
+       for n, st, sv, mb, mm in ((1, "ready", "yes", 0, 0), (2, "ready", "unavailable", 2, 4000),
+                                 (3, "recovering", "recovering", 0, 0))]
+ctx.execute("TOOL={tool:'perfcached-dashboard',node:1,enabled:false,actions:true,nodes:[]}; __e=null;"
+            "try{ drawFleetTab(%s, {}); drawFleet(%s); }catch(e){ __e=(e&&e.name?e.name+': ':'')+(e&&e.message?e.message:String(e)); }"
+            % (json.dumps(fl9), json.dumps([mem(1, "ready", True), mem(2, "ready"), mem(3, "recovering")])))
+ft9 = ctx.eval("__els['fleettab']?__els['fleettab'].innerHTML:''") or ""
+fc9 = ctx.eval("__els['fleet']?__els['fleet'].innerHTML:''") or ""
+(ok if not ctx.eval("__e") and ">serving</th>" in ft9 and "unavailable (2)" in ft9 and ">recovering<" in ft9 else bad)(
+    "S536 under the tool: the fleet table's serving column - yes, unavailable (2), recovering (%s; %s)"
+    % (ctx.eval("__e") or "clean", re.sub(r"<[^>]+>", " ", ft9)[:200]))
+(ok if "not answering - marked by 2 peers, 4" in fc9 else bad)(
+    "S536 under the tool: the card counts the peers that mark it (%s)" % re.findall(r"not answering[^<]*", fc9))
+ctx.execute("TOOL=null; FLM=null; FLD=null;")
+# S537: a member the fleet's verdict finds DEGRADED - its /members state says "degraded": amber on its
+# card with the loss named ("degraded - 28% beats lost, 4% answers late"), named in the header chip;
+# under the tool the serving column says degraded and the card takes the worst figures the peers give
+dm = mem(2, "degraded"); dm["degraded"] = True; dm["beats_lost_pct"] = 28; dm["answers_lost_pct"] = 4
+h10 = hal([mem(1, "ready", True), dm, mem(3, "ready")])
+fh10 = ctx.eval("__els['fleet']?__els['fleet'].innerHTML:''") or ""
+c10 = re.search(r'<a href="[^"]*" class="([^"]*)"[^>]*title="node 2 ', fh10)
+(ok if not h10[3] and "degraded - 28% beats lost, 4% answers late" in fh10 and c10 and "attn" in c10.group(1).split() else bad)(
+    "S537 a DEGRADED member: an amber card saying 'degraded - 28%% beats lost, 4%% answers late' (%s; class %s; %s)"
+    % (h10[3] or "clean", c10.group(1) if c10 else "no card", re.findall(r"degraded[^<]*", fh10)[:3]))
+(ok if h10[1] and "amber" in h10[1] and "node 2 degraded" in (h10[2] or "") else bad)(
+    "S537 and the header chip names it, amber (%s: %s)" % (h10[1], h10[2]))
+sf = mem(1, "degraded", True); sf["degraded"] = True; sf["beats_lost_pct"] = -1; sf["answers_lost_pct"] = -1; sf["loss_reported_pct"] = 31
+hal([sf, mem(2, "ready"), mem(3, "ready")])
+fs10 = ctx.eval("__els['fleet']?__els['fleet'].innerHTML:''") or ""
+(ok if "degraded - 31% beats lost, 0% answers late" in fs10 else bad)(
+    "S537 this node itself degraded: the loss its peers report (31%%) on its own card (%s)" % re.findall(r"degraded -[^<]*", fs10))
+h10b = hal([mem(1, "ready", True), mem(2, "ready"), mem(3, "ready")])
+fh10b = ctx.eval("__els['fleet']?__els['fleet'].innerHTML:''") or ""
+(ok if "degraded -" not in fh10b and "degraded" not in (h10b[2] or "") else bad)(
+    "S537 no verdict: no 'degraded' anywhere (%s)" % (h10b[2],))
+fl10 = [{"node": n, "addr": "127.0.0.%d" % n, "port": 1, "state": "connected", "version": "x", "install_mode": "local",
+         "staged": "", "collections": [], "node_state": st, "serving": sv, "marked_by": 0, "marked_ms": 0,
+         "degraded_by": db, "beats_lost_pct": bl, "answers_lost_pct": al}
+        for n, st, sv, db, bl, al in ((1, "ready", "yes", 0, -1, -1), (2, "ready", "degraded", 2, 33, 7),
+                                      (3, "ready", "yes", 0, -1, -1))]
+ctx.execute("TOOL={tool:'perfcached-dashboard',node:1,enabled:false,actions:true,nodes:[]}; __e=null;"
+            "try{ drawFleetTab(%s, {}); drawFleet(%s); }catch(e){ __e=(e&&e.name?e.name+': ':'')+(e&&e.message?e.message:String(e)); }"
+            % (json.dumps(fl10), json.dumps([mem(1, "ready", True), mem(2, "ready"), mem(3, "ready")])))
+ft10 = ctx.eval("__els['fleettab']?__els['fleettab'].innerHTML:''") or ""
+fc10 = ctx.eval("__els['fleet']?__els['fleet'].innerHTML:''") or ""
+(ok if not ctx.eval("__e") and ">degraded<" in ft10 else bad)(
+    "S537 under the tool: the fleet table's serving column says degraded (%s; %s)"
+    % (ctx.eval("__e") or "clean", re.sub(r"<[^>]+>", " ", ft10)[:200]))
+(ok if "degraded - 33% beats lost, 7% answers late" in fc10 else bad)(
+    "S537 under the tool: the card takes the peers' worst figures (%s)" % re.findall(r"degraded -[^<]*", fc10))
+ctx.execute("TOOL=null; FLM=null; FLD=null;")
 print("pagejstest: %d passed, %d failed" % (npass, nfail))
 sys.exit(1 if nfail else 0)
 PY_EOF

@@ -1,7 +1,8 @@
 #!/bin/sh
-# readbusytest.sh - a read through a non-owner whose pull or forward to the owner times out is refused
-# as retryable (RESP -TRYAGAIN, native "cluster busy", libperfd PERFD_E_REFUSED), never answered absent;
-# with the owner back the same reads answer the values.
+# readbusytest.sh - a read through a non-owner whose pull or forward to the owner times out (or whose
+# owner is already known silent) fails as "owner unavailable" (S536: RESP -CLUSTERDOWN Hash slot not
+# served (owner node N unavailable), the native error "owner unavailable (node N)"), never answered
+# absent and never "cluster busy"; with the owner back the same reads answer the values.
 set -u
 PYTHONPATH=$(cd "$(dirname "$0")" && pwd)${PYTHONPATH:+:$PYTHONPATH}; export PYTHONPATH
 BIN=${1:-./perfcached}
@@ -59,7 +60,7 @@ print(eval(sys.argv[2]))' "$1" "$2" 2>/dev/null || echo "?"; }
 
 # reads: every read of the fill through node 1 at once - RESP, native and the binary GET (JSON native
 # only: the RESP door serves no JSON on a key another node holds);
-# prints one line per class: "<read> <values> <absent> <retryable> <other errors> [an other error]"
+# prints one line per class: "<read> <values> <absent> <owner unavailable> <other errors> [an other error]"
 reads() {
 	python3 - "$GB" <<'PY'
 import json, socket, subprocess, sys
@@ -111,7 +112,8 @@ for name, s, f in rconns:
     k, v = parse(f)
     s.close()
     if k == "err":
-        note("resp-" + name, 2 if v.startswith("TRYAGAIN") else 3, v)
+        note("resp-" + name, 2 if v.startswith("CLUSTERDOWN Hash slot not served (owner node ")
+             else 3, v)
     elif k == "nil" or (name == "EXISTS" and v == 0):
         note("resp-" + name, 1)
     else:
@@ -122,7 +124,7 @@ for m, n in nconns:
     res = r.get("result") or {}
     if e:
         msg = e.get("message", str(e)) if isinstance(e, dict) else str(e)
-        note("native-" + m, 2 if "cluster busy" in msg else 3, msg)
+        note("native-" + m, 2 if msg.startswith("owner unavailable (node ") else 3, msg)
     elif res.get("found") is False or res.get("exists") is False:
         note("native-" + m, 1)
     else:
@@ -134,7 +136,7 @@ for b in bins:
         if len(w) >= 2 and w[1] == "hit": note("bin-get", 0)
         elif len(w) >= 2 and w[1] == "miss": note("bin-get", 1)
         elif len(w) >= 3 and w[1] == "err":
-            note("bin-get", 2 if w[2] == "3" else 3, line)
+            note("bin-get", 2 if "owner unavailable (node " in line else 3, line)
         else: note("bin-get", 3, line)
 for name in sorted(tally):
     t = tally[name]
@@ -189,9 +191,9 @@ reads > "$D/frozen.out" 2>&1
 kill -CONT "$(cat "$D/n2.pid")"
 while read -r name v a r o e; do
 	if [ "$a" = 0 ] && [ "$o" = 0 ] && [ "$r" -gt 0 ]; then
-		ok "owner frozen, $name: $v value(s), $r refused as retryable, none absent"
+		ok "owner frozen, $name: $v value(s), $r failed 'owner unavailable', none absent, none busy"
 	else
-		bad "owner frozen, $name: $v value(s), $a answered ABSENT, $r retryable, $o other error(s)${e:+ ($e)} - a timed-out pull or forward must not read as a miss"
+		bad "owner frozen, $name: $v value(s), $a answered ABSENT, $r owner unavailable, $o other error(s)${e:+ ($e)} - a read its owner did not answer is neither a miss nor 'cluster busy'"
 	fi
 done < "$D/frozen.out"
 [ "$(wc -l < "$D/frozen.out")" -ge 7 ] || bad "the reads under the freeze did not all run: $(tr '\n' '|' < "$D/frozen.out")"
