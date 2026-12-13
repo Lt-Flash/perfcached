@@ -1960,7 +1960,7 @@ perfcli: cli/perfcli.c cli/perfcli-upgrade.inc cli/lineedit.c libperfd.a
 
 # the roll driver's parsing and spawning, perfcli.c compiled in (its main renamed)
 cliupgtest: test/cliupgtest.c cli/perfcli.c cli/perfcli-upgrade.inc cli/lineedit.c libperfd.a
-	$(CC) $(CFLAGS) -o $@ test/cliupgtest.c cli/lineedit.c libperfd.a $(LDLIBS)
+	$(CC) $(CFLAGS) -o $@ test/cliupgtest.c cli/lineedit.c libperfd.a $(LDLIBS) -Wl,--wrap=tcsetattr
 
 # perfdump: the parallel dumper, on libperfd and the daemon's own
 # JSON tokenizer (inside the archive); compression through the zstd binary

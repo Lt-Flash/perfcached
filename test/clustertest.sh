@@ -84,7 +84,7 @@ RA=$(cfield 17001 role); RB=$(cfield 17002 role)
 NA=$(cfield 17001 node); NB=$(cfield 17002 node)
 echo "formation: A id=$NA role=$RA, B id=$NB role=$RB"
 case "$RA/$RB" in
-	master/member|member/master) ok ;;
+	master/member|member/master|master/backup|backup/master) ok ;;
 	*) bad "no single master (A=$RA B=$RB)" ;;
 esac
 [ "$NA" -ge 1 ] && [ "$NB" -ge 1 ] && [ "$NA" != "$NB" ] && ok \

@@ -2,6 +2,7 @@
  * pipelined connections with the `restore` batch verb, each record with ITS version and expiry */
 #include <errno.h>
 #include <pthread.h>
+#include <signal.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -77,7 +78,7 @@ struct shared {
 struct sent {
 	unsigned char *tree;
 	size_t *roff, *rlen;
-	int rerouted;                  /* 1 = already a second hop: no third */
+	unsigned char *rhop;           /* per record: 1 = already a second hop, no third */
 	int nrec;
 };
 
@@ -86,8 +87,9 @@ struct handle {
 	int mem;                       /* member index, -1 = the --to address */
 	struct pc_tw w;                /* the batch under construction */
 	size_t *roff, *rlen;           /* its records, as encoded */
+	unsigned char *rhop;           /* and which of them are re-routed ones */
 	int rcap;
-	int nrec, rerouted;
+	int nrec;
 	struct sent *sent;
 	int nsent, cap;
 };
@@ -96,7 +98,7 @@ struct job {
 	struct shared *sh;
 	int idx;
 	perfd_t *disc;                 /* the routing view (perfd_owner_of) */
-	struct handle *hs;
+	struct handle *hs;             /* one per member in sh->mem's order, then the --to address */
 	int nh;
 	const char *col;               /* target collection of the file in progress */
 	unsigned long long records, bytes, paced, t0;
@@ -347,6 +349,30 @@ static int col_wanted(struct shared *sh, const char *col)
 	return 0;
 }
 
+/* how many names of the --collections list @list no chunk of the dump belongs to, each one
+ * said: a typo would otherwise leave that collection out of a load that exits 0 */
+static int cols_missing(const struct shared *sh, const char *list)
+{
+	const char *s = list;
+	int i, n = 0;
+
+	while (*s) {
+		const char *e = strchr(s, ',');
+		size_t l = e ? (size_t)(e - s) : strlen(s);
+		int hit = 0;
+
+		for (i = 0; i < sh->nfiles && !hit; i++)
+			hit = strlen(sh->files[i].col) == l && !strncmp(sh->files[i].col, s, l);
+		if (l && !hit) {
+			fprintf(stderr, "perfload: --collections names '%.*s', which the dump in %s does "
+				"not hold - nothing loaded\n", (int)l, s, sh->o->dir);
+			n++;
+		}
+		s = e ? e + 1 : s + l;
+	}
+	return n;
+}
+
 /* ---- the chunk reader --------------------------------------------------- */
 
 struct reader {
@@ -445,24 +471,14 @@ static perfd_t *dial(struct shared *sh, const char *host, int port, int learn)
 	}
 	/* `restore` is privileged and the bit is PER CONNECTION: every one raises it,
 	 * including any opened later for a retry */
-	if (sh->o->enable) {
-		char params[512];
-		char *res;
-		int n = snprintf(params, sizeof params, "{\"secret\":\"%s\"}",
-			sh->o->enable);
-
-		res = n > 0 && (size_t)n < sizeof params
-			? perfd_command(p, "enable", params) : NULL;
-		if (!res || !strstr(res, "\"privileged\":true")) {
-			fprintf(stderr, "perfload: %s:%d: enable failed - restore "
-				"needs a privileged connection (--enable takes "
-				"[secrets] enable, not the client secret)\n",
-				host, port);
-			free(res);
-			perfd_free(p);
-			return NULL;
-		}
-		free(res);
+	/* perfd_enable sends the secret as it is: one spliced into JSON text broke on a '"' or a '\\' */
+	if (sh->o->enable && perfd_enable(p, sh->o->enable) != 0) {
+		fprintf(stderr, "perfload: %s:%d: enable failed (%s) - restore "
+			"needs a privileged connection (--enable takes "
+			"[secrets] enable, not the client secret)\n",
+			host, port, perfd_error(p));
+		perfd_free(p);
+		return NULL;
 	}
 	return p;
 }
@@ -492,19 +508,46 @@ static int handle_by_node(struct shared *sh, int node)
 	return -1;
 }
 
-/* which handle takes @key (NUL-terminated): the owner when the library
- * routes it, else this thread's member, else the --to address */
+/* the job's handles: one per learned member, in sh->mem's order (a misrouted record is sent
+ * to the handle of the node named, handle_by_node), then one for the --to address itself -
+ * --no-route's, which is no member's: a loader host may reach the fleet only through it */
+static int handles_init(struct job *j)
+{
+	struct shared *sh = j->sh;
+	int i;
+
+	j->nh = sh->nmem + 1;
+	j->hs = calloc((size_t)j->nh, sizeof *j->hs);
+	if (!j->hs)
+		return -1;
+	for (i = 0; i < j->nh; i++) {
+		j->hs[i].mem = i < sh->nmem ? i : -1;
+		j->hs[i].cap = sh->o->depth * (sh->o->via_set ? sh->o->batch : 1);
+		j->hs[i].sent = calloc((size_t)j->hs[i].cap, sizeof *j->hs[i].sent);
+		if (!j->hs[i].sent)
+			return -1;
+	}
+	return 0;
+}
+
+/* which handle takes @key (NUL-terminated): the owner when the library routes it, else this
+ * thread's member; under --no-route, and with no members, the --to address.  The owner is
+ * an index into the routing handle's OWN member list, which need not be in sh->mem's order (a
+ * member that joined between learn() and this loader's dial): it is mapped by node id */
 static struct handle *pick(struct job *j, const char *col, const char *key)
 {
 	struct shared *sh = j->sh;
-	int idx = -1;
+	int idx = -1, own, node;
 
-	if (sh->nmem == 0)
-		return &j->hs[0];
-	if (j->disc && sh->o->route)
-		idx = perfd_owner_of(j->disc, col, key);
-	if (idx < 0 || idx >= j->nh)
-		idx = sh->o->route ? j->idx % j->nh : 0;
+	if (sh->nmem == 0 || !sh->o->route)
+		return &j->hs[j->nh - 1];
+	if (j->disc) {
+		own = perfd_owner_of(j->disc, col, key);
+		if (own >= 0 && perfd_member_info(j->disc, own, NULL, 0, NULL, &node, NULL) == 0)
+			idx = handle_by_node(sh, node);
+	}
+	if (idx < 0)
+		idx = j->idx % sh->nmem;
 	return &j->hs[idx];
 }
 
@@ -523,26 +566,34 @@ static void batch_begin(struct job *j, struct handle *h)
 	pc_tw_key(&h->w, "records");
 	pc_tw_arr(&h->w);
 	h->nrec = 0;
-	h->rerouted = 0;
 }
 
-/* remember where the record just written sits in the batch tree */
-static int batch_note(struct handle *h, size_t off, size_t len)
+/* remember where the record just written sits in the batch tree, and whether it is a
+ * re-routed one: the hop is the record's, a batch can mix first and second hops */
+static int batch_note(struct handle *h, size_t off, size_t len, int hop)
 {
 	if (h->nrec >= h->rcap) {
 		int nc = h->rcap ? h->rcap * 2 : 256;
 		size_t *no = realloc(h->roff, (size_t)nc * sizeof *no);
-		size_t *nl = no ? realloc(h->rlen, (size_t)nc * sizeof *nl) : NULL;
+		size_t *nl;
+		unsigned char *nh;
 
-		if (no)
-			h->roff = no;
+		if (!no)
+			return -1;
+		h->roff = no;
+		nl = realloc(h->rlen, (size_t)nc * sizeof *nl);
 		if (!nl)
 			return -1;
 		h->rlen = nl;
+		nh = realloc(h->rhop, (size_t)nc);
+		if (!nh)
+			return -1;
+		h->rhop = nh;
 		h->rcap = nc;
 	}
 	h->roff[h->nrec] = off;
 	h->rlen[h->nrec] = len;
+	h->rhop[h->nrec] = hop ? 1 : 0;
 	return 0;
 }
 
@@ -576,10 +627,11 @@ static void batch_send(struct job *j, struct handle *h)
 	s->tree = h->w.b;
 	s->roff = h->roff;
 	s->rlen = h->rlen;
-	s->rerouted = h->rerouted;
+	s->rhop = h->rhop;
 	s->nrec = h->nrec;
 	memset(&h->w, 0, sizeof h->w);
 	h->roff = h->rlen = NULL;
+	h->rhop = NULL;
 	h->rcap = 0;
 	h->nrec = 0;
 	if (h->nsent >= h->cap)
@@ -616,14 +668,12 @@ static void batch_add(struct job *j, struct handle *h, const unsigned char *raw,
 		}
 		pc_tw_end(&h->w);
 	}
-	if (h->w.over || batch_note(h, at, h->w.n - at) != 0) {
+	if (h->w.over || batch_note(h, at, h->w.n - at, rerouted) != 0) {
 		fprintf(stderr, "perfload: out of memory building a batch\n");
 		j->failed = 1;
 		return;
 	}
 	h->nrec++;
-	if (rerouted)
-		h->rerouted = 1;
 	if (h->nrec >= j->sh->o->batch || h->w.n >= BATCH_BYTES)
 		batch_send(j, h);
 }
@@ -666,7 +716,7 @@ static void set_add(struct job *j, struct handle *h, const char *key, uint32_t k
 	s = &h->sent[h->nsent++];
 	s->tree = NULL;
 	s->roff = s->rlen = NULL;
-	s->rerouted = 0;
+	s->rhop = NULL;
 	s->nrec = 1;
 	pc_tw_free(&w);
 	if (h->nsent >= h->cap)
@@ -678,6 +728,7 @@ static void sent_free(struct sent *s)
 	free(s->tree);
 	free(s->roff);
 	free(s->rlen);
+	free(s->rhop);
 }
 
 /* the reply map's integer @key, 0 when absent */
@@ -712,11 +763,12 @@ static void drain_reply(struct job *j, struct sent *s, const unsigned char *res,
 	}
 	refused = (unsigned long long)tv_num(&v, 0, "refused");
 	tm = pc_tv_get(&v, 0, "misrouted");
-	if (tm >= 0 && v.n[tm].type == 'a' && !s->rerouted) {
+	if (tm >= 0 && v.n[tm].type == 'a') {
 		unsigned int i;
 
-		/* [index, node] pairs: the record at index goes to the
-		 * handle of the node named, as it was encoded */
+		/* [index, node] pairs: the record at index goes to the handle of the node
+		 * named, as it was encoded - unless it was a re-route already, which stays
+		 * refused: two nodes that disagree on its owner would bounce it forever */
 		for (i = 0; i < v.n[tm].len; i++) {
 			int pair = pc_tv_at(&v, tm, i), t1, t2, midx;
 			long long idx, node;
@@ -731,7 +783,8 @@ static void drain_reply(struct job *j, struct sent *s, const unsigned char *res,
 			idx = v.n[t1].i;
 			node = v.n[t2].i;
 			midx = handle_by_node(sh, (int)node);
-			if (midx < 0 || midx >= j->nh || idx < 0 || idx >= s->nrec)
+			if (midx < 0 || midx >= j->nh || idx < 0 || idx >= s->nrec ||
+			    (s->rhop && s->rhop[idx]))
 				continue;
 			batch_add(j, &j->hs[midx], s->tree + s->roff[idx],
 				s->rlen[idx], NULL, 0, NULL, 0, 0, 0, 0, 1);
@@ -886,14 +939,11 @@ static void *loader(void *arg)
 	char colbuf[64];
 	int i;
 
-	j->nh = sh->nmem ? sh->nmem : 1;
-	j->hs = calloc((size_t)j->nh, sizeof *j->hs);
-	for (i = 0; i < j->nh; i++) {
-		j->hs[i].mem = sh->nmem ? i : -1;
-		j->hs[i].cap = o->depth * (o->via_set ? o->batch : 1);
-		j->hs[i].sent = calloc((size_t)j->hs[i].cap, sizeof *j->hs[i].sent);
+	if (handles_init(j) != 0) {
+		fprintf(stderr, "perfload: out of memory\n");
+		j->failed = 1;
 	}
-	if (sh->nmem && o->route && !o->via_set) {
+	if (!j->failed && sh->nmem && o->route && !o->via_set) {
 		j->disc = dial(sh, o->host, o->port, 1);
 		if (!j->disc)
 			j->failed = 1;
@@ -920,7 +970,7 @@ static void *loader(void *arg)
 			j->bytes += kl + vl;
 			if (o->dry)
 				continue;
-			h = o->via_set ? &j->hs[j->idx % j->nh] : pick(j, colbuf, key);
+			h = o->via_set ? &j->hs[sh->nmem ? j->idx % sh->nmem : 0] : pick(j, colbuf, key);
 			if (o->via_set)
 				set_add(j, h, key, kl, val, vl, exp);
 			else
@@ -944,12 +994,13 @@ static void *loader(void *arg)
 			drain_all(j);
 		chunk_end(j, f);
 	}
-	for (i = 0; i < j->nh; i++) {
+	for (i = 0; j->hs && i < j->nh; i++) {
 		int k;
 
 		pc_tw_free(&j->hs[i].w);
 		free(j->hs[i].roff);
 		free(j->hs[i].rlen);
+		free(j->hs[i].rhop);
 		if (j->hs[i].p)
 			perfd_free(j->hs[i].p);
 		/* a failed run may leave batches sent and never drained */
@@ -1111,12 +1162,33 @@ static void run_pass(pthread_t *th, struct job *jobs, int n, void *(*fn)(void *)
 			pthread_join(th[i], NULL);
 }
 
+/* a secret given as an argument: used from a copy, the argument overwritten - /proc/PID/cmdline
+ * is readable by every local user for as long as the run lasts.  The copies stay reachable. */
+static const char *arg_secret(char *arg)
+{
+	static char *kept[8];
+	static int nkept;
+	char *c = strdup(arg);
+
+	if (!c) {
+		fprintf(stderr, "perfload: out of memory\n");
+		exit(1);
+	}
+	memset(arg, 'x', strlen(arg));
+	if (nkept < 8) {
+		kept[nkept] = c;
+		return kept[nkept++];
+	}
+	return c;
+}
+
 static void usage(FILE *f)
 {
 	fprintf(f, "perfload " VERSION " - load a perfdump file set into a perfcached node or fleet\n"
 		"usage: perfload DIR --to HOST:PORT [options]\n"
 		"  -a SECRET            client secret (default: $PERFCLI_AUTH; none = plaintext)\n"
-		"  --enable SECRET      [secrets] enable - restore needs a privileged connection\n"
+		"  --enable SECRET      [secrets] enable (default: $PERFCLI_ENABLE) - restore needs a\n"
+		"                       privileged connection\n"
 		"  --threads N          loader connections (default 4)\n"
 		"  --batch K            records per restore call (default 256, max 4096)\n"
 		"  --depth D            restore calls in flight per connection (default 8, max 64)\n"
@@ -1152,15 +1224,21 @@ int main(int argc, char **argv)
 	o.verify = 1;
 	o.settle = 1;
 	o.route = 1;
+	/* a connection the daemon reset is an error to report and count, not the end of the
+	 * run: libperfd writes with plain write(), and SIGPIPE would kill it silently */
+	signal(SIGPIPE, SIG_IGN);
 	o.secret = getenv("PERFCLI_AUTH");
+	/* the privilege secret from the environment, as perfcli takes it: an argument is
+	 * readable in /proc for the whole load */
+	o.enable = getenv("PERFCLI_ENABLE");
 	for (i = 1; i < argc; i++) {
 		const char *a = argv[i], *v = i + 1 < argc ? argv[i + 1] : NULL;
 
 		if (!a)
 			break;
 		if (!strcmp(a, "--to") && v) { o.host = v; i++; }
-		else if (!strcmp(a, "-a") && v) { o.secret = v; i++; }
-		else if (!strcmp(a, "--enable") && v) { o.enable = v; i++; }
+		else if (!strcmp(a, "-a") && v) { o.secret = arg_secret(argv[++i]); }
+		else if (!strcmp(a, "--enable") && v) { o.enable = arg_secret(argv[++i]); }
 		else if (!strcmp(a, "--threads") && v) { o.threads = atoi(v); i++; }
 		else if (!strcmp(a, "--batch") && v) { o.batch = atoi(v); i++; }
 		else if (!strcmp(a, "--depth") && v) { o.depth = atoi(v); i++; }
@@ -1214,6 +1292,8 @@ int main(int argc, char **argv)
 		}
 	}
 	if (manifest_read(&sh) != 0)
+		return 1;
+	if (o.cols && cols_missing(&sh, o.cols) != 0)
 		return 1;
 	done_read(&sh);
 	if (learn(&sh, tcols, &ntcols) != 0)

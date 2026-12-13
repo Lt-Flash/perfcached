@@ -125,7 +125,7 @@ keycmp() { # keycmp <when>
 	[ -n "$CDONE" ] && return
 	NM= OM=
 	for n in 1 2 3; do
-		[ "$(w "$(st $n)" 1)" = member ] || continue
+		case "$(w "$(st $n)" 1)" in member|backup) ;; *) continue;; esac   # a follower: 0.7.5.7 says backup for the standby
 		[ "$(bin_of $n)" = new ] && NM=${NM:-$n} || OM=${OM:-$n}
 	done
 	[ -n "$NM" ] && [ -n "$OM" ] || return

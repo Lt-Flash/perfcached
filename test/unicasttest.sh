@@ -111,7 +111,7 @@ if [ -z "$M" ]; then bad "no master found"; else
 fi
 
 echo "--- 4: a joiner whose only seed is a member, not the master"
-M=; S=; for n in 1 2 3; do r=$(role $n); [ "$r" = master ] && M=$n; [ "$r" = member ] && [ -z "$S" ] && S=$n; done
+M=; S=; for n in 1 2 3; do r=$(role $n); [ "$r" = master ] && M=$n; case "$r" in member|backup) [ -z "$S" ] && S=$n;; esac; done
 H0=$(st "${M:-1}" 'r["cluster"]["discovery"]["hints_recv"]')
 conf 4 127.0.31.$S
 start 4

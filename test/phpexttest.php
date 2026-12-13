@@ -176,6 +176,26 @@ foreach ([['plaintext door', $pp, []], ['Noise door', $np, ['secrets' => [$sec]]
         }
         proc_close($c3);
         ok($threw, 'an exception in the callback ends the loop and reaches the caller');
+        // T228: a timeout of INF is "no limit", not a deadline already past; a guard alarm ends
+        // the wait should the publisher never come
+        $guard = function_exists('pcntl_alarm');
+        if ($guard) {
+            pcntl_async_signals(true);
+            pcntl_signal(SIGALRM, function () { throw new RuntimeException('no stop within 30 s'); });
+            pcntl_alarm(30);
+        }
+        $c5 = $pub('php.inf', '$p->publish("php.inf", "stop");');
+        try {
+            $n = $pc->subscribe(['php.inf'], fn($h, $ch, $m) => $m !== 'stop', INF);
+        } catch (\Throwable $e) {
+            $n = get_class($e) . ': ' . substr($e->getMessage(), 0, 60);
+        }
+        if ($guard) {
+            pcntl_alarm(0);
+            pcntl_signal(SIGALRM, SIG_DFL);
+        }
+        proc_close($c5);
+        ok($n === 2, 'subscribe with a timeout of INF waits for its messages: ' . var_export($n, true));
         throws(fn() => $pc->subscribe(["a\x00b"], fn() => true, 0.1), 'ValueError', 'a NUL in a channel name');
         throws(fn() => $pc->subscribe([], fn() => true, 0.1), 'ValueError', 'no channel');
     }
@@ -185,6 +205,14 @@ foreach ([['plaintext door', $pp, []], ['Noise door', $np, ['secrets' => [$sec]]
     ok($pc->get('c', 'bin') === $bin, 'the handle works after a refused call');
     throws(fn() => $pc->get('c', "a\x00b"), 'ValueError', 'a NUL in a key');
     throws(fn() => $pc->mget('c', ['ok', "a\x00b"]), 'ValueError', 'a NUL in an mget key');
+    // T225: a key object's __toString is user code: mget takes the handle only after it ran
+    $hc = new Perfcached('127.0.0.1', $port, $opts + ['persistent' => false]);
+    $closer = new class($hc) {
+        public function __construct(public ?Perfcached $h) {}
+        public function __toString(): string { $this->h->close(); return 'm1'; }
+    };
+    throws(fn() => $hc->mget('c', [$closer]), 'PerfcachedException', 'mget: a key whose __toString closes the handle finds it closed', 9);
+    unset($closer, $hc);
     ok($pc->activeNode() === 0 && $pc->failovers() === 0 && $pc->members() === [] && $pc->routing() === false, 'standalone: no fleet to report');
     $pc->maintain();
     $pc->close();
@@ -226,4 +254,149 @@ throws(fn() => new Perfcached('127.0.0.1', $np, ['secrets' => ['ok', "a\x00b"]])
 throws(fn() => clone $rot, 'Error', 'a handle cannot be cloned');
 throws(fn() => serialize($rot), 'Exception', 'nor serialized');
 ok(Perfcached::VERSION !== '' && Perfcached::LIBPERFD !== '', 'VERSION ' . Perfcached::VERSION . ', LIBPERFD ' . Perfcached::LIBPERFD);
+
+// T223: an element left a PHP reference by a foreach by reference is still a string
+echo "--- references\n";
+$hosts = [' 127.0.0.1 '];
+foreach ($hosts as &$h) { $h = trim($h); }
+$refOk = function (callable $f, string $n): void {
+    try {
+        $f();
+        ok(true, $n);
+    } catch (\Throwable $e) {
+        ok(false, "$n (" . get_class($e) . ': ' . substr($e->getMessage(), 0, 60) . ')');
+    }
+};
+$refOk(fn() => (new Perfcached($hosts, $np, ['secrets' => [$sec], 'persistent' => false]))->ping(), 'a host list whose element is a reference');
+unset($h);
+$secs = [$sec];
+$rs = &$secs[0];
+$refOk(fn() => (new Perfcached('127.0.0.1', $np, ['secrets' => $secs, 'persistent' => false]))->ping(), 'a secrets list whose element is a reference');
+$one = $sec;
+$o = ['secrets' => null, 'name' => 'php-ref', 'persistent' => false];
+$o['secrets'] = &$one;
+$nm = 'php-ref-name';
+$o['name'] = &$nm;
+$refOk(fn() => (new Perfcached('127.0.0.1', $np, $o))->ping(), 'options whose secrets and name are references');
+$chans = ['php.ref'];
+$rc = &$chans[0];
+$refOk(function () use ($rot, $chans) {
+    if ($rot->subscribe($chans, fn() => true, 0.2) !== 0) throw new RuntimeException('a message on a quiet channel');
+}, 'a subscribe list whose element is a reference');
+unset($rs, $rc);
+
+// T227: a signal while subscribe dials, or waits for its confirmations, ends the call as one in the
+// delivery loop does - it returns at once, and PHP runs the handler; it is not taken for a seed that
+// timed out, nor for a refusal
+echo "--- a signal in subscribe\n";
+if (!function_exists('pcntl_signal')) {
+    ok(false, 'no pcntl in this PHP');
+} else {
+    // subscribe dials the handle's seeds in list order, the silent 127.0.0.2 first.  The handle is
+    // built before that seed listens, so its own dial (which starts at a seed picked by pid) is
+    // refused there and always lands on the real node.  A plaintext async handle is ready at TCP
+    // connect, so there the signal lands in the confirmations; on the Noise door the handshake
+    // never ends, so it lands in the dial, and the real node second would be reached on a dial
+    // that took the signal for a seed that timed out - and then wait out the 4 s timeout.
+    $sigIn = function (string $phase, int $port, array $opts) {
+        $hs = $silent = null;
+        try {
+            $hs = new Perfcached(['127.0.0.2', '127.0.0.1'], $port, $opts + ['persistent' => false, 'connect_timeout_ms' => 5000]);
+            $hs->ping();
+            $silent = @stream_socket_server("tcp://127.0.0.2:$port", $en, $es);
+            if ($silent === false) {
+                ok(false, "$phase: a silent seed on 127.0.0.2:$port: $es");
+                return;
+            }
+        } catch (\Throwable $e) {
+            ok(false, "$phase: the handle (" . get_class($e) . ': ' . substr($e->getMessage(), 0, 60) . ')');
+            return;
+        }
+        pcntl_async_signals(true);
+        $alarms = 0;
+        pcntl_signal(SIGALRM, function () use (&$alarms) { $alarms++; });
+        pcntl_alarm(1);
+        $t0 = microtime(true);
+        try {
+            $r = 'returned ' . $hs->subscribe(['php.sig'], fn() => true, 4);
+        } catch (\Throwable $e) {
+            $r = get_class($e) . ': ' . substr($e->getMessage(), 0, 60);
+        }
+        $dt = microtime(true) - $t0;
+        pcntl_alarm(0);
+        pcntl_signal(SIGALRM, SIG_DFL);
+        ok($r === 'returned 0' && $alarms === 1 && $dt < 2.5, sprintf('a signal 1 s into %s: %s after %.2f s'
+            . ' (the 4 s timeout not waited out), the handler ran %d time(s)', $phase, $r, $dt, $alarms));
+        fclose($silent);
+    };
+    $sigIn('the confirmations (a silent plaintext seed)', $pp, []);
+    $sigIn('the dial (a silent seed on the Noise door: the handshake stays pending)', $np, ['secrets' => [$sec]]);
+}
+
+// T224: the pool keys on a hash of length-prefixed fields, and keeps a bounded number of handles
+echo "--- the pool\n";
+$two = new Perfcached('127.0.0.1', $np, ['secrets' => [$sec, 'second'], 'name' => 'php-pool']);
+$two->ping();
+throws(fn() => new Perfcached('127.0.0.1', $np, ['secrets' => ["$sec\x01second"], 'name' => 'php-pool']),
+    'PerfcachedAuthException', 'one secret holding a separator byte is not the pooled handle of two secrets');
+$cap = Perfcached::pool()['max'] ?? 0;
+ok($cap > 0, "the pool says its ceiling: $cap");
+$cap = $cap ?: 32;
+for ($i = 0; $i < 3 * $cap; $i++) {
+    $h = new Perfcached('127.0.0.1', $pp, ['name' => "php-req-$i"]);
+    $h->ping();
+    $h->close();
+}
+unset($h);
+$n = Perfcached::pool()['handles'];
+ok($n <= $cap, "a name per request, " . (3 * $cap) . " requests: the pool holds $n handles, at most $cap");
+$held = [];
+$bad = 0;
+for ($i = 0; $i < $cap + 8; $i++) $held[] = new Perfcached('127.0.0.1', $pp, ['name' => "php-held-$i"]);
+foreach ($held as $h) {
+    try { $h->ping(); } catch (\Throwable $e) { $bad++; }
+}
+$n = Perfcached::pool()['handles'];
+ok($bad === 0 && $n <= $cap, ($cap + 8) . " handles held at once all work ($bad failed), the pool holds $n");
+unset($held, $h);
+
+// T222: each handle carries its own transport failure - two handles that failed in turn are both
+// dialled again on their next call once the node is back, and a constructor's failed dial in
+// between takes nothing off either
+if (isset($argv[9])) {
+    [$bin, $conf, $pid, $pidFile, $logFile] = array_slice($argv, 5, 5);
+    echo "--- a restarted node\n";
+    $up = function () use ($pp): bool {
+        $s = @fsockopen('127.0.0.1', $pp, $en, $es, 0.2);
+        if (!$s) return false;
+        fclose($s);
+        return true;
+    };
+    $bare = ['persistent' => false, 'spares' => Perfcached::SPARES_NONE, 'connect_timeout_ms' => 1000];
+    $ha = new Perfcached('127.0.0.1', $pp, $bare);
+    $hb = new Perfcached('127.0.0.1', $pp, $bare);
+    $ha->ping();
+    $hb->ping();
+    exec('kill -9 ' . (int)$pid);
+    for ($i = 0; $i < 100 && $up(); $i++) usleep(50000);
+    ok(!$up(), 'the plaintext node is down');
+    throws(fn() => $ha->ping(), 'PerfcachedTransportException', 'node down: the first handle fails');
+    throws(fn() => $hb->ping(), 'PerfcachedTransportException', 'and the second');
+    throws(fn() => new Perfcached('127.0.0.1', $pp, $bare), 'PerfcachedTransportException', 'and a new handle');
+    $np2 = (int)shell_exec(escapeshellarg($bin) . ' -f ' . escapeshellarg($conf) . ' > ' . escapeshellarg($logFile) . ' 2>&1 & echo $!');
+    file_put_contents($pidFile, (string)$np2);
+    for ($i = 0; $i < 150 && !str_contains((string)@file_get_contents($logFile), 'perfcached ready'); $i++) usleep(100000);
+    ok($np2 > 0 && $up(), "the node is back (process $np2)");
+    $first = function (Perfcached $h): string {
+        try {
+            $h->ping();
+            return 'ok';
+        } catch (\Throwable $e) {
+            return get_class($e) . ': ' . substr($e->getMessage(), 0, 60);
+        }
+    };
+    $ra = $first($ha);
+    $rb = $first($hb);
+    ok($ra === 'ok' && $rb === 'ok', "each handle's first call after it dials again and works: $ra / $rb");
+}
 exit($fails ? 1 : 0);

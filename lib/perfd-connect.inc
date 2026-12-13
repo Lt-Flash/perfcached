@@ -102,6 +102,8 @@ static int noise_handshake(perfd_t *p, const char *secret, char *why, size_t wca
 		goto out;
 	rc = 0;
 out:
+	/* the ephemeral private key and the chaining key: done with, on success or not */
+	sodium_memzero(&hs, sizeof hs);
 	sodium_memzero(psk, sizeof psk);
 	return rc;
 }
@@ -178,7 +180,7 @@ static int sock_connect(const char *host, int port, const char *unixp,
 	if (unixp) {
 		struct sockaddr_un sa;
 
-		fd = socket(AF_UNIX, SOCK_STREAM, 0);
+		fd = pd_socket(AF_UNIX, SOCK_STREAM);
 		if (fd < 0)
 			return -1;
 		memset(&sa, 0, sizeof sa);
@@ -205,7 +207,7 @@ static int sock_connect(const char *host, int port, const char *unixp,
 		if (getaddrinfo(host, ps, &hints, &res) != 0)
 			return -1;
 		for (ai = res; ai; ai = ai->ai_next) {
-			fd = socket(ai->ai_family, ai->ai_socktype, 0);
+			fd = pd_socket(ai->ai_family, ai->ai_socktype);
 			if (fd < 0)
 				continue;
 			if (connect_bounded(fd, ai->ai_addr, ai->ai_addrlen,
@@ -252,6 +254,8 @@ static perfd_t *conn_ready(perfd_t *p, long long dial_ms)
 	return p;
 }
 
+static void free_now(perfd_t *p);
+
 /* shared by the blocking and the event-loop connect so the two cannot
  * drift on what an option means */
 static perfd_t *pd_alloc(const perfd_opts *opts)
@@ -267,12 +271,20 @@ static perfd_t *pd_alloc(const perfd_opts *opts)
 	}
 	while (o->secrets && o->secrets[nsec])
 		nsec++;
+	/* the handle keeps eight for its standbys and re-dials: a ninth that let the first dial in
+	 * would fail every later one, so more are refused here, not cut */
+	if (nsec > PERFD_MAX_SECRETS) {
+		errk(NULL, PERFD_E_ARG, "at most %d secrets (%d given)", PERFD_MAX_SECRETS, nsec);
+		return NULL;
+	}
 
 	p = calloc(1, sizeof *p);
 	if (!p) {
 		errk(NULL, PERFD_E_NOMEM, "out of memory");
 		return NULL;
 	}
+	pthread_once(&g_fork_once, fork_gen_once);
+	p->fork_gen = g_fork_gen;
 	p->io_ms = o->io_timeout_ms > 0 ? o->io_timeout_ms : DEF_TIMEOUT_MS;
 	p->call_ms = o->call_timeout_ms > 0 ? o->call_timeout_ms :
 		o->call_timeout_ms < 0 ? 0 : 4 * p->io_ms;
@@ -306,10 +318,15 @@ static perfd_t *pd_alloc(const perfd_opts *opts)
 	p->refresh_ms = o->refresh_ms > 0 ? o->refresh_ms : 30000;
 	p->o_connect_ms = o->connect_timeout_ms;
 	p->o_io_ms = o->io_timeout_ms;
-	for (i = 0; i < nsec && i < PERFD_MAX_SECRETS; i++) {
-		p->sec[i] = strdup(o->secrets[i]);
-		if (p->sec[i])
-			p->nsec++;
+	/* every one or none: a gap would shift the list, and hand the children a NULL - plaintext -
+	 * where a secret was */
+	for (i = 0; i < nsec; i++) {
+		if (!(p->sec[i] = strdup(o->secrets[i]))) {
+			free_now(p);
+			errk(NULL, PERFD_E_NOMEM, "out of memory");
+			return NULL;
+		}
+		p->nsec++;
 	}
 	return p;
 }
@@ -408,7 +425,7 @@ static int conn_where(perfd_t *p, int *mine, int *least, int *workers, int *serv
 		pc_tv_get_int(&v, 0, "mine", &m) == 0 && pc_tv_get_int(&v, 0, "least", &l) == 0 &&
 		pc_tv_get_int(&v, 0, "workers", &w) == 0 ? 0 : -1;
 	if (rc == 0)                       /* a daemon older than the field serves */
-		sl = pc_tv_get_str(&v, 0, "state", st, sizeof st - 1);
+		sl = state_word(&v, 0, st, sizeof st - 1);
 	pc_tv_free(&v);
 	free(res);
 	if (rc == 0) {
@@ -515,27 +532,22 @@ void perfd_free_value(void *buf)
 
 static void free_now(perfd_t *p)
 {
-	if (p) {
-		free(p->enable_sec);
-		free(p->conn_name);
-	}
 	int i;
 
 	if (!p)
 		return;
+	sec_free(p->enable_sec);
+	free(p->conn_name);
 	for (i = 0; i < p->nspare; i++)      /* standbys go too */
 		perfd_free(p->spare[i]);
 	p->nspare = 0;
 	for (i = 0; i < p->ndial; i++)
 		perfd_free(p->dial[i].c);
 	p->ndial = 0;
-	for (i = 0; i < p->nsec; i++) {
+	for (i = 0; i < p->nsec; i++)
 		/* the lib re-derives the PSK per handshake, so the
 		 * raw copies must live until close - which is now */
-		if (p->sec[i])
-			sodium_memzero(p->sec[i], strlen(p->sec[i]));
-		free(p->sec[i]);
-	}
+		sec_free(p->sec[i]);
 	if (p->udp) {
 		udp_drop(p, 0);
 		free(p->udp->tree);
@@ -550,20 +562,55 @@ static void free_now(perfd_t *p)
 	free(p->wsc);
 	free(p->tvn);
 	free(p->hints);
+	/* the queue keeps every frame it sent, an enable's secret among them */
+	if (p->q)
+		sodium_memzero(p->q, p->qcap);
 	free(p->q);
 	free(p->ids);
+	if (p->w_secret) {             /* an enable frame not yet drained */
+		if (p->w)
+			sodium_memzero(p->w, p->wcap);
+		if (p->wst)
+			sodium_memzero(p->wst, p->wstcap);
+	}
 	free(p->w);
 	free(p->wst);
 	free(p->cin);
 	free(p->calls);
 	free(p->nj);
+	/* the session keys, and whatever the handshake left, go with the handle */
+	sodium_memzero(&p->cs_send, sizeof p->cs_send);
+	sodium_memzero(&p->cs_recv, sizeof p->cs_recv);
+	sodium_memzero(&p->hs, sizeof p->hs);
 	free(p);
+}
+
+/* a child forked inside a callback may never return to the dispatcher that would free its copy,
+ * and every other call on that copy is refused: its sockets close now, so the daemon sees EOF when
+ * the parent closes.  The struct stays for a dispatcher the child does return to, which sees
+ * free_req, stops, and frees the rest (free_now finds fd -1 and no standbys) */
+static void child_close(perfd_t *p)
+{
+	int i;
+
+	for (i = 0; i < p->nspare; i++)
+		perfd_free(p->spare[i]);
+	p->nspare = 0;
+	for (i = 0; i < p->ndial; i++)
+		perfd_free(p->dial[i].c);
+	p->ndial = 0;
+	udp_drop(p, 0);
+	if (p->fd >= 0)
+		close(p->fd);
+	p->fd = -1;
 }
 
 void perfd_free(perfd_t *p)
 {
 	if (p && p->disp > 0) {
 		p->free_req = 1;
+		if (p->fork_gen != g_fork_gen)
+			child_close(p);
 		return;
 	}
 	free_now(p);

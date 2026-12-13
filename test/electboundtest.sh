@@ -93,7 +93,7 @@ n=$(grep -c "without taking mastership - promoting instead" "$D/n2.log")
 	|| bad "the bound ran out $n times before node 2 claimed a term: $(grep -h -e 'promoting instead' -e 'claimed mastership' "$D/n2.log" | cut -c1-90 | tr '\n' '|')"
 
 echo "--- 2: node 3 follows"
-wait_for 15 '[ "$(role 3)" = member ] && [ "$(st 3 "r[\"cluster\"][\"map\"][\"master\"]")" = "$(st 2 "r[\"cluster\"][\"node\"]")" ]' \
+wait_for 15 'case "$(role 3)" in member|backup) true;; *) false;; esac && [ "$(st 3 "r[\"cluster\"][\"map\"][\"master\"]")" = "$(st 2 "r[\"cluster\"][\"node\"]")" ]' \
 	&& ok "node 3 is a member of node 2's fleet" \
 	|| bad "node 3: role $(role 3), map master $(st 3 'r["cluster"]["map"]["master"]') (node 2 is $(st 2 'r["cluster"]["node"]'))"
 [ "$(st 2 'r["cluster"]["cluster_id"]')" = "$C0" ] && ok "the cluster id is unchanged" \

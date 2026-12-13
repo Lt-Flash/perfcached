@@ -72,7 +72,8 @@ def until(pred, secs):
     return -1
 def formed():
     c = [cl(n) for n in (M, A, B)]
-    return [x.get("role") for x in c] == ["master", "member", "member"] and \
+    # one master, the others follow it: cluster.role is master, backup or member
+    return c[0].get("role") == "master" and all(x.get("role") in ("member", "backup") for x in c[1:]) and \
         len({x.get("node") for x in c}) == 3 and all((x.get("map") or {}).get("usable") for x in c)
 def claim(nodeid, ident, secs):
     cid = cl(M).get("cluster_id", "")
@@ -84,7 +85,7 @@ out("FORMED", until(formed, 40) >= 0)
 idA, idB = cl(A).get("node"), cl(B).get("node")
 out("IDS0", "%s/%s/%s" % (cl(M).get("node"), idA, idB))
 ps = claim(idA, "00" * 16, 10)
-moved = until(lambda: cl(A).get("node") not in (None, idA) and cl(A).get("role") == "member", 9)
+moved = until(lambda: cl(A).get("node") not in (None, idA) and cl(A).get("role") in ("member", "backup"), 9)
 out("A_NEW", "%d %s->%s" % (int(moved * 1000) if moved >= 0 else -1, idA, cl(A).get("node")))
 for p in ps: p.wait()
 ps = claim(idB, "ff" * 16, 6)
@@ -114,7 +115,7 @@ A=$(val A_NEW); MS=$(num "${A%% *}")
 	&& ok "its id claimed under a lower identity: node 1 re-joined under another ($A ms)" \
 	|| bad "its id claimed under a lower identity, node 1: $A; $(grep -hE 'claimed by|re-joining|joined as' "$D/n1.log" | tail -2 | sed 's/.*cluster: //' | tr '\n' '|' | cut -c1-200)"
 B=$(val B_KEPT)
-[ "${B%%->*}" = "$(echo "$B" | sed 's/.*->\([0-9]*\) .*/\1/')" ] && [ "${B##* }" = member ] && ! grep -q "re-joining for an id" "$D/n2.log" \
+[ "${B%%->*}" = "$(echo "$B" | sed 's/.*->\([0-9]*\) .*/\1/')" ] && case "${B##* }" in member|backup) true;; *) false;; esac && ! grep -q "re-joining for an id" "$D/n2.log" \
 	&& ok "its id claimed under a higher identity: node 2 kept it ($B) - one holder moves, not both" \
 	|| bad "under a higher identity node 2 moved too: $B"
 S=$(num "$(val SETTLED)")

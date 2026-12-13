@@ -3,6 +3,10 @@
 # it readable by the perfcached-dashboard user only (chown
 # perfcached-dashboard, chmod 600) and set the secret.
 #
+# Values are read as perfcached.conf reads them: a value in double quotes
+# is taken whole ('#' and blanks included), an unquoted '#' starts a
+# comment, and a number must be a whole number within its setting's range.
+#
 # The dashboard is a client of the fleet's native door through libperfd,
 # with the same client secret perfcli uses; the page it serves is the
 # status page, its figures read from whichever member is selected.
@@ -47,7 +51,13 @@ secret = change-me
 #ddl_timeout_s = 60
 
 # wrong enable secrets from one address before it is locked out, and for
-# how long
+# how long.  They are counted over all addresses too: 8 x lockout_after
+# wrong secrets within lockout_s, from anyone, lock every address out of a
+# new session for lockout_s - a client spread over many addresses gets no
+# more guesses.  That lockout spares this host (a loopback connection that
+# is not a trusted_proxy) and any address that opened a session within the
+# last 10 x lockout_s; their own lockout above still holds.  A try while no
+# member is reachable (503) is not a wrong secret.
 #lockout_after = 5
 #lockout_s = 60
 

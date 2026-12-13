@@ -1,3 +1,79 @@
+========================== Release 0.7.5.7 =============================
+
+2026-12-12  Yury Kirsanov
+        * [upgrade] 0.7.5.x to 0.7.5.7 is a rolling restart: members
+          first, the master last, one node at a time, each once its
+          stats.cluster.restart.safe says so.  libperfd 0.7.6.4 is a
+          drop-in update (same soname); php-perfcached 0.3.0 needs
+          libperfd 0.7.6.4.  Check perfcached-dashboard.conf: a secret
+          holding '#' must be quoted.
+        * [stats] cluster.role names the backup: master, backup or
+          member (joining before admission), the same word /members
+          gives each node.  It said member for the backup too, so a
+          tool reading it could not tell the standby from the rest.
+        * [perfcli] upgrade rolls the members, then the backup, the
+          master last.  It ranked the backup between them already, but
+          read the role from cluster.role, which never said backup, so
+          the backup was switched as a member, by its node id.  A
+          roll from 0.7.5.6 or older still orders the members by id: those
+          nodes say member for the backup.
+        * [libperfd] A handle used in a child after fork() now fails
+          with PERFD_E_STATE instead of sharing its parent's connection
+          and encryption state; dial again in the child.  Sockets are
+          close-on-exec.  An allocation failure is PERFD_E_NOMEM and no
+          longer marks a node down or moves the handle; perfd_keys fails
+          as a whole on a bad element; a NULL argument where a value
+          is required is PERFD_E_ARG (as perfd.h lists them); more
+          than eight secrets is refused.  WEIGHTED
+          routing no longer divides by zero on very large free_mb; the
+          member list is parsed in one pass.  Session keys and the
+          enable secret are wiped from every queue and buffer.  A
+          bare handle shows a member up again once it is back.
+          perfd_error(NULL) is per thread.  The header documents the
+          blocking name lookup of perfd_connect_async.
+        * [perfcli] Numbers and -p are read strictly: 1h, 5x or a
+          value out of range is a usage error.  After a lost connection
+          only reads and writes that are safe twice are sent again.  An
+          enable secret with a quote or backslash works.  A line over
+          1 MB in pipe mode is dropped whole.  The line editor moves by
+          whole UTF-8 characters, ignores unknown key sequences and
+          restores the terminal on SIGTERM.  -a and -E arguments are
+          blanked from the process list; SIGPIPE no longer kills it,
+          and once its output is gone it stops sending and exits 1.
+        * [perfcli] upgrade: one driver per journal (a second is
+          refused), a journal line that cannot be written stops the
+          roll, a plan with a blank in a path is refused, an abort also
+          stops a rollback, and a fleet over 64 members is refused.
+          ready_s=, gate_s= and epoch= are read strictly.  The switch
+          hook and tar get the default SIGPIPE and SIGCHLD.  A rollback
+          whose journal could not be written exits 1.
+        * [perfdump] [perfload] A path too long for the buffer, or a
+          collection name with '/', opens no file; --inspect refuses a
+          manifest that is not a regular file; an unknown name in
+          --collections is an error.  perfload's --no-route uses its own
+          connection, re-routes each record by its owner's node id and
+          re-sends only records on their first hop.  Both ignore
+          SIGPIPE, blank -a and --enable from the process list, and
+          read their children's exit status when SIGCHLD is ignored.
+        * [dashboard] The config file follows the daemon's value rule
+          (quoted secrets keep '#' and blanks; numbers are validated).
+          The login lockout never evicts a locked address.  Wrong
+          secrets from all addresses together are limited too: past
+          that budget only this host and addresses that logged in
+          within the last 10 x lockout_s are let in.  A login that
+          fails because no member answers is not counted (503).  The
+          admin image writes the secret quoted.
+        * [page] A collection named constructor or __proto__ renders;
+          values from the server are escaped.
+        * [php] Each handle keeps its own transport failure; PHP
+          references are accepted in arrays and options; mget with a
+          key object that closes the handle no longer uses it freed;
+          the persistent pool's key is a hash (no secret kept in the
+          table) and the pool holds at most 32 (pool()['max']);
+          subscribe stops on a signal, takes INF as no limit and maps
+          failures to the right exception.  Symfony: ids up to 4096
+          bytes, and an id the extension refuses reads as a miss.
+
 ========================== Release 0.7.5.6 =============================
 
 2026-12-11  Yury Kirsanov

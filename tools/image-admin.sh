@@ -33,6 +33,11 @@ r=$($E run --rm "$TAG" 2>&1); rc=$?
 [ $rc = 2 ] && echo "$r" | grep -q "PCD_SEEDS" && echo "  ok   nothing to serve: refused (rc 2)" || { echo "image-admin: an empty container should refuse: rc $rc: $r"; exit 1; }
 r=$($E run --rm -e PCD_SEEDS=127.0.0.1:6479 -e PCD_SECRET=x "$TAG" sh -c 'sed -n "s/^seed = //p;s/^listen = //p;s/^trusted_proxy = //p" /etc/perfcached/perfcached-dashboard.conf' 2>&1)
 echo "$r" | grep -q "^127.0.0.1:6479" && echo "$r" | grep -q "^127.0.0.1:8090" && echo "$r" | grep -q "^127.0.0.1$" && echo "  ok   the config renders from the environment (seed, loopback listen, trusted proxy)" || { echo "image-admin: the rendered config: $(echo "$r" | tr '\n' '|')"; exit 1; }
+# the secret is written quoted, so the dashboard reads it whole: '#', blanks, '"' and '\' included
+r=$($E run --rm -e PCD_SEEDS=127.0.0.1:6479 -e 'PCD_SECRET= a"b\c #d ' "$TAG" sh -c 'sed -n "s/^secret = //p" /etc/perfcached/perfcached-dashboard.conf' 2>&1)
+[ "$r" = '" a"b\c #d "' ] && echo "  ok   the secret is rendered quoted and whole" || { echo "image-admin: the rendered secret: [$r]"; exit 1; }
+r=$($E run --rm -e PCD_SEEDS=127.0.0.1:6479 -e "PCD_SECRET=$(printf 'a\nb')" "$TAG" true 2>&1); rc=$?
+[ $rc = 2 ] && echo "$r" | grep -q "line break" && echo "  ok   a secret with a line break: refused (rc 2)" || { echo "image-admin: a secret with a line break: rc $rc: $r"; exit 1; }
 r=$($E run --rm -e PCD_SEEDS=127.0.0.1:6479 -e PCD_SECRET=x -e PCD_FRONT_PROXY=yes "$TAG" sh -c 'grep -c "X-Forwarded-For \$http_x_forwarded_for" /run/nginx/nginx.conf; grep -c proxy_add_x_forwarded_for /run/nginx/nginx.conf' 2>&1 | tr '\n' ' ')
 [ "$r" = "1 0 " ] && echo "  ok   PCD_FRONT_PROXY=yes: nginx passes X-Forwarded-For through" || { echo "image-admin: the front-proxy nginx config: '$r'"; exit 1; }
 # only this version's image is left: podman's docker-archive will not overwrite an archive, and the CI

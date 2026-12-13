@@ -742,6 +742,29 @@ int main(void)
 	tick(1);
 	CHK(becomes == 1, "this node the standby: promotes over a higher address");
 
+	/* /stats cluster.role says backup from this flag: it must be /members' test exactly -
+	 * the valid map naming this node - never the node's own pick or a stale map */
+	world(PC_ROLE_MEMBER, 9);
+	peer(0, 2, 2);
+	C.master_id = 7;
+	C.master_addr = addr(7);
+	C.map_valid = 1;
+	C.map.backup_id = 1;
+	tick(1);
+	CHK(C.st.role == PC_ROLE_MEMBER && C.st.self_backup == 1,
+		"the published copy: a member the valid map names as standby is the backup");
+	C.map.backup_id = 2;
+	C.master_seen_ms = now + 1000;
+	tick(1);
+	CHK(C.st.self_backup == 0, "the map names another node: not the backup");
+	C.map_valid = 0;
+	C.map.backup_id = 1;
+	C.backup_id = 1;
+	C.master_seen_ms = now + 1000;
+	tick(1);
+	CHK(C.st.self_backup == 0, "no valid map: not the backup, whatever the node's own pick says");
+	C.backup_id = 0;
+
 	printf("--- F: the tick - purge, master, joining\n");
 	world(PC_ROLE_MASTER, 1);
 	peer(0, 2, 2);

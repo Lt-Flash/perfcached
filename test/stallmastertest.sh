@@ -67,6 +67,8 @@ def call(n, req):
         return {"_err": type(e).__name__}
 def stats(n): r = call(n, {"method": "stats"}); return r.get("result", r)
 def role(n): return (stats(n).get("cluster") or {}).get("role")
+# not the master: cluster.role is master, backup or member - a follower is either of the last two
+def fol(n): return role(n) in ("member", "backup")
 def master_of(n): return (stats(n).get("cluster") or {}).get("master")
 def members(n): r = call(n, {"method": "members"}); r = r.get("result", r); return r.get("members") or []
 def out(k, v): print("%s=%s" % (k, str(v).replace("\n", " "))); sys.stdout.flush()
@@ -86,7 +88,7 @@ def comm_tid(pid, comm):
         except Exception: pass
     return None
 
-until(lambda: role(M) == "master" and role(A) == "member" and role(B) == "member"
+until(lambda: role(M) == "master" and fol(A) and fol(B)
       and len(members(A)) == 3 and len(members(B)) == 3, 40)
 out("ROLES0", "%s/%s/%s" % (role(M), role(A), role(B)))
 call(M, {"method": "set", "params": {"col": "c", "key": "held-by-master", "value": "vm"}})
@@ -114,8 +116,8 @@ while time.time() - t0 < 22:
     time.sleep(0.4)
 out("NEW_MASTER_AFTER_MS", t_new); out("NEW_MASTER", newm[0] if newm else "none")
 other = B if newm == A else A
-until(lambda: master_of(A) == master_of(B) and master_of(A) is not None and role(other) == "member", 6)
-out("AGREE", "A says %s, B says %s; %s is member" % (master_of(A), master_of(B), "other" if role(other) == "member" else other[0] + "=" + str(role(other))))
+until(lambda: master_of(A) == master_of(B) and master_of(A) is not None and fol(other), 6)
+out("AGREE", "A says %s, B says %s; %s is member" % (master_of(A), master_of(B), "other" if fol(other) else other[0] + "=" + str(role(other))))
 out("OLD_LISTED", json.dumps([(m.get("state"), m.get("reason", "")[:40], m.get("gone_s")) for m in members(newm or A) if not m.get("self") and m.get("state") not in ("ready",)]))
 r = call(M, {"method": "get", "params": {"col": "c", "key": "held-by-master"}}); r = r.get("result", r)
 out("OLD_READ", r.get("value"))
@@ -134,7 +136,7 @@ while time.time() - t0 < FREEZE / 1000.0 + 1:
 out("DOUBLE", "%d of %d samples" % (double, samples))
 
 until(lambda: os.path.exists(ctl + ".ack") and open(ctl + ".ack").read().split()[1:2] == ["released"], 10)
-ty = until(lambda: role(M) == "member", 15)
+ty = until(lambda: fol(M), 15)
 out("OLD_YIELDED_AFTER_MS", int(ty * 1000) if ty >= 0 else -1)
 out("OLD_YIELD_LINE", subprocess.run(["grep", "-m1", "stepping down\\|yielding mastership", logdir + "/n9.log"], stdout=subprocess.PIPE).stdout.decode().strip()[-100:])
 out("OLD_DEMOTIONS", (stats(M).get("cluster") or {}).get("demotions"))
@@ -165,7 +167,7 @@ wait_ready "$D/n1.log" && wait_ready "$D/n2.log" || { bad "the members did not s
 PIDS="$PIDS $!"
 python3 "$DRV" "$CLI" "$SEC" "$D/ctl" "$D" > "$D/out" 2>&1
 
-[ "$(val ROLES0)" = "master/member/member" ] && ok "three nodes: the founder (highest address) is master, two members (the control)" \
+val ROLES0 | grep -qxE 'master/(member|backup)/(member|backup)' && ok "three nodes: the founder (highest address) is master, the others follow it (the control): $(val ROLES0)" \
 	|| bad "the fleet did not form as expected: $(val ROLES0) $(tail -1 "$D/out")"
 [ "$(val PREMISE)" = ok ] && ok "the master's pc-cluster is stopped and its pc-beat runs - one thread wedged, the process alive" \
 	|| bad "the premise failed: $(val PREMISE)"

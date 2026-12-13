@@ -19,6 +19,9 @@ class PerfcachedAdapter extends AbstractAdapter
     /** The largest record, less its 28-byte header: key and value together fit this */
     public const MAX_KEY_AND_VALUE = 262052;
 
+    /** The longest key the extension takes: Symfony hashes a longer id down to this */
+    public const MAX_ID_LENGTH = 4096;
+
     /** Keys listed and deleted per pass of clear() */
     private const CLEAR_BATCH = 10000;
 
@@ -35,6 +38,7 @@ class PerfcachedAdapter extends AbstractAdapter
         $this->client = $client;
         $this->collection = $collection;
         $this->marshaller = $marshaller ?? new DefaultMarshaller();
+        $this->maxIdLength = self::MAX_ID_LENGTH;
         parent::__construct($namespace, $defaultLifetime);
     }
 
@@ -44,10 +48,14 @@ class PerfcachedAdapter extends AbstractAdapter
             return [];
         }
         try {
-            $got = $this->client->mget($this->collection, array_values($ids));
-        } catch (\PerfcachedRefusedException $e) {
-            // a node did not answer in time, which is no miss: once more
-            $got = $this->client->mget($this->collection, array_values($ids));
+            try {
+                $got = $this->client->mget($this->collection, array_values($ids));
+            } catch (\PerfcachedRefusedException $e) {
+                // a node did not answer in time, which is no miss: once more
+                $got = $this->client->mget($this->collection, array_values($ids));
+            }
+        } catch (\ValueError $e) {
+            throw self::refused($e);
         }
         $out = [];
         foreach ($got as $id => $value) {
@@ -60,7 +68,11 @@ class PerfcachedAdapter extends AbstractAdapter
 
     protected function doHave(string $id): bool
     {
-        return $this->client->exists($this->collection, $id);
+        try {
+            return $this->client->exists($this->collection, $id);
+        } catch (\ValueError $e) {
+            throw self::refused($e);
+        }
     }
 
     protected function doClear(string $namespace): bool
@@ -92,8 +104,12 @@ class PerfcachedAdapter extends AbstractAdapter
 
     protected function doDelete(array $ids): bool
     {
-        foreach ($ids as $id) {
-            $this->client->del($this->collection, $id);
+        try {
+            foreach ($ids as $id) {
+                $this->client->del($this->collection, $id);
+            }
+        } catch (\ValueError $e) {
+            throw self::refused($e);
         }
         return true;
     }
@@ -111,13 +127,20 @@ class PerfcachedAdapter extends AbstractAdapter
             }
             try {
                 $this->client->set($this->collection, $id, $value, max(0, $lifetime));
-            } catch (\PerfcachedException $e) {
+            } catch (\PerfcachedException|\ValueError $e) {
                 $this->log(LogLevel::ERROR, sprintf('perfcached: key "%s" of %d bytes not stored: %s',
                     $id, $size, $e->getMessage()));
                 $failed[] = $id;
             }
         }
         return $failed ?: true;
+    }
+
+    // an id the extension refuses (a NUL byte in it) is a ValueError, an \Error that
+    // AbstractAdapter's catch (\Exception) blocks pass by: as an exception it is a logged miss
+    private static function refused(\ValueError $e): \PerfcachedException
+    {
+        return new \PerfcachedArgumentException('perfcached: ' . $e->getMessage(), 6, $e);
     }
 
     private function tooBig(string $id, int $size): void

@@ -1,3 +1,15 @@
+php-perfcached (0.3.0-1) unstable; urgency=medium
+
+  * Each handle keeps its own transport failure; PHP references accepted
+    in arrays and options; mget no longer uses a handle a key object
+    closed; the persistent pool's key is a hash and the pool holds at
+    most 32 (pool()['max']); subscribe stops on a signal, takes INF as
+    no limit and throws the matching exception.  Symfony adapter: ids up
+    to 4096 bytes, an id the extension refuses reads as a miss.  Needs
+    libperfd 0.7.6.4.
+
+ -- Yury Kirsanov <yury@kfi.net.au>  Sat, 12 Dec 2026 12:00:00 +1100
+
 php-perfcached (0.2.0-1) unstable; urgency=medium
 
   * keys() takes a fourth, by-reference argument: complete, false when the

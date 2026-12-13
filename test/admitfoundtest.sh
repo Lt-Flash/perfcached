@@ -78,7 +78,7 @@ fleet() { # fleet <nodes...>: every one a member or the master, one cluster id, 
 	n=$#; want=$((n - 1)); ids=
 	for i in "$@"; do
 		[ "$(up $i)" = $want ] || return 1
-		case "$(role $i)" in master|member) ;; *) return 1;; esac
+		case "$(role $i)" in master|backup|member) ;; *) return 1;; esac
 		ids="$ids
 $(cid $i)"
 	done
@@ -154,7 +154,7 @@ grep -q "founded the cluster" "$D/n9.log" && bad "B. node 9 founded: $(grep -m1 
 	|| ok "B. node 9 never founded"
 NM=0
 for n in $OTHERS; do [ "$(role $n)" = master ] && NM=$n; done
-[ "$NM" != 0 ] && [ "$(role 9)" = member ] && ok "B. the members elected node $NM; node 9 is its member" \
+[ "$NM" != 0 ] && case "$(role 9)" in member|backup) true;; *) false;; esac && ok "B. the members elected node $NM; node 9 follows it ($(role 9))" \
 	|| bad "B. masters after the kill: survivors' master $NM, node 9 $(role 9)"
 if [ "$NM" != 0 ]; then
 	lo=$(grep -n "cluster: admission open" "$D/n$NM.log" | head -1 | cut -d: -f1)

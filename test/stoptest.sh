@@ -37,9 +37,9 @@ make -C "$D/t" -j"$(nproc 2>/dev/null || echo 4)" perfcached > "$D/build2.log" 2
 	echo "the S233 variant did not build:"; tail -5 "$D/build2.log"; exit 1; }
 cp "$D/t/perfcached" "$D/perfcached.s233old"
 # and perfcli reverted: resends anything after a redial, 30 s timeout for all
-sed -i 's/if (unsafe_twice(method)) {/if (0 \&\& unsafe_twice(method)) {/' "$D/t/cli/perfcli.c"
+sed -i 's/if (!resend_safe(method)) {/if (0 \&\& !resend_safe(method)) {/' "$D/t/cli/perfcli.c"
 sed -i 's/o.io_timeout_ms = 125000;/o.io_timeout_ms = 30000;/' "$D/t/cli/perfcli.c"
-grep -q "if (0 && unsafe_twice(method)) {" "$D/t/cli/perfcli.c" && grep -q "o.io_timeout_ms = 30000;$" "$D/t/cli/perfcli.c" ||
+grep -q "if (0 && !resend_safe(method)) {" "$D/t/cli/perfcli.c" && grep -q "o.io_timeout_ms = 30000;$" "$D/t/cli/perfcli.c" ||
 	{ echo "the perfcli sed missed"; exit 1; }
 make -C "$D/t" perfcli > "$D/build3.log" 2>&1 || {
 	echo "the perfcli variant did not build:"; tail -5 "$D/build3.log"; exit 1; }
@@ -187,7 +187,7 @@ formed() {
 			f="$f $(call $p '{"method":"stats"}' | python3 -c 'import json,sys
 try:
     c = json.load(sys.stdin)["result"]["cluster"]; m = c.get("map") or {}
-    print("%s/%s/%s" % (c.get("role") in ("member", "master"), m.get("usable"), m.get("seq")))
+    print("%s/%s/%s" % (c.get("role") in ("member", "backup", "master"), m.get("usable"), m.get("seq")))
 except Exception:
     print("x")' 2>/dev/null)"
 		done
@@ -346,7 +346,7 @@ all_down() { i=0
 	done; }
 # node 3 admitted: a queued joiner already follows the map but is in no peer table, so node 1's
 # fleet stop would not ask it
-joined3() { [ "$(cl 17341 peers_up)" = 2 ] && case "$(cl 17343 role)" in member|master) true;; *) false;; esac; }
+joined3() { [ "$(cl 17341 peers_up)" = 2 ] && case "$(cl 17343 role)" in member|backup|master) true;; *) false;; esac; }
 split_fleet() { # split_fleet <binary>: nodes 1+2, then 3 with term 50
 	for n in 1 2 3; do stop_kill $n; done
 	rm -rf "$D"/wal1 "$D"/wal2 "$D"/wal3 "$D"/n1.log "$D"/n2.log "$D"/n3.log "$D"/*.readies

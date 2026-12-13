@@ -287,6 +287,11 @@ PYEOF
 )
 	[ "$RB" = "records=2000 bad=0" ] && ok "the chunk files hold every record once, values, versions and absolute expiries agreeing with the verb" \
 		|| bad "chunk files: $RB"
+	# T213: a --collections name the node does not hold fails the run, by name - not a dump without it
+	"$TOOL" --from 127.0.0.1:17643 --collections dc,nosuch --threads 1 --zstd 0 --out "$D/dumpx" > "$D/dumpx.out" 2>&1; rc=$?
+	[ $rc -ne 0 ] && grep -q "names 'nosuch'" "$D/dumpx.out" \
+		&& ok "T213: --collections dc,nosuch fails and names nosuch (rc=$rc)" \
+		|| bad "T213: --collections dc,nosuch: rc=$rc $(tr '\n' '|' < "$D/dumpx.out" | cut -c1-200)"
 	# a manifest's file names reach no shell - a quote runs nothing, a path is refused
 	mkdir -p "$D/evil"
 	cat > "$D/evil/manifest.json" <<'EOF'

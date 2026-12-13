@@ -11,6 +11,24 @@ static void pipeline_drop(perfd_t *p)
 {
 	p->nids = p->idhead = 0;
 	p->qlen = 0;
+	q_wipe(p);
+}
+
+/* the link itself failed - the transport, or a stream this library could not read - so another member
+ * may carry the call; an allocation that failed here says nothing of the node, and the request it
+ * carried may well have been applied */
+static int link_died(const perfd_t *t)
+{
+	return t->poisoned && (t->err_kind == PERFD_E_TRANSPORT || t->err_kind == PERFD_E_PROTOCOL);
+}
+
+/* typed calls between perfd_append and perfd_next_reply are refused before anything else runs: an
+ * expelled node's failover, or a move to another member, would drop the pipeline in flight */
+static int pipeline_refused(perfd_t *p)
+{
+	if (p->nids - p->idhead || p->qlen)
+		return errk(p, PERFD_E_STATE, "pipeline in progress");
+	return 0;
 }
 
 /* one-shot on a data verb: refuse mid-pipeline, send, collect.
@@ -89,8 +107,15 @@ static void spread_apply(perfd_t *p)
 	if (i < 0)
 		return;
 	c = p->spare[i];
-	if (probe_child(p, c) != 0)
+	if (probe_child(p, c) != 0) {
+		/* a dead standby is retired, as failover and maybe_ping retire one: left in the table
+		 * it would hide its member from warm_spares and fail this probe every second */
+		if (c->poisoned) {
+			member_down(p, c->active_node, "probe: ", perfd_error(c));
+			route_retire(p, c);
+		}
 		return;
+	}
 	/* a node still starting does not list itself: the standby keeps its name */
 	node = c->active_node;
 	learned = learn_members(c);
@@ -177,6 +202,8 @@ static int bin_roundtrip_body(perfd_t *p, int verb, const char *col,
 	struct pd_first f;
 	int rc, died;
 
+	if (pipeline_refused(p) != 0)
+		return -1;
 	if (p->active_stale && !p->is_child) {
 		p->active_stale = 0;
 		if (failover(p) == 0)          /* it was expelled */
@@ -209,9 +236,9 @@ static int bin_roundtrip_body(perfd_t *p, int verb, const char *col,
 			after_routed(p, t);
 			return 0;
 		}
-		if (!t->poisoned && !not_ready_refusal(t))
+		if (!link_died(t) && !not_ready_refusal(t))
 			return errk(p, perfd_error_kind(t), "%s", perfd_error(t));
-		died = t->poisoned;
+		died = link_died(t);
 		if (!died)                     /* not READY: this node answers */
 			member_down(p, t->active_node, "", perfd_error(t));
 		if (died && t->reply_late && !bin_verb_reads(verb)) {
@@ -256,7 +283,7 @@ static int bin_roundtrip_body(perfd_t *p, int verb, const char *col,
 			first_report(p, &f, 1);
 		return rc;
 	}
-	if (!p->poisoned || p->is_child || !p->nmem)
+	if (!link_died(p) || p->is_child || !p->nmem)
 		return rc;
 	if (p->reply_late && !bin_verb_reads(verb))
 		return late_refusal(p, p);
@@ -284,6 +311,14 @@ static int hook_refused(perfd_t *p)
 		"runs - deliveries between calls (perfd_maintain) may");
 }
 
+/* a blocking call reads with the blocking fill(): on an event-loop handle's socket it fails a record
+ * that has not all arrived, or parks a reply its callback then never sees */
+static int async_refused(perfd_t *p)
+{
+	return errk(p, PERFD_E_STATE, "a blocking call on an event-loop handle (perfd_connect_async) - "
+		"use perfd_submit or perfd_submit_kv");
+}
+
 static int bin_roundtrip(perfd_t *p, int verb, const char *col,
 		const char *key, const void *val, size_t vlen,
 		long long by, long long ttl, char **out, size_t *outlen)
@@ -292,6 +327,10 @@ static int bin_roundtrip(perfd_t *p, int verb, const char *col,
 
 	if (p->hook_refuses)
 		return hook_refused(p);
+	if (p->async)
+		return async_refused(p);
+	if (pd_forked(p))
+		return -1;
 	p->in_call++;
 	rc = bin_roundtrip_body(p, verb, col, key, val, vlen, by, ttl, out, outlen);
 	p->in_call--;
@@ -314,17 +353,24 @@ int perfd_append(perfd_t *p, const char *method, const char *params_json)
 	if (json_to_tree(p, params_json, &w) != 0)
 		return -1;
 	rc = enqueue_cmd(p, method, w.b, w.n);
+	if (w.b && method && !strcmp(method, "enable"))
+		sodium_memzero(w.b, w.n);      /* the params tree holds the secret */
 	pc_tw_free(&w);
 	return rc;
 }
 
 int perfd_flush(perfd_t *p)
 {
+	if (p->async)
+		return async_refused(p);
+	if (pd_forked(p))
+		return -1;
 	if (p->poisoned)
 		return errk(p, PERFD_E_TRANSPORT, "connection poisoned");
 	if (p->qlen && send_bytes(p, p->q, p->qlen) != 0)
 		return -1;
 	p->qlen = 0;
+	q_wipe(p);                     /* sent: an enable's secret is not left in the queue */
 	return 0;
 }
 
@@ -337,6 +383,8 @@ unsigned char *perfd_next_reply_tree(perfd_t *p, size_t *outlen)
 		errk(p, PERFD_E_STATE, "flush before collecting replies");
 		return NULL;
 	}
+	if (pd_forked(p))              /* the parent's replies are not the child's */
+		return NULL;
 	if (collect_head(p, &r, &n) != 0)
 		return NULL;
 	if (outlen)
@@ -370,6 +418,8 @@ static int roundtrip_once(perfd_t *p, const char *method,
 		const unsigned char *tree, size_t tlen, char **out,
 		size_t *outlen)
 {
+	int rc;
+
 	*out = NULL;
 	*outlen = 0;
 	p->reply_late = 0;
@@ -380,7 +430,9 @@ static int roundtrip_once(perfd_t *p, const char *method,
 		return errk(p, PERFD_E_STATE, "enable needs an encrypted connection - this one is "
 			"authenticated but plaintext (libperfd: perfd_opts.encrypt = 1; perfcli: "
 			"--encrypt, which -E and -e imply)");
-	if (enqueue_cmd(p, method, tree, tlen) != 0 || perfd_flush(p) != 0) {
+	/* an enable's secret leaves the queue with the flush, or with the drop on a failure */
+	rc = enqueue_cmd(p, method, tree, tlen) != 0 || perfd_flush(p) != 0 ? -1 : 0;
+	if (rc != 0) {
 		pipeline_drop(p);
 		return -1;
 	}
@@ -403,8 +455,11 @@ static int roundtrip_key(perfd_t *p, const char *method,
 		const unsigned char *tree, size_t tlen, const char *col,
 		const char *key, char **out, size_t *outlen)
 {
-	perfd_t *t = pick_live(p, col, key);
+	perfd_t *t;
 
+	if (pipeline_refused(p) != 0)      /* the key's standby has no pipeline of its own */
+		return -1;
+	t = pick_live(p, col, key);
 	if (t == p)
 		return roundtrip(p, method, tree, tlen, out, outlen);
 	if (roundtrip_once(t, method, tree, tlen, out, outlen) == 0) {
@@ -414,9 +469,9 @@ static int roundtrip_key(perfd_t *p, const char *method,
 		after_routed(p, t);
 		return 0;
 	}
-	if (!t->poisoned && !not_ready_refusal(t))
+	if (!link_died(t) && !not_ready_refusal(t))
 		return errk(p, perfd_error_kind(t), "%s", perfd_error(t));
-	if (!t->poisoned) {            /* refused, not applied - the active link carries it */
+	if (!link_died(t)) {           /* refused, not applied - the active link carries it */
 		member_down(p, t->active_node, "", perfd_error(t));
 		route_retire(p, t);
 		p->hinted = 0;
@@ -458,6 +513,8 @@ static int roundtrip_body(perfd_t *p, const char *method,
 	struct pd_first f;
 	int rc;
 
+	if (pipeline_refused(p) != 0)
+		return -1;
 	if (p->active_stale && !p->is_child) {
 		p->active_stale = 0;
 		if (failover(p) == 0)          /* it was expelled */
@@ -488,7 +545,7 @@ static int roundtrip_body(perfd_t *p, const char *method,
 			first_report(p, &f, 1);
 		return rc;
 	}
-	if (!p->poisoned || p->is_child || !p->nmem)
+	if (!link_died(p) || p->is_child || !p->nmem)
 		return rc;
 	if (p->reply_late && !method_reads(method))
 		return late_refusal(p, p);
@@ -516,6 +573,10 @@ static int roundtrip(perfd_t *p, const char *method,
 
 	if (p->hook_refuses)
 		return hook_refused(p);
+	if (p->async)
+		return async_refused(p);
+	if (pd_forked(p))
+		return -1;
 	p->in_call++;
 	rc = roundtrip_body(p, method, tree, tlen, out, outlen);
 	p->in_call--;
@@ -548,7 +609,7 @@ static void priv_keep(perfd_t *p, const char *method, const unsigned char *param
 	int sl;
 
 	if (!strcmp(method, "disable")) {
-		free(p->enable_sec);
+		sec_free(p->enable_sec);
 		p->enable_sec = NULL;
 		p->enable_due = 0;
 		return;
@@ -561,8 +622,9 @@ static void priv_keep(perfd_t *p, const char *method, const unsigned char *param
 		return;
 	sec[sl] = 0;
 	keep = strdup(sec);
+	sodium_memzero(sec, sizeof sec);
 	if (keep) {
-		free(p->enable_sec);
+		sec_free(p->enable_sec);
 		p->enable_sec = keep;
 	}
 	p->enable_due = 0;
@@ -574,6 +636,10 @@ unsigned char *perfd_command_tree(perfd_t *p, const char *method,
 	char *r;
 	size_t n;
 
+	if (!method) {
+		errk(p, PERFD_E_ARG, "bad method name");
+		return NULL;
+	}
 	name_replay(p);                /* before enable, so its log line is named */
 	enable_replay(p);
 	if (roundtrip(p, method, params, plen, &r, &n) != 0)
@@ -599,6 +665,8 @@ char *perfd_command(perfd_t *p, const char *method,
 	if (json_to_tree(p, params_json, &w) != 0)
 		return NULL;
 	t = perfd_command_tree(p, method, w.b, w.n, &n);
+	if (w.b && method && !strcmp(method, "enable"))
+		sodium_memzero(w.b, w.n);      /* the params tree holds the secret */
 	pc_tw_free(&w);
 	if (!t)
 		return NULL;

@@ -436,11 +436,13 @@ void stats_tree_cluster(struct pc_tw *out)
 		pc_tw_bool(out, (pc_cluster_eager()));
 		pc_tw_key(out, "mode");
 		pc_tw_str(out, pc_cluster_mode_name());
-		/* role = authority in the membership; the top-level state = whether the
-		 * data can be trusted yet - a master can still be reconciling */
+		/* role = authority in the membership: master, backup (the standby the map
+		 * names, as /members says) or member; joining before admission.  The
+		 * top-level state = whether the data can be trusted yet - a master can
+		 * still be reconciling */
 		pc_tw_key(out, "role");
 		pc_tw_str(out, cs.role == 2 ? "master" :
-			cs.role == 1 ? "member" : "joining");
+			cs.role == 1 ? (cs.self_backup ? "backup" : "member") : "joining");
 		pc_tw_key(out, "master");
 		pc_tw_i64(out, cs.master_id);
 		pc_tw_key(out, "peers_up");

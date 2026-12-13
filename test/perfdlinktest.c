@@ -14,15 +14,49 @@
 #ifdef __GLIBC__
 #include <malloc.h>
 #endif
-/* the seam for an allocation that fails: perfd.c's reallocs only, while the flag is set */
-static int realloc_fails;
+#include <pthread.h>
+#include <sodium.h>
+/* the seams for an allocation that fails: perfd.c's reallocs, or its mallocs, while the flag is set */
+static int realloc_fails, malloc_fails;
 static void *test_realloc(void *q, size_t n)
 {
 	return realloc_fails ? NULL : realloc(q, n);
 }
+static void *test_malloc(size_t n)
+{
+	return malloc_fails ? NULL : malloc(n);
+}
+/* the seam for what a freed block still holds: a block the test names is copied as perfd.c frees it */
+static const void *free_watch[2];
+static unsigned char *free_snap[2];
+static size_t free_snaplen[2];
+static void test_free(void *q)
+{
+	int i;
+
+	for (i = 0; q && i < 2; i++)
+		if (q == free_watch[i] && free_snap[i]) {
+			memcpy(free_snap[i], q, free_snaplen[i]);
+			free_watch[i] = NULL;
+		}
+	free(q);
+}
 #define realloc(q, n) test_realloc((q), (n))
+#define malloc(n) test_malloc(n)
+#define free(q) test_free(q)
 #include "perfd.c"
 #undef realloc
+#undef malloc
+#undef free
+
+/* keep a copy of block @q's first @n bytes as it is freed, in slot @i */
+static void watch(int i, const void *q, size_t n)
+{
+	free(free_snap[i]);
+	free_snap[i] = calloc(1, n);
+	free_snaplen[i] = free_snap[i] ? n : 0;
+	free_watch[i] = q;
+}
 
 static int fails;
 #define CHK(c, ...) do { if (c) printf("  ok   " __VA_ARGS__); \
@@ -126,6 +160,92 @@ static void hook_gets(const char *json, size_t len, void *ctx)
 	h->rc = perfd_get(h->p, "c", "nested", &v, &vl, NULL);
 	h->kind = perfd_error_kind(h->p);
 	free(v);
+}
+
+/* a TCP listener on 127.0.0.1 and its port: a connect to it starts (and lands) at once */
+static int listen_local(int *port)
+{
+	struct sockaddr_in sa;
+	socklen_t sl = sizeof sa;
+	int fd = socket(AF_INET, SOCK_STREAM, 0);
+
+	memset(&sa, 0, sizeof sa);
+	sa.sin_family = AF_INET;
+	sa.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+	if (fd < 0 || bind(fd, (struct sockaddr *)&sa, sizeof sa) != 0 || listen(fd, 16) != 0 ||
+	    getsockname(fd, (struct sockaddr *)&sa, &sl) != 0) {
+		if (fd >= 0)
+			close(fd);
+		return -1;
+	}
+	*port = ntohs(sa.sin_port);
+	return fd;
+}
+
+/* a membership push, as the daemon sends it */
+static void push_member(perfd_t *p, const char *ev, const char *addr, int port, int node,
+		const char *st)
+{
+	struct pc_tw w;
+
+	pc_tw_init(&w, NULL, 0);
+	pc_tw_map(&w);
+	pc_tw_key(&w, "notify");
+	pc_tw_str(&w, "membership");
+	pc_tw_key(&w, "event");
+	pc_tw_str(&w, ev);
+	pc_tw_key(&w, "addr");
+	pc_tw_str(&w, addr);
+	pc_tw_key(&w, "port");
+	pc_tw_i64(&w, port);
+	pc_tw_key(&w, "node");
+	pc_tw_i64(&w, node);
+	pc_tw_key(&w, "state");
+	pc_tw_str(&w, st);
+	pc_tw_end(&w);
+	notify_internal(p, w.b, w.n);
+	pc_tw_free(&w);
+}
+
+/* a members reply: @nfill items that are not members, then nodes @nodes[0..nn) at 10.9.0.<node>,
+ * each in state @st */
+static void members_tree(struct pc_tw *w, int nfill, const int *nodes, int nn, const char *st)
+{
+	int i;
+
+	pc_tw_init(w, NULL, 0);
+	pc_tw_map(w);
+	pc_tw_key(w, "version");
+	pc_tw_str(w, "0.7.5");
+	pc_tw_key(w, "members");
+	pc_tw_arr(w);
+	for (i = 0; i < nfill; i++)
+		pc_tw_i64(w, i);
+	for (i = 0; i < nn; i++) {
+		char a[32];
+
+		snprintf(a, sizeof a, "10.9.0.%d", nodes[i]);
+		pc_tw_map(w);
+		pc_tw_key(w, "addr");
+		pc_tw_str(w, a);
+		pc_tw_key(w, "port");
+		pc_tw_i64(w, 7000 + nodes[i]);
+		pc_tw_key(w, "node");
+		pc_tw_i64(w, nodes[i]);
+		pc_tw_key(w, "state");
+		pc_tw_str(w, st);
+		pc_tw_end(w);
+	}
+	pc_tw_end(w);
+	pc_tw_end(w);
+}
+
+/* a failed connect's reason, written from another thread */
+static void *other_thread_fails(void *arg)
+{
+	(void)arg;
+	errk(NULL, PERFD_E_AUTH, "the other thread's failure");
+	return NULL;
 }
 
 static perfd_t *mk(void)
@@ -936,6 +1056,964 @@ int main(void)
 			CHK(rc == -3 && !strcmp(why, "max number of clients reached"),
 				"Y8 blocking: the handshake says refused, with the node's words (%d, '%s')", rc, why);
 		}
+		perfd_free(p);
+	}
+
+	printf("--- Z. a pipeline kept one request deep does not grow the id FIFO\n");
+	{
+		perfd_t *p = mk();
+		unsigned long long i;
+
+		push_id(p, 0);
+		for (i = 1; i <= 100000; i++) {
+			push_id(p, i);         /* append the next one ... */
+			p->idhead++;           /* ... and collect the one before it */
+		}
+		CHK(p->nids - p->idhead == 1 && p->ids[p->idhead] == 100000,
+			"Z1 one request is pending, the last one appended");
+		CHK(p->idcap <= 128, "Z2 the array stayed small: %d slots for 100001 requests", p->idcap);
+		perfd_free(p);
+	}
+
+	printf("--- AA. route_missed counts a known owner that is not connected, nothing else\n");
+	{
+		perfd_t *p = mk();
+		int i, owner;
+
+		CHK(route_pick(p, "c", "k") == p && perfd_route_missed(p) == 0,
+			"AA1 a handle that does not route misses nothing (%llu)", perfd_route_missed(p));
+		p->route_ok = 1;
+		p->route_k = 1;
+		p->route_cport = 7000;
+		p->nmem = 2;
+		for (i = 0; i < 2; i++) {
+			snprintf(p->mem[i].addr, sizeof p->mem[i].addr, "10.9.0.%d", i + 1);
+			p->mem[i].port = 7001 + i;
+			p->mem[i].node = i + 1;
+			p->mem[i].ready = 1;
+		}
+		CHK(route_pick(p, NULL, NULL) == p && perfd_route_missed(p) == 0,
+			"AA2 nor does a keyless call on a routing one (%llu)", perfd_route_missed(p));
+		owner = route_rank_nth(p, "c", "k", 0);
+		p->active_node = owner == 0 ? 2 : 1;   /* on the other member, no standby to the owner */
+		CHK(owner >= 0 && route_pick(p, "c", "k") == p && perfd_route_missed(p) == 1,
+			"AA3 a key whose owner is known and not connected counts once (%llu)",
+			perfd_route_missed(p));
+		perfd_free(p);
+	}
+
+	printf("--- AB. WEIGHTED: free_mb summing to 2^32 does not divide by zero\n");
+	{
+		static const int mb[3] = { 2147483647, 2147483647, 2 };
+		perfd_t *p = mk();
+		int i, st = -1;
+		pid_t pid;
+
+		p->policy = PERFD_POLICY_WEIGHTED;
+		p->nmem = 3;
+		for (i = 0; i < 3; i++) {
+			snprintf(p->mem[i].addr, sizeof p->mem[i].addr, "10.9.0.%d", i + 1);
+			p->mem[i].port = 7001 + i;
+			p->mem[i].node = i + 1;
+			p->mem[i].ready = 1;
+			p->mem[i].free_mb = mb[i];
+		}
+		p->active_node = 1;
+		fflush(stdout);
+		pid = fork();
+		if (pid == 0) {
+			for (i = 0; i < 100; i++)
+				apply_policy(p);
+			_exit(0);
+		}
+		if (pid > 0)
+			waitpid(pid, &st, 0);
+		CHK(pid > 0 && WIFEXITED(st) && WEXITSTATUS(st) == 0,
+			"AB1 the draw lives (signal %d)", pid > 0 && WIFSIGNALED(st) ? WTERMSIG(st) : 0);
+		perfd_free(p);
+	}
+
+	printf("--- AC. a bare handle (PERFD_SPARES_NONE) dials no member it is told about, and takes a "
+		"down one back on the fleet's word\n");
+	{
+		perfd_t *p = mk();
+		struct pd_member *m;
+		int lport = 0, lfd = listen_local(&lport);
+
+		CHK(lfd >= 0 && p && !p->want_spares, "AC1 a member that would answer, a bare handle");
+		p->nmem = 1;
+		snprintf(p->mem[0].addr, sizeof p->mem[0].addr, "10.9.0.1");
+		p->mem[0].port = 7001;
+		p->mem[0].node = 1;
+		p->mem[0].ready = 1;
+		p->active_node = 1;
+		push_member(p, "joined", "127.0.0.1", lport, 3, "ready");
+		m = member_of(p, 3);
+		CHK(m && p->ndial == 0 && !m->down && !m->why[0],
+			"AC2 a member that joined ready is learned, not dialled (%d dials)", p->ndial);
+		push_member(p, "joined", "127.0.0.1", lport, 4, "starting");
+		push_member(p, "state", "127.0.0.1", lport, 4, "ready");
+		m = member_of(p, 4);
+		CHK(m && m->ready && p->ndial == 0,
+			"AC3 nor one that became ready (%d dials)", p->ndial);
+		m = member_of(p, 3);
+		if (m) {
+			m->down = 1;
+			m->retry_ms = 0;
+			m->backoff_ms = 4000;
+			snprintf(m->why, sizeof m->why, "found down");
+		}
+		p->next_recover_ms = 0;
+		maybe_recover(p);
+		CHK(m && p->ndial == 0 && !strcmp(m->why, "found down"),
+			"AC4 nor one found down, at the recovery scan (%d dials)", p->ndial);
+		push_member(p, "state", "127.0.0.1", lport, 3, "ready");
+		CHK(m && p->ndial == 0 && !m->down && !m->why[0] && !m->backoff_ms &&
+			perfd_recovered(p) == 1,
+			"AC5 the fleet saying it serves brings it back, still without a dial (%d dials, "
+			"down %d, recovered %llu)", p->ndial, m ? m->down : -1, perfd_recovered(p));
+		perfd_free(p);
+		if (lfd >= 0)
+			close(lfd);
+	}
+
+	printf("--- AD. the blocking surface refuses an event-loop handle\n");
+	{
+		perfd_t *p = mk();
+		int sv[2] = { -1, -1 }, rc;
+		char *js, seen[256];
+		ssize_t got;
+
+		CHK(p && socketpair(AF_UNIX, SOCK_STREAM, 0, sv) == 0, "AD1 a link");
+		p->async = 1;
+		p->st = PERFD_ST_READY;
+		p->hs_stage = PD_HS_DONE;
+		p->fd = sv[0];
+		fcntl(sv[0], F_SETFL, O_NONBLOCK);
+		fcntl(sv[1], F_SETFL, O_NONBLOCK);
+		rc = perfd_maintain(p);
+		CHK(rc == -1 && perfd_error_kind(p) == PERFD_E_STATE,
+			"AD2 perfd_maintain: PERFD_E_STATE (%d, %s)", rc, perfd_error(p));
+		rc = perfd_ping(p);
+		CHK(rc == -1 && perfd_error_kind(p) == PERFD_E_STATE,
+			"AD3 a typed verb: PERFD_E_STATE (%d, %s)", rc, perfd_error(p));
+		js = perfd_command(p, "ping", NULL);
+		CHK(!js && perfd_error_kind(p) == PERFD_E_STATE,
+			"AD4 perfd_command: PERFD_E_STATE (%s)", perfd_error(p));
+		free(js);
+		got = read(sv[1], seen, sizeof seen);
+		CHK(got <= 0, "AD5 and none of them wrote to the link (%zd bytes)", got);
+		p->poisoned = 1;
+		rc = perfd_redial(p);
+		CHK(rc == -1 && perfd_error_kind(p) == PERFD_E_STATE,
+			"AD6 perfd_redial on a failed one: PERFD_E_STATE, it is not revived (%d, %s)", rc,
+			perfd_error(p));
+		close(sv[1]);
+		perfd_free(p);
+	}
+
+	printf("--- AE. a spreading handle retires a standby that fails its probe\n");
+	{
+		perfd_opts o = PERFD_OPTS_INIT;
+		perfd_t *p, *c = mk();
+		struct pd_member *m;
+		int sv[2] = { -1, -1 }, i;
+
+		o.policy = PERFD_POLICY_ROUND_ROBIN;
+		p = pd_alloc(&o);
+		CHK(p && c && socketpair(AF_UNIX, SOCK_STREAM, 0, sv) == 0, "AE1 a standby whose node has gone");
+		p->nmem = 2;
+		for (i = 0; i < 2; i++) {
+			snprintf(p->mem[i].addr, sizeof p->mem[i].addr, "10.9.0.%d", i + 1);
+			p->mem[i].port = 7001 + i;
+			p->mem[i].node = i + 1;
+			p->mem[i].ready = 1;
+		}
+		p->active_node = 1;
+		c->fd = sv[0];
+		close(sv[1]);
+		c->is_child = 1;
+		c->active_node = 2;
+		p->spare[p->nspare++] = c;
+		p->spread_due = 1;                     /* drawn to move to node 2 */
+		p->spread_node = 2;
+		p->spread_next_ms = 0;
+		p->spread_until_ms = now_ms_lib() + 300000;
+		spread_apply(p);
+		m = member_of(p, 2);
+		CHK(p->nspare == 0, "AE2 the dead standby left the table (%d held)", p->nspare);
+		CHK(m && m->down && strstr(m->why, "probe: "),
+			"AE3 its member is marked down, the probe's error kept (%s)", m ? m->why : "?");
+		CHK(p->active_node == 1, "AE4 the handle stayed where it was");
+		perfd_free(p);
+	}
+
+	printf("--- AF. a typed call mid-pipeline is refused before an expelled node's failover\n");
+	{
+		perfd_t *p = mk();
+		struct pd_member *m;
+		int rc;
+
+		p->nmem = 1;
+		snprintf(p->mem[0].addr, sizeof p->mem[0].addr, "127.0.0.1");
+		p->mem[0].port = 1;
+		p->mem[0].node = 1;
+		p->mem[0].ready = 1;
+		p->active_node = 1;
+		p->active_stale = 1;           /* an "expelled" push was read while collecting */
+		push_id(p, 7);                 /* a reply the application has not collected */
+		rc = perfd_ping(p);
+		m = member_of(p, 1);
+		CHK(rc == -1 && perfd_error_kind(p) == PERFD_E_STATE && strstr(perfd_error(p), "pipeline"),
+			"AF1 a data verb: pipeline in progress (%s)", perfd_error(p));
+		CHK(p->active_stale && m && !m->down && perfd_pending(p) == 1,
+			"AF2 no failover ran: still due, the member not marked down, the reply still pending");
+		rc = perfd_jdel(p, "c", "k", NULL);
+		CHK(rc == -1 && perfd_error_kind(p) == PERFD_E_STATE && p->active_stale &&
+			perfd_pending(p) == 1, "AF3 a JSON verb the same (%s)", perfd_error(p));
+		perfd_free(p);
+	}
+
+	printf("--- AG. the member list: one walk, dial state by node, a state word too long\n");
+	{
+		static const int ab[2] = { 1, 2 }, ba[2] = { 2, 1 };
+		perfd_t *p = mk();
+		struct pc_tw w;
+		struct pd_member *m;
+		long long t0, took;
+		int n;
+
+		members_tree(&w, 200000, ab, 2, "ready");
+		t0 = now_ms_lib();
+		n = parse_members(p, w.b, w.n);
+		took = now_ms_lib() - t0;
+		pc_tw_free(&w);
+		CHK(n == 2 && took < 1500,
+			"AG1 200000 items before the members cost one walk: %d members in %lld ms", n, took);
+
+		m = member_of(p, 2);
+		if (m) {
+			m->backoff_ms = 30000;
+			m->retry_ms = 123456;
+			snprintf(m->why, sizeof m->why, "re-dial: node 2's failure");
+		}
+		members_tree(&w, 0, ba, 2, "ready");  /* the same members, the other order */
+		n = parse_members(p, w.b, w.n);
+		pc_tw_free(&w);
+		m = member_of(p, 2);
+		CHK(n == 2 && m && m->backoff_ms == 30000 && m->retry_ms == 123456 &&
+			!strcmp(m->why, "re-dial: node 2's failure"),
+			"AG2 after a re-learn that reorders the list node 2 keeps its own backoff (%d)",
+			m ? m->backoff_ms : -1);
+		m = member_of(p, 1);
+		CHK(m && m->backoff_ms == 0 && !m->why[0],
+			"AG3 and node 1 does not inherit it (%d, '%s')", m ? m->backoff_ms : -1, m ? m->why : "");
+
+		members_tree(&w, 0, ab, 2, "ready-but-a-word-too-long");
+		n = parse_members(p, w.b, w.n);
+		pc_tw_free(&w);
+		CHK(n == 2 && !p->mem[0].ready && !p->mem[1].ready,
+			"AG4 a state word that does not fit is not read as ready");
+		members_tree(&w, 0, ab, 2, "ready");
+		n = parse_members(p, w.b, w.n);
+		pc_tw_free(&w);
+		p->active_node = 1;
+		push_member(p, "state", "10.9.0.2", 7002, 2, "ready-but-a-word-too-long");
+		m = member_of(p, 2);
+		CHK(n == 2 && m && !m->ready, "AG5 nor in a pushed state change");
+		perfd_free(p);
+	}
+
+	printf("--- AH. an allocation that fails with the stream in step is NOMEM, not a dead link\n");
+	{
+		perfd_t *p = mk();
+		unsigned char wire[256];
+		struct pd_member *m;
+		char *out = NULL, *frag = NULL;
+		void *v = NULL;
+		size_t n = 0, vl = 0, w;
+		int sv[2] = { -1, -1 }, rc;
+
+		CHK(p && socketpair(AF_UNIX, SOCK_STREAM, 0, sv) == 0, "AH1 a link");
+		p->fd = sv[0];
+		rbuf_reserve(p, 65536);        /* the read buffer exists: only the reply's copy grows */
+		push_id(p, 41);
+		w = frame(wire, BIN_RSP, 41, "value-41", 8);
+		if (write(sv[1], wire, w) != (ssize_t)w)
+			fails++;
+		realloc_fails = 1;
+		rc = collect_head(p, &out, &n);
+		realloc_fails = 0;
+		CHK(rc == -1 && perfd_error_kind(p) == PERFD_E_NOMEM && !p->poisoned,
+			"AH2 the reply's copy fails: NOMEM, the link not poisoned (%s)", perfd_error(p));
+		push_id(p, 42);
+		w = frame(wire, BIN_RSP, 42, "value-42", 8);
+		if (write(sv[1], wire, w) != (ssize_t)w)
+			fails++;
+		rc = collect_head(p, &out, &n);
+		CHK(rc == 0 && n == 8 && !memcmp(out, "value-42", 8),
+			"AH3 and the next reply on it is read in step (%s)", rc ? perfd_error(p) : "ok");
+
+		/* a data call on a handle with members: no failover moves it off a healthy node */
+		p->nmem = 1;
+		snprintf(p->mem[0].addr, sizeof p->mem[0].addr, "127.0.0.1");
+		p->mem[0].port = 1;
+		p->mem[0].node = 1;
+		p->mem[0].ready = 1;
+		p->active_node = 1;
+		p->last_reply_ms = now_ms_lib();       /* not quiet: no look before the send */
+		free(p->rsc);                          /* the reply copy must grow again */
+		p->rsc = NULL;
+		p->rscap = 0;
+		queue_room(p, 1);
+		w = frame(wire, BIN_RSP, p->next_id + 1, "\x01\0\0\0\0val", 8);
+		if (write(sv[1], wire, w) != (ssize_t)w)
+			fails++;
+		realloc_fails = 1;
+		rc = perfd_get(p, "c", "k", &v, &vl, NULL);
+		realloc_fails = 0;
+		m = member_of(p, 1);
+		CHK(rc == -1 && perfd_error_kind(p) == PERFD_E_NOMEM && !p->poisoned && m && !m->down &&
+			perfd_failovers(p) == 0,
+			"AH4 a get whose reply cannot be copied: NOMEM, its node not marked down (%s)",
+			perfd_error(p));
+		free(v);
+
+		/* the request scratch and the request queue, before anything is sent */
+		free(p->wsc);
+		p->wsc = NULL;
+		p->wscap = 0;
+		realloc_fails = 1;
+		rc = perfd_jget(p, "c", "k", NULL, &frag);
+		realloc_fails = 0;
+		CHK(rc == -1 && perfd_error_kind(p) == PERFD_E_NOMEM && !p->poisoned,
+			"AH5 a JSON verb's request scratch: NOMEM, not poisoned (%s)", perfd_error(p));
+		free(p->q);
+		p->q = NULL;
+		p->qcap = 0;
+		realloc_fails = 1;
+		rc = perfd_append(p, "ping", NULL);
+		realloc_fails = 0;
+		CHK(rc == -1 && perfd_error_kind(p) == PERFD_E_NOMEM && !p->poisoned && p->qcap == 0,
+			"AH6 the request queue: NOMEM, not poisoned, its capacity as it was (%zu)", p->qcap);
+		CHK(perfd_append(p, "ping", NULL) == 0 && p->qlen > 0, "AH7 and the next append queues");
+		close(sv[1]);
+		perfd_free(p);
+	}
+
+	printf("--- AI. perfd_keys fails whole when a key cannot be read or copied\n");
+	{
+		perfd_t *p = mk();
+		unsigned char wire[256];
+		struct pc_tw t;
+		char **keys = NULL;
+		size_t w;
+		int sv[2] = { -1, -1 }, rc, k;
+
+		CHK(p && socketpair(AF_UNIX, SOCK_STREAM, 0, sv) == 0, "AI1 a link");
+		p->fd = sv[0];
+		for (k = 0; k < 2; k++) {
+			pc_tw_init(&t, NULL, 0);
+			pc_tw_map(&t);
+			pc_tw_key(&t, "keys");
+			pc_tw_arr(&t);
+			pc_tw_str(&t, "a");
+			if (k)
+				pc_tw_str(&t, "b");
+			else
+				pc_tw_i64(&t, 5);      /* not a key */
+			pc_tw_end(&t);
+			pc_tw_end(&t);
+			w = frame(wire, BIN_RSP, p->next_id + 1, t.b, t.n);
+			pc_tw_free(&t);
+			if (write(sv[1], wire, w) != (ssize_t)w)
+				fails++;
+			keys = NULL;
+			malloc_fails = k;              /* the second: no key can be copied */
+			rc = perfd_keys(p, "c", NULL, 0, &keys);
+			malloc_fails = 0;
+			if (!k)
+				CHK(rc == -1 && perfd_error_kind(p) == PERFD_E_PROTOCOL && !keys,
+					"AI2 a key that is not a bulk: -1, PERFD_E_PROTOCOL, no short list (%d)", rc);
+			else
+				CHK(rc == -1 && perfd_error_kind(p) == PERFD_E_NOMEM && !keys,
+					"AI3 a key that cannot be copied: -1, PERFD_E_NOMEM (%d)", rc);
+			if (rc > 0)
+				perfd_free_keys(keys, rc);
+		}
+		close(sv[1]);
+		perfd_free(p);
+	}
+
+	printf("--- AJ. a NULL argument is PERFD_E_ARG on every verb, never a crash\n");
+	{
+		perfd_t *p;
+		unsigned char wire[64];
+		void *v;
+		size_t vl, w;
+		int sv[2] = { -1, -1 }, st = -1, rc;
+		pid_t pid;
+
+		fflush(stdout);
+		pid = fork();
+		if (pid == 0) {
+			static const char *const nokey[1] = { NULL }, *const onekey[1] = { "k" };
+			char *frag = NULL, **ks = NULL, buf[16];
+			void *vals[1], *hv = NULL;
+			size_t vls[1], hl = 0;
+			long long ll = 0;
+			int bad = 0;
+
+			p = mk();
+#define ARGK(call) do { if ((call) != -1 || perfd_error_kind(p) != PERFD_E_ARG) bad++; } while (0)
+			ARGK(perfd_jget(p, NULL, "k", NULL, &frag));
+			ARGK(perfd_jget(p, "c", NULL, NULL, &frag));
+			ARGK(perfd_jget_buf(p, NULL, "k", NULL, buf, sizeof buf, &hl));
+			ARGK(perfd_jset(p, "c", "k", NULL, NULL, 0));
+			ARGK(perfd_jset_ex(p, NULL, "k", NULL, "1", 0, 0));
+			ARGK(perfd_jdel(p, "c", NULL, NULL));
+			ARGK(perfd_jincr(p, NULL, "k", NULL, 1, &ll));
+			ARGK(perfd_hset(p, "c", "k", NULL, "v", 1));
+			ARGK(perfd_hsetnx(p, "c", "k", NULL, "v", 1));
+			ARGK(perfd_hdel(p, "c", "k", NULL));
+			ARGK(perfd_hexists(p, "c", "k", NULL));
+			ARGK(perfd_hincrby(p, "c", "k", NULL, 1, &ll));
+			ARGK(perfd_hget(p, "c", "k", NULL, &hv, &hl));
+			ARGK(perfd_hget_buf(p, "c", "k", NULL, buf, sizeof buf, &hl));
+			ARGK(perfd_mget(p, NULL, onekey, 1, vals, vls));
+			ARGK(perfd_mget(p, "c", nokey, 1, vals, vls));
+			ARGK(perfd_keys(p, NULL, NULL, 0, &ks));
+			ARGK(perfd_publish(p, NULL, "x", 1));
+			ARGK(perfd_subscribe(p, NULL));
+			ARGK(perfd_psubscribe(p, NULL));
+			ARGK(perfd_append(p, NULL, NULL));
+#undef ARGK
+			if (perfd_command(p, NULL, NULL) || perfd_error_kind(p) != PERFD_E_ARG)
+				bad++;
+			if (perfd_upgrade_switch(p, NULL, 0) || perfd_error_kind(p) != PERFD_E_ARG)
+				bad++;
+			if (hv || frag)
+				bad++;
+			perfd_free(p);
+			_exit(bad > 100 ? 100 : bad);
+		}
+		if (pid > 0)
+			waitpid(pid, &st, 0);
+		CHK(pid > 0 && WIFEXITED(st) && WEXITSTATUS(st) == 0,
+			"AJ1 23 calls with a NULL name or text: each -1, PERFD_E_ARG (%d wrong, signal %d)",
+			pid > 0 && WIFEXITED(st) ? WEXITSTATUS(st) : -1,
+			pid > 0 && WIFSIGNALED(st) ? WTERMSIG(st) : 0);
+
+		p = mk();
+		CHK(p && socketpair(AF_UNIX, SOCK_STREAM, 0, sv) == 0, "AJ2 a link");
+		p->fd = sv[0];
+		w = frame(wire, BIN_RSP, p->next_id + 1, "\0", 1);    /* a miss */
+		if (write(sv[1], wire, w) != (ssize_t)w)
+			fails++;
+		v = &w;
+		vl = 9;
+		rc = perfd_get(p, "c", "k", &v, &vl, NULL);
+		CHK(rc == 0 && v == NULL && vl == 0,
+			"AJ3 perfd_get's miss leaves *val NULL and *vlen 0, as hget's and jget's do (%d)", rc);
+		close(sv[1]);
+		perfd_free(p);
+	}
+
+	printf("--- AK. error kinds say what happened\n");
+	{
+		static const char *const onekey[1] = { "k" };
+		perfd_t *p = mk();
+		unsigned char wire[256];
+		struct pc_tw t;
+		char lng[1200], *js, *frag = NULL, tmpl[] = "/tmp/perfdlinktest-XXXXXX";
+		void *vals[1] = { NULL };
+		size_t vls[1], w;
+		int sv[2] = { -1, -1 }, rc, tfd;
+
+		memset(lng, 'c', sizeof lng - 1);
+		lng[sizeof lng - 1] = 0;
+		js = perfd_stats(p, lng);
+		CHK(!js && perfd_error_kind(p) == PERFD_E_ARG,
+			"AK1 an admin request that does not fit is the caller's: PERFD_E_ARG (%d)", perfd_error_kind(p));
+		free(js);
+		js = perfd_create(p, lng, 0);
+		CHK(!js && perfd_error_kind(p) == PERFD_E_ARG,
+			"AK2 an operations request too: PERFD_E_ARG (%d)", perfd_error_kind(p));
+		free(js);
+		CHK(perfd_enable(p, NULL) == -1 && perfd_error_kind(p) == PERFD_E_ARG,
+			"AK3 enable without a secret: PERFD_E_ARG (%d)", perfd_error_kind(p));
+
+		CHK(socketpair(AF_UNIX, SOCK_STREAM, 0, sv) == 0, "AK4 a link");
+		p->fd = sv[0];
+		/* mget: a key found without a bulk value */
+		pc_tw_init(&t, NULL, 0);
+		pc_tw_map(&t);
+		pc_tw_key(&t, "values");
+		pc_tw_arr(&t);
+		pc_tw_map(&t);
+		pc_tw_key(&t, "found");
+		pc_tw_bool(&t, 1);
+		pc_tw_key(&t, "value");
+		pc_tw_i64(&t, 5);
+		pc_tw_end(&t);
+		pc_tw_end(&t);
+		pc_tw_end(&t);
+		w = frame(wire, BIN_RSP, p->next_id + 1, t.b, t.n);
+		pc_tw_free(&t);
+		if (write(sv[1], wire, w) != (ssize_t)w)
+			fails++;
+		rc = perfd_mget(p, "c", onekey, 1, vals, vls);
+		CHK(rc == -1 && perfd_error_kind(p) == PERFD_E_PROTOCOL && !vals[0],
+			"AK5 mget: a found key whose value is not a bulk is PERFD_E_PROTOCOL, not NOMEM (%d)",
+			perfd_error_kind(p));
+		/* jget: the fragment cannot be copied */
+		pc_tw_init(&t, NULL, 0);
+		pc_tw_map(&t);
+		pc_tw_key(&t, "found");
+		pc_tw_bool(&t, 1);
+		pc_tw_key(&t, "value");
+		pc_tw_str(&t, "1");
+		pc_tw_end(&t);
+		w = frame(wire, BIN_RSP, p->next_id + 1, t.b, t.n);
+		pc_tw_free(&t);
+		if (write(sv[1], wire, w) != (ssize_t)w)
+			fails++;
+		malloc_fails = 1;
+		rc = perfd_jget(p, "c", "k", NULL, &frag);
+		malloc_fails = 0;
+		CHK(rc == -1 && perfd_error_kind(p) == PERFD_E_NOMEM && !frag,
+			"AK6 jget: a fragment that cannot be copied is PERFD_E_NOMEM, not PROTOCOL (%d)",
+			perfd_error_kind(p));
+		/* upgrade_stage: the begin is answered, then the link closes under the chunk */
+		pc_tw_init(&t, NULL, 0);
+		pc_tw_map(&t);
+		pc_tw_key(&t, "id");
+		pc_tw_str(&t, "st1");
+		pc_tw_end(&t);
+		w = frame(wire, BIN_RSP, p->next_id + 1, t.b, t.n);
+		pc_tw_free(&t);
+		if (write(sv[1], wire, w) != (ssize_t)w)
+			fails++;
+		shutdown(sv[1], SHUT_WR);
+		js = perfd_upgrade_stage(p, "0123456789", 10, "1.0", NULL, NULL, NULL);
+		CHK(!js && perfd_error_kind(p) == PERFD_E_TRANSPORT && strstr(perfd_error(p), "chunk at 0"),
+			"AK7 a chunk lost with the link is PERFD_E_TRANSPORT, not SERVER (%d: %s)",
+			perfd_error_kind(p), perfd_error(p));
+		free(js);
+		close(sv[1]);
+		perfd_free(p);
+
+		/* upgrade_stage_file: no memory for the file is not a bad path */
+		p = mk();
+		tfd = mkstemp(tmpl);
+		CHK(tfd >= 0 && write(tfd, "artifact", 8) == 8, "AK8 a file of 8 bytes");
+		if (tfd >= 0)
+			close(tfd);
+		malloc_fails = 1;
+		js = perfd_upgrade_stage_file(p, tmpl, "1.0", NULL, NULL, NULL);
+		malloc_fails = 0;
+		CHK(!js && perfd_error_kind(p) == PERFD_E_NOMEM,
+			"AK9 stage_file: no memory for its bytes is PERFD_E_NOMEM, not ARG (%d)", perfd_error_kind(p));
+		free(js);
+		unlink(tmpl);
+		perfd_free(p);
+	}
+
+	printf("--- AL. key material does not outlive its use\n");
+	{
+		perfd_t *p = mk();
+		unsigned char m2[2 + 48];
+		size_t sl;
+		int sv[2] = { -1, -1 }, rc;
+
+		/* a freed handle: its session keys, handshake state and enable secret are wiped */
+		memset(&p->cs_send, 0x5a, sizeof p->cs_send);
+		memset(&p->cs_recv, 0x5a, sizeof p->cs_recv);
+		memset(&p->hs, 0x5a, sizeof p->hs);
+		p->enable_sec = strdup("al-enable-secret");
+		sl = strlen(p->enable_sec);
+		watch(0, p, sizeof *p);
+		watch(1, p->enable_sec, sl);
+		perfd_free(p);
+		CHK(free_snap[0] && !free_watch[0] &&
+			sodium_is_zero(free_snap[0] + offsetof(perfd_t, cs_send), sizeof p->cs_send) &&
+			sodium_is_zero(free_snap[0] + offsetof(perfd_t, cs_recv), sizeof p->cs_recv) &&
+			sodium_is_zero(free_snap[0] + offsetof(perfd_t, hs), sizeof p->hs),
+			"AL1 perfd_free wipes cs_send, cs_recv and hs before the handle is freed");
+		CHK(free_snap[1] && !free_watch[1] && !holds((char *)free_snap[1], sl, "al-enable-secret"),
+			"AL2 and the enable secret's copy");
+
+		/* an async handshake: the state is wiped once msg2 is read, here one that fails */
+		p = mk();
+		CHK(p && socketpair(AF_UNIX, SOCK_STREAM, 0, sv) == 0, "AL3 a link");
+		p->async = 1;
+		p->st = PERFD_ST_CONNECTING;
+		p->hs_stage = PD_HS_WAIT;
+		p->fd = sv[0];
+		fcntl(sv[0], F_SETFL, O_NONBLOCK);
+		memset(&p->hs, 0x5a, sizeof p->hs);    /* as msg1 left it: an ephemeral key */
+		memset(m2, 0, sizeof m2);
+		m2[0] = 48;                            /* a msg2 frame no key opens */
+		if (write(sv[1], m2, sizeof m2) != (ssize_t)sizeof m2)
+			fails++;
+		rc = perfd_read_ready(p);
+		CHK(rc == -1 && perfd_error_kind(p) == PERFD_E_AUTH &&
+			sodium_is_zero((const unsigned char *)&p->hs, sizeof p->hs),
+			"AL4 the handshake state is wiped after msg2 (kind %d)", perfd_error_kind(p));
+		close(sv[1]);
+		perfd_free(p);
+	}
+
+	printf("--- AM. the enable secret's copies are wiped\n");
+	{
+		perfd_t *p = mk();
+		unsigned char wire[64];
+		char seen[256];
+		struct pc_tw t;
+		size_t w, sl, qcap;
+		ssize_t got;
+		int sv[2] = { -1, -1 }, rc, rc2, n = 0;
+
+		p->enable_sec = strdup("am-old-secret");
+		watch(0, p->enable_sec, 13);
+		priv_keep(p, "disable", NULL, 0);
+		CHK(!p->enable_sec && free_snap[0] && !free_watch[0] &&
+			!holds((char *)free_snap[0], 13, "am-old-secret"), "AM1 a disable wipes the kept secret");
+		p->enable_sec = strdup("am-old-secret");
+		watch(0, p->enable_sec, 13);
+		pc_tw_init(&t, NULL, 0);
+		pc_tw_map(&t);
+		pc_tw_key(&t, "secret");
+		pc_tw_str(&t, "am-new-secret");
+		pc_tw_end(&t);
+		priv_keep(p, "enable", t.b, t.n);
+		pc_tw_free(&t);
+		CHK(p->enable_sec && !strcmp(p->enable_sec, "am-new-secret") && !free_watch[0] &&
+			!holds((char *)free_snap[0], 13, "am-old-secret"),
+			"AM2 an enable with another secret wipes the one it replaces");
+
+		CHK(socketpair(AF_UNIX, SOCK_STREAM, 0, sv) == 0, "AM3 a link");
+		p->fd = sv[0];
+		pc_tw_init(&t, NULL, 0);
+		pc_tw_map(&t);
+		pc_tw_end(&t);
+		w = frame(wire, BIN_RSP, p->next_id + 1, t.b, t.n);
+		pc_tw_free(&t);
+		if (write(sv[1], wire, w) != (ssize_t)w)
+			fails++;
+		rc = perfd_enable(p, "am-enable-secret");
+		CHK(rc == 0 && p->enable_sec && !strcmp(p->enable_sec, "am-enable-secret"),
+			"AM4 enable answered and kept (%s)", rc ? perfd_error(p) : "ok");
+		CHK(p->q && !holds(p->q, p->qcap, "am-enable-secret"),
+			"AM5 the request queue no longer holds the secret it sent");
+		/* the watch is the block's own length: a failed AM4 leaves a shorter one here, and a
+		 * watch past its end would copy out of bounds where a "FAIL" line is due */
+		sl = p->enable_sec ? strlen(p->enable_sec) : 0;
+		if (sl)
+			watch(0, p->enable_sec, sl);
+		close(sv[1]);
+		perfd_free(p);
+		CHK(sl == 16 && !free_watch[0] && !holds((char *)free_snap[0], sl, "am-enable-secret"),
+			"AM6 nor does the kept copy once the handle is freed");
+		free_watch[0] = NULL;          /* a watch left set would copy from the next block there */
+
+		/* a pipelined enable: the queue is wiped once flushed, and a queued one at the free */
+		p = mk();
+		CHK(p && socketpair(AF_UNIX, SOCK_STREAM, 0, sv) == 0, "AM7 a link");
+		p->fd = sv[0];
+		rc = perfd_append(p, "enable", "{\"secret\":\"am-pipe-secret\"}");
+		rc2 = perfd_flush(p);
+		CHK(rc == 0 && rc2 == 0 && p->q && !holds(p->q, p->qcap, "am-pipe-secret"),
+			"AM8 perfd_append(\"enable\") + perfd_flush leave no secret in the queue (%d %d)",
+			rc, rc2);
+		rc = perfd_append(p, "enable", "{\"secret\":\"am-held-secret\"}");
+		qcap = p->qcap;
+		watch(0, p->q, qcap);
+		close(sv[1]);
+		perfd_free(p);
+		CHK(rc == 0 && !free_watch[0] && !holds((char *)free_snap[0], qcap, "am-held-secret"),
+			"AM9 an enable still queued is wiped when the handle is freed");
+		free_watch[0] = NULL;
+
+		/* an async enable: the queue at once, the write buffer once it is sent */
+		p = mk();
+		CHK(p && socketpair(AF_UNIX, SOCK_STREAM, 0, sv) == 0, "AM10 a link");
+		p->async = 1;
+		p->st = PERFD_ST_READY;
+		p->hs_stage = PD_HS_DONE;
+		p->fd = sv[0];
+		fcntl(sv[0], F_SETFL, O_NONBLOCK);
+		rc = perfd_submit(p, "enable", "{\"secret\":\"am-async-secret\"}", cb_count, &n);
+		CHK(rc == 0 && p->q && !holds(p->q, p->qcap, "am-async-secret"),
+			"AM11 perfd_submit(\"enable\") leaves no secret in the queue (%s)",
+			rc ? perfd_error(p) : "ok");
+		rc = perfd_push(p);
+		fcntl(sv[1], F_SETFL, O_NONBLOCK);
+		got = read(sv[1], seen, sizeof seen);
+		CHK(rc == 0 && got > 0 && holds(seen, (size_t)got, "am-async-secret") &&
+			p->w && !holds(p->w, p->wcap, "am-async-secret"),
+			"AM12 nor in the write buffer once it went out (%d, %zd bytes sent)", rc, got);
+		close(sv[1]);
+		perfd_free(p);
+	}
+
+	printf("--- AN. sockets are close-on-exec; a forked child cannot use its parent's handle\n");
+	{
+		perfd_opts o = PERFD_OPTS_INIT;
+		struct sockaddr_un su;
+		struct pollfd pf;
+		perfd_t *p, *q;
+		unsigned char wire[64];
+		char upath[64], seen[64];
+		struct timeval tv = { 0, 200000 };
+		size_t w;
+		ssize_t got;
+		int lport = 0, lfd = listen_local(&lport), ufd, fd, sv[2] = { -1, -1 }, st = -1, rc;
+		pid_t pid;
+
+#define CLOEXEC(f) ((f) >= 0 && (fcntl((f), F_GETFD) & FD_CLOEXEC))
+		fd = sock_connect("127.0.0.1", lport, NULL, 1000);
+		CHK(lfd >= 0 && CLOEXEC(fd), "AN1 a TCP dial's socket is close-on-exec");
+		if (fd >= 0)
+			close(fd);
+		snprintf(upath, sizeof upath, "/tmp/perfdlinktest-%d.sock", (int)getpid());
+		unlink(upath);
+		memset(&su, 0, sizeof su);
+		su.sun_family = AF_UNIX;
+		snprintf(su.sun_path, sizeof su.sun_path, "%s", upath);
+		ufd = socket(AF_UNIX, SOCK_STREAM, 0);
+		if (ufd < 0 || bind(ufd, (struct sockaddr *)&su, sizeof su) != 0 || listen(ufd, 4) != 0)
+			fails++;
+		fd = sock_connect(NULL, 0, upath, 0);
+		CHK(CLOEXEC(fd), "AN2 a Unix-socket dial's too");
+		if (fd >= 0)
+			close(fd);
+		if (ufd >= 0)
+			close(ufd);
+		unlink(upath);
+		o.spares = PERFD_SPARES_NONE;
+		q = perfd_connect_async("127.0.0.1", lport, &o);
+		CHK(q && CLOEXEC(q->fd), "AN3 an async dial's too");
+		if (q) {
+			pf.fd = q->fd;
+			pf.events = POLLOUT;
+			poll(&pf, 1, 1000);            /* the loopback connect lands */
+			q->st = PERFD_ST_READY;
+			q->hs_stage = PD_HS_DONE;
+			rc = perfd_pubsub_udp(q, 0, 1000);
+			CHK(rc == 0 && CLOEXEC(perfd_pubsub_udp_fd(q)),
+				"AN4 and the UDP stream's (%d, %s)", rc, rc ? perfd_error(q) : "ok");
+			perfd_free(q);
+		}
+#undef CLOEXEC
+		if (lfd >= 0)
+			close(lfd);
+
+		p = mk();
+		CHK(p && socketpair(AF_UNIX, SOCK_STREAM, 0, sv) == 0, "AN5 a link");
+		p->fd = sv[0];
+		setsockopt(sv[0], SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof tv);
+		fflush(stdout);
+		pid = fork();
+		if (pid == 0) {
+			int ok = perfd_ping(p) == -1 && perfd_error_kind(p) == PERFD_E_STATE;
+
+			perfd_free(p);                 /* the inherited copy goes; the parent's stays */
+			_exit(ok ? 0 : 1);
+		}
+		if (pid > 0)
+			waitpid(pid, &st, 0);
+		CHK(pid > 0 && WIFEXITED(st) && WEXITSTATUS(st) == 0,
+			"AN6 the child's call on the parent's handle is PERFD_E_STATE (status %d)", st);
+		fcntl(sv[1], F_SETFL, O_NONBLOCK);
+		got = read(sv[1], seen, sizeof seen);
+		CHK(got < 0, "AN7 and nothing went out on the parent's link (%zd bytes)", got);
+		w = frame(wire, BIN_RSP, p->next_id + 1, "perfd", 5);
+		if (write(sv[1], wire, w) != (ssize_t)w)
+			fails++;
+		rc = perfd_ping(p);
+		CHK(rc == 0, "AN8 the parent's handle still works (%s)", rc ? perfd_error(p) : "ok");
+		close(sv[1]);
+		perfd_free(p);
+	}
+
+	printf("--- AO. async: the reply to an abandoned pubsub_udp setup is not the new stream's\n");
+	{
+		perfd_opts o = PERFD_OPTS_INIT;
+		unsigned char wire[256], sid[2][8] = { { 0 } }, key[2][PFP_KEY] = { { 0 } };
+		char hex[2 * PFP_KEY + 1];
+		unsigned long long id[2] = { 0, 0 };
+		struct pollfd pf;
+		struct pc_tw t;
+		perfd_t *q;
+		size_t w;
+		int lport = 0, lfd = listen_local(&lport), sfd = -1, k, rc = -1;
+
+		o.spares = PERFD_SPARES_NONE;
+		q = lfd >= 0 ? perfd_connect_async("127.0.0.1", lport, &o) : NULL;
+		if (q) {
+			pf.fd = q->fd;
+			pf.events = POLLOUT;
+			poll(&pf, 1, 1000);
+			sfd = accept(lfd, NULL, NULL);
+			q->st = PERFD_ST_READY;
+			q->hs_stage = PD_HS_DONE;
+		}
+		CHK(q && sfd >= 0, "AO1 an async handle on a TCP link");
+		for (k = 0; q && k < 2; k++) {     /* asked, then asked again before the reply */
+			rc = perfd_pubsub_udp(q, 0, 1000);
+			id[k] = q->next_id;
+			memset(sid[k], 0x11 * (k + 1), sizeof sid[k]);
+			memset(key[k], 0x21 * (k + 1), sizeof key[k]);
+		}
+		CHK(rc == 0 && perfd_push(q) == 0, "AO2 two setups sent (%d)", rc);
+		for (k = 0; q && sfd >= 0 && k < 2; k++) {
+			pc_tw_init(&t, NULL, 0);
+			pc_tw_map(&t);
+			pc_tw_key(&t, "stream");
+			sodium_bin2hex(hex, sizeof hex, sid[k], sizeof sid[k]);
+			pc_tw_str(&t, hex);
+			pc_tw_key(&t, "key");
+			sodium_bin2hex(hex, sizeof hex, key[k], sizeof key[k]);
+			pc_tw_str(&t, hex);
+			pc_tw_end(&t);
+			w = frame(wire, BIN_RSP, id[k], t.b, t.n);
+			pc_tw_free(&t);
+			if (write(sfd, wire, w) != (ssize_t)w)
+				fails++;
+		}
+		if (q) {
+			pf.fd = q->fd;
+			pf.events = POLLIN;
+			poll(&pf, 1, 1000);
+			rc = perfd_read_ready(q);
+		}
+		CHK(q && rc == 0 && q->udp && q->udp->stream == pfp_get64(sid[1]) &&
+			!memcmp(q->udp->key, key[1], PFP_KEY),
+			"AO3 the stream and key are the second setup's, the first's reply ignored");
+		perfd_free(q);
+		if (sfd >= 0)
+			close(sfd);
+		if (lfd >= 0)
+			close(lfd);
+	}
+
+	printf("--- AP. an adopted link drops the old one's subscriptions and UDP stream, and says so\n");
+	{
+		perfd_t *p = mk(), *s = mk();
+		int sv[2] = { -1, -1 }, rc;
+
+		p->udp = calloc(1, sizeof *p->udp);
+		CHK(p->udp && s && socketpair(AF_UNIX, SOCK_STREAM, 0, sv) == 0, "AP1 a stream, a new link");
+		if (p->udp) {
+			p->udp->fd = socket(AF_INET, SOCK_DGRAM, 0);
+			fcntl(p->udp->fd, F_SETFL, O_NONBLOCK);
+			p->udp->state = PD_UDP_ACTIVE;
+			p->udp->ack_due_ms = now_ms_lib() + 60000;
+		}
+		p->ps_subs = 3;                        /* subscribed on the old connection */
+		s->fd = sv[0];
+		adopt_conn(p, s);                      /* what failover, a re-dial and a move all do */
+		perfd_free(s);
+		CHK(p->ps_subs == 0, "AP2 the subscriptions count is the new connection's: none (%d)", p->ps_subs);
+		CHK(perfd_pubsub_udp_fd(p) < 0, "AP3 the stream is dropped");
+		rc = perfd_pubsub_udp_ready(p);
+		CHK(rc == -1 && perfd_error_kind(p) == PERFD_E_TRANSPORT,
+			"AP4 the next _ready says it ended (%d: %s)", rc, perfd_error(p));
+		CHK(perfd_pubsub_udp_ready(p) == 0, "AP5 once");
+		close(sv[1]);
+		perfd_free(p);
+	}
+
+	printf("--- AQ. more than eight secrets are refused, not cut to eight\n");
+	{
+		static const char *const nine[] = { "s1", "s2", "s3", "s4", "s5", "s6", "s7", "s8", "s9",
+			NULL };
+		static const char *const host[1] = { "127.0.0.1" };
+		static const int port[1] = { 1 };
+		perfd_opts o = PERFD_OPTS_INIT;
+		perfd_apool *pool;
+		perfd_t *q;
+
+		o.spares = PERFD_SPARES_NONE;
+		o.secrets = nine;
+		errk(NULL, PERFD_E_NONE, "");
+		q = perfd_connect_async("127.0.0.1", 1, &o);
+		CHK(!q && perfd_error_kind(NULL) == PERFD_E_ARG,
+			"AQ1 nine secrets: no handle, PERFD_E_ARG (%d: %s)", perfd_error_kind(NULL), perfd_error(NULL));
+		perfd_free(q);
+		errk(NULL, PERFD_E_NONE, "");
+		q = perfd_connect("127.0.0.1", 1, &o);
+		CHK(!q && perfd_error_kind(NULL) == PERFD_E_ARG,
+			"AQ2 the blocking connect the same, before any dial (%d)", perfd_error_kind(NULL));
+		perfd_free(q);
+		pool = perfd_apool_new_seeds(host, port, 1, "c", &o, 4);
+		CHK(!pool && perfd_error_kind(NULL) == PERFD_E_ARG, "AQ3 and the async pool (%d)",
+			perfd_error_kind(NULL));
+		perfd_apool_free(pool);
+		o.secrets = nine + 1;                  /* eight */
+		q = pd_alloc(&o);
+		CHK(q && q->nsec == 8 && !strcmp(q->sec[7], "s9"), "AQ4 eight are kept, all of them");
+		perfd_free(q);
+	}
+
+	printf("--- AR. perfd_error(NULL) is each thread's own\n");
+	{
+		pthread_t t;
+		int ok;
+
+		errk(NULL, PERFD_E_ARG, "this thread's failure");
+		ok = pthread_create(&t, NULL, other_thread_fails, NULL) == 0;
+		if (ok)
+			pthread_join(t, NULL);
+		CHK(ok && !strcmp(perfd_error(NULL), "this thread's failure") &&
+			perfd_error_kind(NULL) == PERFD_E_ARG,
+			"AR1 another thread's failed connect does not overwrite it (%s)", perfd_error(NULL));
+	}
+
+	printf("--- AS. a child forked inside a callback frees its copy's sockets at perfd_free\n");
+	{
+		perfd_t *p = mk();
+		int sv[2] = { -1, -1 }, st = -1, ufd = -1;
+		pid_t pid;
+
+		CHK(p && socketpair(AF_UNIX, SOCK_STREAM, 0, sv) == 0, "AS1 a link and a UDP stream");
+		p->fd = sv[0];
+		p->udp = calloc(1, sizeof *p->udp);
+		if (p->udp) {
+			p->udp->fd = ufd = socket(AF_INET, SOCK_DGRAM, 0);
+			p->udp->state = PD_UDP_ACTIVE;
+		}
+		p->disp = 1;                           /* the parent is inside a callback */
+		fflush(stdout);
+		pid = fork();
+		if (pid == 0) {
+			int bad = 0;
+
+			/* refused like every other call on the inherited copy, and nothing touched */
+			if (!(perfd_pubsub_udp_off(p) == -1 && perfd_error_kind(p) == PERFD_E_STATE))
+				bad |= 1;
+			if (!(perfd_pubsub_udp(p, 0, 100) == -1 && perfd_error_kind(p) == PERFD_E_STATE))
+				bad |= 2;
+			/* the child never returns to the dispatcher: its free must close the sockets now */
+			perfd_free(p);
+			if (!(fcntl(sv[0], F_GETFD) == -1 && errno == EBADF))
+				bad |= 4;
+			if (!(ufd >= 0 && fcntl(ufd, F_GETFD) == -1 && errno == EBADF))
+				bad |= 8;
+			_exit(bad);
+		}
+		if (pid > 0)
+			waitpid(pid, &st, 0);
+		CHK(pid > 0 && WIFEXITED(st) && !(WEXITSTATUS(st) & 12),
+			"AS2 the child's perfd_free closed its copies of the link and the stream (status %d)",
+			st);
+		CHK(pid > 0 && WIFEXITED(st) && !(WEXITSTATUS(st) & 3),
+			"AS3 perfd_pubsub_udp_off and perfd_pubsub_udp there are PERFD_E_STATE (status %d)", st);
+		CHK(fcntl(sv[0], F_GETFD) != -1 && ufd >= 0 && fcntl(ufd, F_GETFD) != -1 && !p->free_req,
+			"AS4 the parent's link, stream and handle are untouched");
+		p->disp = 0;
+		close(sv[1]);
 		perfd_free(p);
 	}
 

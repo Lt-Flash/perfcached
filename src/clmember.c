@@ -685,6 +685,8 @@ void membership_tick(void)
 	/* the published standby, not this node's own variable: a member has none and would report
 	 * "no standby" for a cluster that has one */
 	C.st.backup_id = C.map_valid ? C.map.backup_id : C.backup_id;
+	/* the same test as /members' backup flag, so /stats cluster.role and /members agree */
+	C.st.self_backup = C.map_valid && C.node_id && C.map.backup_id == (uint16_t)C.node_id;
 	C.st.hist_n = C.hist.n;
 	C.st.held_valid = C.held_valid;
 	C.st.held_hist_n = C.held_hist.n;

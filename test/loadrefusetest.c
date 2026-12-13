@@ -2,18 +2,123 @@
 /* loadrefusetest.c - perfload's verdict on a restore reply (perfload.c compiled in, its main
  * renamed): a chunk whose records the daemon refused, or whose reply cannot be read, is not done;
  * a manifest of many files is read whole; perfload.done skips a chunk only for the target and
- * the mode that loaded it; a thread that cannot be started fails its job and is not joined. */
+ * the mode that loaded it; a thread that cannot be started fails its job and is not joined; the
+ * enable secret reaches the daemon as it is; --no-route sends to the --to address and a routed
+ * record to its owner by node id; a re-routed record does not stop its batch's first hops from
+ * being re-routed; SIGPIPE is ignored and the secrets leave the command line.  The daemon is
+ * stubbed: FAKE is a handle no socket is behind. */
+#include <fcntl.h>
 #include <pthread.h>
+#include <signal.h>
+#include "../lib/perfd.h"
 
 static int test_create(pthread_t *t, const pthread_attr_t *a, void *(*fn)(void *), void *arg);
 static int test_join(pthread_t t, void **ret);
+static perfd_t *test_connect(const char *host, int port, const perfd_opts *opts);
+static char *test_command(perfd_t *p, const char *method, const char *params);
+static int test_enable(perfd_t *p, const char *secret);
+static void test_free(perfd_t *p);
+static const char *test_error(const perfd_t *p);
+static int test_owner_of(perfd_t *p, const char *col, const char *key);
+static int test_member_info(const perfd_t *p, int i, char *addr, size_t acap, int *port, int *node,
+		int *active);
+static int test_append_tree(perfd_t *p, const char *method, const unsigned char *params, size_t plen);
 #define pthread_create test_create
 #define pthread_join test_join
+#define perfd_connect test_connect
+#define perfd_command test_command
+#define perfd_enable test_enable
+#define perfd_free test_free
+#define perfd_error test_error
+#define perfd_owner_of test_owner_of
+#define perfd_member_info test_member_info
+#define perfd_append_tree test_append_tree
 #define main perfload_main
 #include "../cli/perfload.c"
 #undef main
 #undef pthread_create
 #undef pthread_join
+#undef perfd_connect
+#undef perfd_command
+#undef perfd_enable
+#undef perfd_free
+#undef perfd_error
+#undef perfd_owner_of
+#undef perfd_member_info
+#undef perfd_append_tree
+
+/* ---- the stubbed daemon: a handle no socket is behind ---- */
+static char fake_handle[64];
+#define FAKE ((perfd_t *)(void *)fake_handle)
+static int fake_dials;                 /* 1 = perfd_connect hands out FAKE */
+static const char *fake_enable;        /* the daemon's [secrets] enable */
+/* the routing handle's own member list: node ids in ITS order */
+static const int fake_nodes[] = { 2, 1 };
+
+static perfd_t *test_connect(const char *host, int port, const perfd_opts *opts)
+{
+	return fake_dials ? FAKE : perfd_connect(host, port, opts);
+}
+
+/* an `enable` sent as JSON text: the secret the daemon would read out of it */
+static char *test_command(perfd_t *p, const char *method, const char *params)
+{
+	static struct pc_jtok toks[16];
+	char sec[512];
+	int n, t, sl;
+
+	if (p != FAKE)
+		return perfd_command(p, method, params);
+	if (strcmp(method, "enable") || !params)
+		return NULL;
+	n = pc_json_parse(params, strlen(params), toks, 16);
+	t = n > 0 ? pc_json_get(params, toks, n, 0, "secret") : -1;
+	sl = t >= 0 ? pc_json_unescape(params, &toks[t], sec, sizeof sec - 1) : -1;
+	if (sl < 0)
+		return NULL;
+	sec[sl] = 0;
+	return fake_enable && !strcmp(sec, fake_enable) ? strdup("{\"privileged\":true}") : NULL;
+}
+
+static int test_enable(perfd_t *p, const char *secret)
+{
+	if (p != FAKE)
+		return perfd_enable(p, secret);
+	return fake_enable && secret && !strcmp(secret, fake_enable) ? 0 : -1;
+}
+
+static void test_free(perfd_t *p)
+{
+	if (p != FAKE)
+		perfd_free(p);
+}
+
+static const char *test_error(const perfd_t *p)
+{
+	return p == FAKE ? "refused by the stub" : perfd_error(p);
+}
+
+static int test_owner_of(perfd_t *p, const char *col, const char *key)
+{
+	return p == FAKE ? 0 : perfd_owner_of(p, col, key);
+}
+
+static int test_member_info(const perfd_t *p, int i, char *addr, size_t acap, int *port, int *node,
+		int *active)
+{
+	if (p != FAKE)
+		return perfd_member_info(p, i, addr, acap, port, node, active);
+	if (i < 0 || i >= 2)
+		return -1;
+	if (node)
+		*node = fake_nodes[i];
+	return 0;
+}
+
+static int test_append_tree(perfd_t *p, const char *method, const unsigned char *params, size_t plen)
+{
+	return p == FAKE ? 0 : perfd_append_tree(p, method, params, plen);
+}
 
 static int fails;
 #define CHK(c, ...) do { if (c) printf("  ok   " __VA_ARGS__); \
@@ -74,7 +179,7 @@ static size_t reply(unsigned char *buf, size_t cap, int n, const char *const *k,
 static int chunk_done(struct job *j, const unsigned char *res, size_t rn)
 {
 	static unsigned char tree[1];
-	struct sent s = { tree, NULL, NULL, 0, 5 };
+	struct sent s = { .tree = tree, .nrec = 5 };
 	struct file f;
 
 	memset(&f, 0, sizeof f);
@@ -237,6 +342,136 @@ int main(void)
 			"the thread pthread_create refused fails its job and is not joined "
 			"(failed %d %d %d, joins of no thread %d, left unjoined %d)",
 			pj[0].failed, pj[1].failed, pj[2].failed, bogus_joins, nlive);
+	}
+
+	/* T214: the enable secret is sent as it is - one with a quote and a backslash in it too */
+	{
+		static const char hard[] = "pa\\ss\"word";
+		struct opts eo = o;
+		struct shared es;
+		perfd_t *p;
+
+		memset(&es, 0, sizeof es);
+		es.o = &eo;
+		fake_dials = 1;
+		fake_enable = hard;
+		eo.enable = hard;
+		p = dial(&es, "192.0.2.1", 6479, 0);
+		CHK(p == FAKE, "T214 an enable secret with '\"' and '\\' in it raises privilege (%s)",
+			p ? "privileged" : "refused");
+		eo.enable = "not-it";
+		p = dial(&es, "192.0.2.1", 6479, 0);
+		CHK(p == NULL, "T214 a wrong one is still refused");
+		fake_dials = 0;
+		fake_enable = NULL;
+	}
+
+	/* T215, T216: two members, node 1 and node 2; the routing handle lists them the other way round */
+	{
+		struct opts ro = o;
+		struct shared rs;
+		struct job rj;
+		struct handle *h;
+		struct pc_tw w;
+		int i, ok;
+
+		memset(&rs, 0, sizeof rs);
+		memset(&rj, 0, sizeof rj);
+		ro.depth = 8;
+		ro.batch = 100;
+		ro.route = 0;
+		rs.o = &ro;
+		pthread_mutex_init(&rs.mx, NULL);
+		rs.nmem = 2;
+		snprintf(rs.mem[0].addr, sizeof rs.mem[0].addr, "192.0.2.1");
+		rs.mem[0].node = 1;
+		snprintf(rs.mem[1].addr, sizeof rs.mem[1].addr, "192.0.2.2");
+		rs.mem[1].node = 2;
+		rj.sh = &rs;
+		rj.col = "c";
+		ok = handles_init(&rj) == 0;
+		h = ok ? pick(&rj, "c", "k") : NULL;
+		CHK(h && h->mem == -1, "T215 --no-route sends to the --to address, not to member 0 (handle of "
+			"member %d)", h ? h->mem : -2);
+		ro.route = 1;
+		rj.disc = FAKE;
+		h = ok ? pick(&rj, "c", "k") : NULL;
+		CHK(h && h->mem >= 0 && rs.mem[h->mem].node == 2,
+			"T215 the owner the routing handle names (its member 0, node 2) gets the record "
+			"(node %d)", h && h->mem >= 0 ? rs.mem[h->mem].node : -1);
+		rj.disc = NULL;
+
+		/* T216: a batch to node 1 holding a re-routed record and a first-hop one; the reply names
+		 * both misrouted to node 2 - the first hop goes on, the re-route stays refused */
+		rj.hs[0].p = FAKE;
+		batch_add(&rj, &rj.hs[0], NULL, 0, "k0", 2, "v", 1, 0, 1, 0, 1);
+		batch_add(&rj, &rj.hs[0], NULL, 0, "k1", 2, "v", 1, 0, 1, 0, 0);
+		batch_send(&rj, &rj.hs[0]);
+		pc_tw_init(&w, buf, sizeof buf);
+		pc_tw_map(&w);
+		pc_tw_key(&w, "refused");
+		pc_tw_i64(&w, 2);
+		pc_tw_key(&w, "misrouted");
+		pc_tw_arr(&w);
+		for (i = 0; i < 2; i++) {
+			pc_tw_arr(&w);
+			pc_tw_i64(&w, i);
+			pc_tw_i64(&w, 2);
+			pc_tw_end(&w);
+		}
+		pc_tw_end(&w);
+		pc_tw_end(&w);
+		CHK(rj.hs[0].nsent == 1 && pc_tw_done(&w) == 0, "T216 the batch went out (%d)", rj.hs[0].nsent);
+		if (rj.hs[0].nsent == 1 && pc_tw_done(&w) == 0)
+			drain_reply(&rj, &rj.hs[0].sent[0], buf, w.n);
+		CHK(rs.rerouted == 1 && rs.refused == 1 && rj.hs[1].nrec == 1,
+			"T216 the first-hop record is re-sent to node 2, the re-routed one is not "
+			"(rerouted %llu, refused %llu, queued for node 2: %d)", rs.rerouted, rs.refused,
+			rj.hs[1].nrec);
+		for (i = 0; rj.hs && i < rj.nh; i++) {
+			int k;
+
+			for (k = 0; k < rj.hs[i].nsent; k++)
+				sent_free(&rj.hs[i].sent[k]);
+			pc_tw_free(&rj.hs[i].w);
+			free(rj.hs[i].roff);
+			free(rj.hs[i].rlen);
+			free(rj.hs[i].rhop);
+			free(rj.hs[i].sent);
+		}
+		free(rj.hs);
+		pthread_mutex_destroy(&rs.mx);
+	}
+
+	/* T217 T218: SIGPIPE ignored from the start; the secrets leave the command line */
+	{
+		char a0[] = "perfload", a1[] = "-a", a2[] = "client-s3cret", a3[] = "--enable",
+			a4[] = "enable-s3cret", a5[] = "-V";
+		char *av[] = { a0, a1, a2, a3, a4, a5, NULL };
+		struct sigaction sa;
+		int rc, save, nul;
+
+		signal(SIGPIPE, SIG_DFL);
+		fflush(stdout);
+		save = dup(1);
+		nul = open("/dev/null", O_WRONLY);
+		if (nul >= 0) {
+			dup2(nul, 1);
+			close(nul);
+		}
+		rc = perfload_main(6, av);
+		fflush(stdout);
+		if (save >= 0) {
+			dup2(save, 1);
+			close(save);
+		}
+		memset(&sa, 0, sizeof sa);
+		sigaction(SIGPIPE, NULL, &sa);
+		CHK(rc == 0 && sa.sa_handler == SIG_IGN, "T217 SIGPIPE is ignored: a reset connection is "
+			"counted as failed, not a silent death (rc %d)", rc);
+		CHK(!strstr(a2, "s3cret") && !strstr(a4, "s3cret"),
+			"T218 -a's and --enable's arguments are overwritten: [%s] [%s]", a2, a4);
+		signal(SIGPIPE, SIG_DFL);
 	}
 
 	if (sh.donef)

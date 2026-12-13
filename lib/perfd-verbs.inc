@@ -18,6 +18,13 @@ static void tw_ck(struct pc_tw *w, const char *col, const char *key)
 	pc_tw_str(w, key);
 }
 
+/* a NULL name or text is the caller's error, said as one (PERFD_E_ARG) rather than a crash in
+ * strlen: -1 when @bad */
+static int null_arg(perfd_t *p, const char *what, int bad)
+{
+	return bad ? errk(p, PERFD_E_ARG, "%s: a NULL argument", what) : 0;
+}
+
 /* ---- typed verbs ------------------------------------------------------- */
 
 int perfd_ping(perfd_t *p)
@@ -209,20 +216,26 @@ static int hcall_int(perfd_t *p, const char *col, const char *key,
 int perfd_hset(perfd_t *p, const char *col, const char *key,
 		const char *field, const void *val, size_t vlen)
 {
-	const char *a[2] = { field, (const char *)val };
-	size_t l[2] = { strlen(field), vlen };
+	const char *a[2] = { field, val ? (const char *)val : "" };
+	size_t l[2] = { 0, vlen };
 	long long v;
 
+	if (null_arg(p, "hset", !field || (!val && vlen)))
+		return -1;
+	l[0] = strlen(field);
 	return hcall_int(p, col, key, "HSET", 2, a, l, &v) ? -1 : (int)v;
 }
 
 int perfd_hsetnx(perfd_t *p, const char *col, const char *key,
 		const char *field, const void *val, size_t vlen)
 {
-	const char *a[2] = { field, (const char *)val };
-	size_t l[2] = { strlen(field), vlen };
+	const char *a[2] = { field, val ? (const char *)val : "" };
+	size_t l[2] = { 0, vlen };
 	long long v;
 
+	if (null_arg(p, "hsetnx", !field || (!val && vlen)))
+		return -1;
+	l[0] = strlen(field);
 	return hcall_int(p, col, key, "HSETNX", 2, a, l, &v) ? -1 : (int)v;
 }
 
@@ -230,9 +243,12 @@ int perfd_hdel(perfd_t *p, const char *col, const char *key,
 		const char *field)
 {
 	const char *a[1] = { field };
-	size_t l[1] = { strlen(field) };
+	size_t l[1];
 	long long v;
 
+	if (null_arg(p, "hdel", !field))
+		return -1;
+	l[0] = strlen(field);
 	return hcall_int(p, col, key, "HDEL", 1, a, l, &v) ? -1 : (int)v;
 }
 
@@ -240,9 +256,12 @@ int perfd_hexists(perfd_t *p, const char *col, const char *key,
 		const char *field)
 {
 	const char *a[1] = { field };
-	size_t l[1] = { strlen(field) };
+	size_t l[1];
 	long long v;
 
+	if (null_arg(p, "hexists", !field))
+		return -1;
+	l[0] = strlen(field);
 	return hcall_int(p, col, key, "HEXISTS", 1, a, l, &v) ? -1 : (int)v;
 }
 
@@ -259,6 +278,8 @@ int perfd_hincrby(perfd_t *p, const char *col, const char *key,
 	size_t l[2];
 	long long v;
 
+	if (null_arg(p, "hincrby", !field))
+		return -1;
 	snprintf(num, sizeof num, "%lld", by);
 	a[0] = field;
 	a[1] = num;
@@ -275,15 +296,20 @@ int perfd_hget(perfd_t *p, const char *col, const char *key,
 		const char *field, void **val, size_t *vlen)
 {
 	const char *a[1] = { field };
-	size_t l[1] = { strlen(field) }, bl;
+	size_t l[1], bl;
 	unsigned char *tr;
 	const unsigned char *bp;
 	size_t tn;
 	struct hrt t;
 	int rc;
 
-	*val = NULL;
-	*vlen = 0;
+	if (val)
+		*val = NULL;
+	if (vlen)
+		*vlen = 0;
+	if (null_arg(p, "hget", !field))
+		return -1;
+	l[0] = strlen(field);
 	if (hcall(p, col, key, "HGET", 1, a, l, &tr, &tn) != 0)
 		return -1;
 	t.b = tr;
@@ -293,14 +319,15 @@ int perfd_hget(perfd_t *p, const char *col, const char *key,
 	if (rc < 0) {
 		return errk(p, PERFD_E_PROTOCOL, "bad reply");
 	}
-	if (rc == 1) {
+	if (rc == 1 && val) {
 		*val = malloc(bl ? bl : 1);
 		if (!*val) {
 			return errk(p, PERFD_E_NOMEM, "out of memory");
 		}
 		memcpy(*val, bp, bl);
-		*vlen = bl;
 	}
+	if (rc == 1 && vlen)
+		*vlen = bl;
 	return rc;
 }
 
@@ -322,7 +349,7 @@ int perfd_hget_buf(perfd_t *p, const char *col, const char *key,
 		const char *field, void *buf, size_t cap, size_t *vlen)
 {
 	const char *a[1] = { field };
-	size_t l[1] = { strlen(field) }, bl;
+	size_t l[1], bl;
 	unsigned char *tr;
 	const unsigned char *bp;
 	size_t tn;
@@ -331,6 +358,9 @@ int perfd_hget_buf(perfd_t *p, const char *col, const char *key,
 
 	if (vlen)
 		*vlen = 0;
+	if (null_arg(p, "hget_buf", !field))
+		return -1;
+	l[0] = strlen(field);
 	if (hcall(p, col, key, "HGET", 1, a, l, &tr, &tn) != 0)
 		return -1;
 	t.b = tr;
@@ -414,6 +444,10 @@ int perfd_get(perfd_t *p, const char *col, const char *key,
 	char *r = NULL;
 	size_t n = 0;
 
+	if (val)                       /* a miss or an error leaves none, as hget and jget */
+		*val = NULL;
+	if (vlen)
+		*vlen = 0;
 	if (bin_roundtrip(p, BV_GET, col, key, NULL, 0, 0, 0, &r, &n) != 0)
 		return -1;
 	if (!r || n < 1 || (r[0] == 1 && n < 5)) {
@@ -562,8 +596,13 @@ static int mget_call(perfd_t *p, const char *col, const char *const *keys,
 	struct pc_tv v;
 	char *r = NULL;
 	size_t rn;
-	int i, ta, got = 0, rc, unans = 0, nomem = 0;
+	int i, ta, got = 0, rc, unans = 0, nomem = 0, unread = 0;
 
+	if (null_arg(p, "mget", !col || !keys || !values || !vlens))
+		return -1;
+	for (i = 0; i < nkeys; i++)
+		if (!keys[i])
+			return errk(p, PERFD_E_ARG, "mget: a NULL key");
 	for (i = 0; i < nkeys; i++) {
 		values[i] = NULL;
 		vlens[i] = 0;
@@ -604,9 +643,14 @@ static int mget_call(perfd_t *p, const char *col, const char *const *keys,
 		if (e < 0 || v.n[e].type != 'm')
 			continue;
 		if (pc_tv_get_bool(&v, e, "found")) {
-			if (tv_bulk_dup(&v, pc_tv_get(&v, e, "value"),
-			        &values[i], &vlens[i]) != 0)
-				nomem = 1;     /* found, and not a miss */
+			int k = pc_tv_get(&v, e, "value");
+
+			/* found, and not a miss: a value that is not a bulk is a reply this library
+			 * cannot read, one it cannot copy is out of memory */
+			if (k < 0 || v.n[k].type != 'b')
+				unread = 1;
+			else if (tv_bulk_dup(&v, k, &values[i], &vlens[i]) != 0)
+				nomem = 1;
 			else if (status)
 				status[i] = PERFD_MGET_FOUND;
 		} else if (pc_tv_get_bool(&v, e, "unanswered")) {
@@ -618,7 +662,7 @@ static int mget_call(perfd_t *p, const char *col, const char *const *keys,
 	}
 	tv_put(p, &v);
 	
-	if (got == nkeys && !nomem && (!unans || status))
+	if (got == nkeys && !nomem && !unread && (!unans || status))
 		return 0;
 	for (i = 0; i < nkeys; i++) {      /* failed whole: nothing half-kept */
 		free(values[i]);
@@ -627,6 +671,8 @@ static int mget_call(perfd_t *p, const char *col, const char *const *keys,
 	}
 	if (got != nkeys)
 		return errk(p, PERFD_E_PROTOCOL, "mget answered %d of %d", got, nkeys);
+	if (unread)
+		return errk(p, PERFD_E_PROTOCOL, "mget: a found key without a value");
 	if (nomem)
 		return errk(p, PERFD_E_NOMEM, "mget: no memory for a value");
 	return errk(p, PERFD_E_REFUSED, "mget: %d key(s) not answered in time "
@@ -659,6 +705,8 @@ static int keys_call(perfd_t *p, const char *col, const char *match, int limit,
 	unsigned int i;
 	int ta, rc, n = 0;
 
+	if (null_arg(p, "keys", !col || !keys_out))
+		return -1;
 	pc_tw_init(&w, NULL, 0);
 	pc_tw_map(&w);
 	pc_tw_key(&w, "col");
@@ -708,8 +756,16 @@ static int keys_call(perfd_t *p, const char *col, const char *match, int limit,
 		void *k;
 		size_t kl;
 
-		if (e >= 0 && tv_bulk_dup(&v, e, &k, &kl) == 0)
-			out[n++] = k;
+		if (e < 0 || v.n[e].type != 'b' || tv_bulk_dup(&v, e, &k, &kl) != 0) {
+			/* a short list is not the answer: the call fails whole, as mget does */
+			int kind = e < 0 || v.n[e].type != 'b' ? PERFD_E_PROTOCOL : PERFD_E_NOMEM;
+
+			tv_put(p, &v);
+			perfd_free_keys(out, n);
+			return errk(p, kind, kind == PERFD_E_NOMEM ? "keys: no memory for a key" :
+				"bad keys reply");
+		}
+		out[n++] = k;
 	}
 	tv_put(p, &v);
 	
@@ -820,9 +876,12 @@ int perfd_jget(perfd_t *p, const char *col, const char *key,
 	struct pc_tv v;
 	char *r = NULL;
 	size_t rn, fl;
-	int rc;
+	int rc, k;
 
-	*frag_out = NULL;
+	if (frag_out)
+		*frag_out = NULL;
+	if (null_arg(p, "jget", !col || !key || !frag_out))
+		return -1;
 	if (tw_scratch(p, &w, 256 + strlen(col) + strlen(key) + (path ? strlen(path) : 0)) != 0)
 		return -1;
 	tw_ckp(&w, col, key, path);
@@ -844,10 +903,14 @@ int perfd_jget(perfd_t *p, const char *col, const char *key,
 	}
 	/* the fragment is one bulk of its JSON text; tv_bulk_dup
 	 * terminates it, which is the C string this API promises */
-	rc = tv_bulk_dup(&v, pc_tv_get(&v, 0, "value"), (void **)frag_out, &fl);
+	k = pc_tv_get(&v, 0, "value");
+	if (k < 0 || v.n[k].type != 'b') {
+		tv_put(p, &v);
+		return errk(p, PERFD_E_PROTOCOL, "bad jget reply");
+	}
+	rc = tv_bulk_dup(&v, k, (void **)frag_out, &fl);
 	tv_put(p, &v);
-	
-	return rc == 0 ? 1 : errk(p, PERFD_E_PROTOCOL, "bad jget reply");
+	return rc == 0 ? 1 : errk(p, PERFD_E_NOMEM, "jget: out of memory");
 }
 
 int perfd_jget_buf(perfd_t *p, const char *col, const char *key,
@@ -861,6 +924,8 @@ int perfd_jget_buf(perfd_t *p, const char *col, const char *key,
 
 	if (vlen)
 		*vlen = 0;
+	if (null_arg(p, "jget_buf", !col || !key))
+		return -1;
 	if (tw_scratch(p, &w, 256 + strlen(col) + strlen(key) + (path ? strlen(path) : 0)) != 0)
 		return -1;
 	tw_ckp(&w, col, key, path);
@@ -897,6 +962,8 @@ int perfd_jset(perfd_t *p, const char *col, const char *key,
 	size_t rn;
 	int rc, ok = 0;
 
+	if (null_arg(p, "jset", !col || !key || !json_val))
+		return -1;
 	if (tw_scratch(p, &w, 256 + strlen(col) + strlen(key) + (path ? strlen(path) : 0) + strlen(json_val)) != 0)
 		return -1;
 	tw_ckp(&w, col, key, path);
@@ -937,6 +1004,8 @@ int perfd_jset_ex(perfd_t *p, const char *col, const char *key,
 
 	if (flags != 0 && flags != PERFD_JSET_NX && flags != PERFD_JSET_XX)
 		return errk(p, PERFD_E_ARG, "jset: flags are 0, PERFD_JSET_NX or PERFD_JSET_XX");
+	if (null_arg(p, "jset", !col || !key || !json))
+		return -1;
 	if (tw_scratch(p, &w, 288 + strlen(col) + strlen(key) + (path ? strlen(path) : 0) + strlen(json)) != 0)
 		return -1;
 	tw_ckp(&w, col, key, path);
@@ -978,6 +1047,8 @@ int perfd_jdel(perfd_t *p, const char *col, const char *key,
 	size_t rn;
 	int rc, v = 0;
 
+	if (null_arg(p, "jdel", !col || !key))
+		return -1;
 	if (tw_scratch(p, &w, 256 + strlen(col) + strlen(key) + (path ? strlen(path) : 0)) != 0)
 		return -1;
 	tw_ckp(&w, col, key, path);
@@ -1002,6 +1073,8 @@ int perfd_jincr(perfd_t *p, const char *col, const char *key,
 	long long v;
 	int rc;
 
+	if (null_arg(p, "jincr", !col || !key))
+		return -1;
 	if (tw_scratch(p, &w, 256 + strlen(col) + strlen(key) + (path ? strlen(path) : 0)) != 0)
 		return -1;
 	tw_ckp(&w, col, key, path);
@@ -1026,7 +1099,7 @@ int perfd_jincr(perfd_t *p, const char *col, const char *key,
 static char *admin_call(perfd_t *p, const char *method, const char *col,
 		const char *flag, const char *secret)
 {
-	char buf[1024];
+	char buf[1024], *r;
 	struct pc_jw w;
 	int any = 0;
 
@@ -1050,11 +1123,16 @@ static char *admin_call(perfd_t *p, const char *method, const char *col,
 	}
 	pc_jw_lit(&w, "}");
 	if (w.overflow || w.len >= sizeof buf) {
-		errk(p, PERFD_E_PROTOCOL, "%s: the request does not fit", method);
-		return NULL;
+		/* the caller's names are too long: an argument, not a reply this library misread */
+		errk(p, PERFD_E_ARG, "%s: the request does not fit", method);
+		r = NULL;
+	} else {
+		buf[w.len] = 0;
+		r = perfd_command(p, method, any ? buf : NULL);
 	}
-	buf[w.len] = 0;
-	return perfd_command(p, method, any ? buf : NULL);
+	if (secret)                    /* the enable secret's text does not stay on the stack */
+		sodium_memzero(buf, sizeof buf);
+	return r;
 }
 
 /* the handle's name, once per connection; an older daemon's refusal is not
@@ -1106,7 +1184,7 @@ int perfd_enable(perfd_t *p, const char *secret)
 	char *r;
 
 	if (!p || !secret)
-		return errk(p, PERFD_E_PROTOCOL, "enable: no secret");
+		return errk(p, PERFD_E_ARG, "enable: no secret");
 	if (!p->encrypted && p->nsec)
 		return errk(p, PERFD_E_STATE, "enable: this connection is "
 			"authenticated but not encrypted, and the enable secret never "
@@ -1154,6 +1232,10 @@ static char *ops_call(perfd_t *p, const char *method, const char *col,
 		pc_jw_i64(&w, ival);
 		any = 1;
 	}
+	if (skey && !sval) {
+		errk(p, PERFD_E_ARG, "%s: a NULL %s", method, skey);
+		return NULL;
+	}
 	if (skey) {
 		pc_jw_lit(&w, any ? ",\"" : "\"");
 		pc_jw_lit(&w, skey);
@@ -1169,7 +1251,8 @@ static char *ops_call(perfd_t *p, const char *method, const char *col,
 	}
 	pc_jw_lit(&w, "}");
 	if (w.overflow || w.len >= sizeof buf) {
-		errk(p, PERFD_E_PROTOCOL, "%s: the request does not fit", method);
+		/* the caller's names are too long: an argument, not a reply this library misread */
+		errk(p, PERFD_E_ARG, "%s: the request does not fit", method);
 		return NULL;
 	}
 	buf[w.len] = 0;
@@ -1359,12 +1442,12 @@ char *perfd_upgrade_stage(perfd_t *p, const void *data, size_t size,
 		res = perfd_command(p, "upgrade_stage", req);
 		if (!res) {
 			char keep[256];
+			int kind = perfd_error_kind(p);    /* a dead link is not the daemon's refusal */
 
 			snprintf(keep, sizeof keep, "%s", perfd_error(p));
 			snprintf(req, 160, "{\"op\":\"abort\",\"id\":\"%s\"}", id);
 			perfd_free_value(perfd_command(p, "upgrade_stage", req));
-			errk(p, PERFD_E_SERVER, "upgrade_stage: chunk at %zu: %s", off,
-				keep);
+			errk(p, kind, "upgrade_stage: chunk at %zu: %s", off, keep);
 			free(req);
 			return NULL;
 		}
@@ -1406,7 +1489,10 @@ char *perfd_upgrade_stage_file(perfd_t *p, const char *path,
 	if (!data || fread(data, 1, (size_t)sz, f) != (size_t)sz) {
 		fclose(f);
 		free(data);
-		errk(p, PERFD_E_ARG, "upgrade_stage: cannot read %s", path);
+		if (!data)
+			errk(p, PERFD_E_NOMEM, "upgrade_stage: no memory for %ld bytes", sz);
+		else
+			errk(p, PERFD_E_ARG, "upgrade_stage: cannot read %s", path);
 		return NULL;
 	}
 	fclose(f);

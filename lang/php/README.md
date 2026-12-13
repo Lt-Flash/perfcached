@@ -111,7 +111,9 @@ A handle is kept per worker and per (seeds, port, options), across requests, and
 a `new Perfcached(...)` with the same arguments takes it up again.  At that point
 it is looked at: a dead socket is dialled again before your first call, not found
 by it.  A process that forks dials its own: two processes must never advance one
-Noise channel.
+Noise channel.  A worker keeps at most 32 handles (`Perfcached::pool()['max']`):
+past that, the one no object holds that was taken up longest ago is closed, and
+when every one is held the new handle closes with its object.
 
 Deriving a secret's key costs about 150 ms of CPU and a 64 MiB mapping, and a
 worker recycled by `pm.max_requests` would pay it again at its first connect.
@@ -172,8 +174,14 @@ predis, a Node Redis client) on any node gets it, and so does `subscribe` here.
 they open a connection of their own (the handle's seeds and options, never the
 pool's), subscribe, and call `callback($handle, $channel, $message)` (with
 `$pattern` before `$channel` for `psubscribe`) for each message, until the
-callback returns `false`, throws, or `timeout` seconds pass (0: no limit).  They
-answer the number of messages handed over; the subscriptions end with the call.
+callback returns `false`, throws, or `timeout` seconds pass (0, or `INF`: no
+limit).  They answer the number of messages handed over; the subscriptions end
+with the call.  A signal PHP has a handler for (`pcntl_async_signals(true)`) ends
+the call the same way while it dials, subscribes or waits: it answers the count
+so far, and the handler runs.  A dial that fails throws by its kind (a wrong
+secret: `PerfcachedAuthException`), a lost connection
+`PerfcachedTransportException`, a subscription the node declines or does not
+confirm in time `PerfcachedRefusedException`.
 A message reaches PHP as text: a NUL byte or a byte that is not UTF-8 in a
 payload does not arrive as sent.
 

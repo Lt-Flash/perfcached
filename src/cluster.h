@@ -95,6 +95,7 @@ struct pc_cl_stats {
 	int enabled, node_id, peers_up;
 	int replicas_short;            /* replicas minus live members, 0 when met */
 	int role;                      /* PC_ROLE_* - runtime, elected */
+	int self_backup;               /* this node is the standby the valid map names - /members' backup */
 	int state;                     /* PC_NST_* - runtime, lifecycle */
 	int master_id;
 	unsigned long long hb_sent, hb_seen, bad_auth;

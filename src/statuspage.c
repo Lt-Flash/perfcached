@@ -439,6 +439,9 @@ const char pc_status_page[] =
 	"<script>\n"
 	/* POLL is the sampling cadence AND the tick interval, so the axis cannot disagree with the
 	 * data; HMAX 100 samples = 5 min, short enough for spikes to read and xlab() to draw minutes */
+	/* a map keyed by collection name has no prototype: a collection may be called constructor,
+	 * toString or __proto__ (colname.h allows them), and {}[\"constructor\"] is Object itself */
+	"function om(){return Object.create(null);}\n"
 	"var HP=(location.port||\"8080\"),last=0,H={},HMAX=100,POLL=3000,P=null,MISS=0;\n"
 	/* under perfcached-dashboard GET /session says so (the daemon has no such route) and
 	 * ?node=N names the member reads go to; served by the daemon, TOOL stays null */
@@ -453,20 +456,20 @@ const char pc_status_page[] =
 	"function dbtn(op,col,lab,ent){return ' <button class=\"btn act ddl\" data-op=\"'+op+'\" data-col=\"'+esc(col)+'\" data-ent=\"'+(ent||0)+'\">'+lab+'</button>';}\n"
 	/* the RESP DB index(es) a collection answers on, from stats'
 	 * resp.map - a runtime map (perfcli map) starred, with its unmap */
-	"var RM={};\n"
+	"var RM=om();\n"
 	"function rmb(n){var a=RM[n]||[],o='',i,e,rt;for(i=0;i<a.length;i++){e=a[i];rt=e.source==='runtime';\n"
 	"o+='<span class=md title=\"RESP DB index '+e.index+(rt?', mapped at runtime (perfcli map) - it outranks resp_collections':e.source==='open'?', the collection of that name (resp_collections lists none)':', from resp_collections')+'\">db '+e.index+(rt?'*':'')+'</span>'+(TOOL&&rt?dbtn('unmap',String(e.index),'unmap',0):'');}return o;}\n"
 	/* PC: the previous sample per collection, differenced like P; PRA: the reset_at both were
 	 * taken against - reset-stats rebases counters DOWN, so a reset would read negative */
-	"var PC={},PRA=null;\n"
+	"var PC=om(),PRA=null;\n"
 	/* SW: the page's own samples; "now" differences against the newest at least SWIN old (30 s),
 	 * so a quiet collection does not flip between "no reads" and "0.0%" every poll */
-	"var SW=[],SWIN=30000,NF={};\n"
+	"var SW=[],SWIN=30000,NF=om();\n"
 	/* the folds' state, read by the handlers outside drawStats */
 	"var CMDSORT='slow',CMDROWS=null,SLN=0,ALN=0,HKN=0;\n"
 	/* the dashboard's /fleet: every member's collections (FLM), the merged sketches' distinct keys
 	 * (FLD), this node's fleet figure and basis per collection (COLF, COLB), open rows (COLOPEN) */
-	"var FLM=null,FLD=null,COLF={},COLB={},COLOPEN={},SELFTAG=null;\n"
+	"var FLM=null,FLD=null,COLF=om(),COLB=om(),COLOPEN=om(),SELFTAG=null;\n"
 	/* fleetSplit's verdict per node (FLSB red, FLSW amber) and its words (FLSX), read by drawHal and the cards */
 	"var FLSB={},FLSW={},FLSX=[],FLSR=false;\n"
 	/* a member card's build tag: its own /stats for this node, the dashboard's fleet list for the rest
@@ -507,7 +510,7 @@ const char pc_status_page[] =
 	 * "10,134" or "10.134" both read as ten point something */
 	/* RED when the mode blocks growth and the table has too many keys (past grow_at_pct, or
 	 * spilling into the leg - one lock for the whole table), off as much as warn; AMBER: warn, would shrink */
-	"function asc(x){var m=x.autoscale;if(!m)return '';var t=x.autoscale_target_log2||0,up=t&&Math.pow(2,t)>x.buckets,\n"
+	"function asc(x){var m=x.autoscale;if(!m)return '';m=esc(m);var t=x.autoscale_target_log2||0,up=t&&Math.pow(2,t)>x.buckets,\n"
 	"g=m==='auto'||m==='floor',red=!g&&(x.overflow>0||up),sh=m==='warn'&&t&&Math.pow(2,t)<x.buckets;\n"
 	"return '<span class=\"as'+(red?' b':sh?' w':'')+'\" title=\"'+(red?'too many keys for its buckets and growth is blocked (autoscale = '+m+')'+\n"
 	"(up?': auto would grow it to 2^'+t:'')+(x.overflow>0?'; '+nf(x.overflow)+' records are in the overflow leg, one lock for the whole table':'')+\n"
@@ -515,8 +518,8 @@ const char pc_status_page[] =
 	"sh?'autoscale = warn: auto would shrink it to 2^'+t+' buckets - resize it, or set autoscale auto':\n"
 	"'autoscale = '+m+(m==='auto'?': grows and shrinks with its keys':m==='floor'?': grows with its keys, never shrinks below 2^'+(x.autoscale_floor_log2||'?'):\n"
 	"m==='warn'?': reports what auto would do, changes nothing':': never resized, never reported'))+'\">'+\n"
-	"esc(m)+(red&&up?' \\u2191 2^'+t:sh?' \\u2192 2^'+t:'')+'</span>';}\n"
-	"function nf(v){if(v===undefined||v===null)return \"-\";var n=Number(v),p;if(!isFinite(n))return String(v);\n"
+	"m+(red&&up?' \\u2191 2^'+t:sh?' \\u2192 2^'+t:'')+'</span>';}\n"
+	"function nf(v){if(v===undefined||v===null)return \"-\";var n=Number(v),p;if(!isFinite(n))return esc(String(v));\n"
 	"p=String(Math.round(Math.abs(n)*1000)/1000).split('.');if(p[0].length>4)p[0]=p[0].replace(/\\B(?=(\\d{3})+$)/g,'\\u202f');\n"
 	"return (n<0?'-':'')+p[0]+(p[1]?'.'+p[1]:'');}\n"
 	/* the CLIENT figures when the daemon publishes them, else the all-origin ones; same shape */
@@ -561,7 +564,7 @@ const char pc_status_page[] =
 	"(q.perfcached&&q.state!=='not used'?'<span class=\"tg ch\">chained \\u00b7 one hop</span>':'')+(q.origin&&q.origin!=='configured'?'<span class=tg>'+esc(q.origin==='role'?'named by its master':q.origin==='cluster'?'named by the cluster':'named by a sentinel')+'</span>':'')+(q.slots?'<span class=tg>slots '+esc(q.slots)+'</span>':'')+(tx?'<span>'+esc(tx)+'</span>':'')+\n"
 	"(q.behind&&q.direct===false?'<span>behind a proxy: '+esc(q.behind)+'</span>':'')+\n"
 	"(q.role&&cls!=='mst'&&q.why!=='a sentinel: the topology comes from it'?'<span>'+esc(q.role)+'</span>':'')+(fig?'<span>'+fig+'</span>':'')+(q.tracking||q.state==='not used'||cls==='mst'?'':'<span>tracking off</span>')+'</span></div></td></tr>';}\n"
-	"return '<tr class=up><td colspan=13><div class=upw><span class=uk>'+esc(x.name)+' \\u00b7 '+(wt?'read/write-through':'read-through')+'</span>'+(us.length>1?nf(us.length)+' upstreams, '+(fom?'failover - preempt '+(u.preempt?'on \\u00b7 '+u.preempt_hold_s+' s':'off'):'load balance')+(u.role_required==='replica'?', replicas'+(u.master_fallback?' (the master while none serves)':' only'):''):esc(u.host||'?')+':'+esc(u.port||''))+\n"
+	"return '<tr class=up><td colspan=13><div class=upw><span class=uk>'+esc(x.name)+' \\u00b7 '+(wt?'read/write-through':'read-through')+'</span>'+(us.length>1?nf(us.length)+' upstreams, '+(fom?'failover - preempt '+(u.preempt?'on \\u00b7 '+nf(u.preempt_hold_s)+' s':'off'):'load balance')+(u.role_required==='replica'?', replicas'+(u.master_fallback?' (the master while none serves)':' only'):''):esc(u.host||'?')+':'+esc(u.port||''))+\n"
 	"(u0&&us.length===1&&u0.state==='not used'?' <span class=\"upl bad\"><b>not used</b> '+esc(u0.why)+'</span>':'')+(u0&&us.length===1&&u0.perfcached&&u0.state!=='not used'?' <span class=upn>\\u00b7 chained to a perfcached, one hop</span>':'')+\n"
 	"(emg?' \\u00b7 <span class=upn>emergency: reading from the master</span>':'')+\n"
 	"(u.sentinel?' \\u00b7 sentinel: '+esc(u.sentinel):'')+(u.redis_cluster?' \\u00b7 Redis Cluster: '+esc(u.redis_cluster.said)+(u.redis_cluster.moved?', '+nf(u.redis_cluster.moved)+' moved':''):'')+\n"
@@ -603,7 +606,7 @@ const char pc_status_page[] =
 	"(rf?' \\u00b7 <span style=\"color:var(--warn)\">'+nf(rf)+' refused here</span>':'')+\n"
 	"(mx?' \\u00b7 slowest '+wtus(mx):'')+(wt.queued?' \\u00b7 '+nf(wt.queued)+' queued'+(wt.queue_max?' of '+nf(wt.queue_max):''):'')+\n"
 	/* the writer thread's share of the last five minutes */
-	"(wt.writer_busy_pct!=null?' \\u00b7 writer busy '+(wt.writer_busy_pct>=75?'<span style=\"color:var(--warn)\">'+wt.writer_busy_pct+'%</span>':'<b>'+wt.writer_busy_pct+'%</b>'):'')+\n"
+	"(wt.writer_busy_pct!=null?' \\u00b7 writer busy '+(wt.writer_busy_pct>=75?'<span style=\"color:var(--warn)\">'+nf(wt.writer_busy_pct)+'%</span>':'<b>'+nf(wt.writer_busy_pct)+'%</b>'):'')+\n"
 	/* the bound and the deadline at work - the master slower than the writes */
 	"((wv5(wt,'queue_full')||0)?' \\u00b7 <span style=\"color:var(--bad)\">'+nf(wv5(wt,'queue_full'))+' refused: the queue was full</span>':'')+\n"
 	/* a node that does not follow other clients' changes in Redis */
@@ -795,7 +798,7 @@ const char pc_status_page[] =
 	"el.className=\"fleet \"+(cp?\"cp\":\"cf\");\n"
 	"document.getElementById(\"density\").textContent=cp?\"compact tiles (>24 nodes)\":\"\";\n"
 	"sel.innerHTML=m.slice().sort(function(a,b){return a.node-b.node;}).map(function(d){\n"
-	"return '<option value=\"'+(TOOL?'?node='+d.node:'http://'+esc(d.addr)+':'+(d.http||HP)+'/')+'\"'+(d.self?\" selected\":\"\")+\">node \"+\n"
+	"return '<option value=\"'+(TOOL?'?node='+Number(d.node):'http://'+esc(d.addr)+':'+esc(d.http||HP)+'/')+'\"'+(d.self?\" selected\":\"\")+\">node \"+\n"
 	"esc(d.node)+\" · \"+esc(d.addr)+(d.self?\" · this node\":\"\")+\n"
 	"\"</option>\";}).join(\"\");\n"
 	"sel.onchange=function(){if(this.value)location.href=this.value;};\n"
@@ -819,7 +822,7 @@ const char pc_status_page[] =
 	"role=d.master?\"master\":d.backup?\"backup\":\"member\",\n"
 	"hp=(d.total_mb?Math.round(100*d.free_mb/d.total_mb):null),\n"
 	"tk=hp===null?\"\":(hp<15?\"crit\":hp<35?\"low\":\"\"),\n"
-	"u=TOOL?\"?node=\"+Number(d.node):\"http://\"+esc(d.addr)+\":\"+(d.http||HP)+\"/\";\n"
+	"u=TOOL?\"?node=\"+Number(d.node):\"http://\"+esc(d.addr)+\":\"+esc(d.http||HP)+\"/\";\n"
 	"o+=(d.self?\"<div\":'<a href=\"'+u+'\"')+' class=\"node '+esc(st)+attn+(nw?\" nowit\":lka===\"critical\"||FLSB[d.node]?\" linkcrit\":rcn||((old||cdf||lka||FLSW[d.node])&&!attn)?\" attn\":\"\")+(d.self?\" self\":\"\")+\n"
 	"'\" title=\"node '+esc(d.node)+\" — \"+esc(d.addr)+\":\"+esc(d.port)+\" — \"+esc(st)+'\">'+\n"
 	"'<div class=top><span class=id>'+esc(d.node)+'</span><span class=chips>'+\n"
@@ -852,11 +855,11 @@ const char pc_status_page[] =
 	"cl=s.collections||[],i,ent=0,hits=0,mis=0,ah=0,am=0,rl=0,rf=0,nrt=0,tip=[],h5=0,m5=0,ah5=0,am5=0;\n"
 	/* a read-through collection's <name>.nofall companion holds markers, not data: folded
 	 * into its parent's read-through line (NF), not a row that reads as writes */
-	"NF={};var cl0=cl,cnm={};cl=[];for(i=0;i<cl0.length;i++)if(cl0[i].upstream)cnm[cl0[i].name]=1;\n"
+	"NF=om();var cl0=cl,cnm=om();cl=[];for(i=0;i<cl0.length;i++)if(cl0[i].upstream)cnm[cl0[i].name]=1;\n"
 	"for(i=0;i<cl0.length;i++){var cn=cl0[i].name||'',cpn=cn.length>7&&cn.slice(-7)==='.nofall'?cn.slice(0,-7):null;\n"
 	"if(cpn!==null&&cnm[cpn])NF[cpn]=cl0[i].entries||0;else cl.push(cl0[i]);}\n"
 	/* drop both baselines when reset_at moves */
-	"if(sn.reset_at!==PRA){P=null;PC={};SW=[];PRA=sn.reset_at;}\n"
+	"if(sn.reset_at!==PRA){P=null;PC=om();SW=[];PRA=sn.reset_at;}\n"
 	"RCL=recline(c);\n"
 	/* the headline is the CACHES' rate: a read-through collection's misses are answers, so its
 	 * figure is lookups less fetches; with none, all collections.  The hover names each share. */
@@ -984,7 +987,7 @@ const char pc_status_page[] =
 	"(FCn!==null?'fleet figures first, this node beside ('+FCn+' of '+FCt+' members reporting)':'');\n"
 	/* rt: the WINDOW rate, as the headline; lf: lifetime.  A window with no reads is no sample,
 	 * not 0% (wn says so).  The colour follows the window - that is what to react to. */
-	"var NC={};RM={};(r.map||[]).forEach(function(e){(RM[e.col]=RM[e.col]||[]).push(e);});\n"
+	"var NC=om();RM=om();(r.map||[]).forEach(function(e){(RM[e.col]=RM[e.col]||[]).push(e);});\n"
 	"for(j=0;j<cl.length;j++){var x=cl[j],t=ch(x)+cm(x),\n"
 	"lf=t?100*ch(x)/t:null,pv=SB&&SB.c?SB.c[x.name]:null,rt=null,wn=-1,\n"
 	/* the LOAD FACTOR is entries against buckets x SLOTS.  Amber 70%, red 90%: past the grow
@@ -1076,7 +1079,7 @@ const char pc_status_page[] =
 	"function ago1(t){t=Math.max(0,Math.floor(t));return t<60?t+'s':t<3600?Math.floor(t/60)+'m':t<86400?Math.floor(t/3600)+'h':Math.floor(t/86400)+'d';}\n"
 	"function unkcard(s){var u=s.unknown_commands,now=Date.now()/1000,rows;if(!u)return'';\n"
 	"rows=(u.rows||[]).slice(0,8).map(function(x){return ['<span title=\"'+esc(x.name)+' ('+esc(x.dialect)+')'+(u.members>1?' \\u00b7 '+nf(wv5(x,'here'))+' of '+nf(wv5(x,'count'))+' here in 5 min':'')+\n"
-	"' \\u00b7 first seen '+ago1(now-x.first_s)+' ago \\u00b7 last from '+esc(x.addr)+(x.client?' ['+esc(x.client)+']':'')+(u.members>1?' via node '+x.node:'')+'\">'+esc(x.name)+'</span>',\n"
+	"' \\u00b7 first seen '+ago1(now-x.first_s)+' ago \\u00b7 last from '+esc(x.addr)+(x.client?' ['+esc(x.client)+']':'')+(u.members>1?' via node '+esc(x.node):'')+'\">'+esc(x.name)+'</span>',\n"
 	"nf(wv5(x,'count'))+' \\u00b7 '+ago1(now-x.last_s),true];});\n"
 	"if(!rows.length)rows=[['none','']];while(rows.length<8)rows.push(['\\u00a0','']);if(wv5(u,'other'))rows.push(['other names',nf(wv5(u,'other')),true]);\n"
 	"if(wv5(u,'preauth'))rows.push(['before login',nf(wv5(u,'preauth'))]);\n"
@@ -1251,9 +1254,9 @@ const char pc_status_page[] =
 	"[\"cpu system\",wv5(pr,'cpu_sys_ms')===null?\"-\":(wv5(pr,'cpu_sys_ms')/1000).toFixed(1)+\"s\"],[\"pid\",nf(pr.pid)]])+\n"
 	/* the doors, from stats.listeners; a non-native door with no
 	 * secret is the condition the startup WARNING names - show it */
-	"card(\"listeners\",[].concat.apply([],(s.listeners||[]).map(function(l){return [[l.kind,\n"
-	"(l.plaintext?\"plaintext\":\"encrypted\")+(l.allow?\" \\u00b7 allow-list \"+l.allow:\"\")+(l.secret?\"\":\" \\u00b7 NO SECRET\"),\n"
-	"!l.secret&&l.kind!==\"native\"],['<span class=dim>'+esc(l.addr)+\":\"+l.port+'</span>','']];})))+\n"
+	"card(\"listeners\",[].concat.apply([],(s.listeners||[]).map(function(l){return [[esc(l.kind),\n"
+	"(l.plaintext?\"plaintext\":\"encrypted\")+(l.allow?\" \\u00b7 allow-list \"+esc(l.allow):\"\")+(l.secret?\"\":\" \\u00b7 NO SECRET\"),\n"
+	"!l.secret&&l.kind!==\"native\"],['<span class=dim>'+esc(l.addr)+\":\"+esc(l.port)+'</span>','']];})))+\n"
 
 	"card(\"native \\u00b7 binary\",[[\"open\",nf(nt.binary?nt.binary.open:null)],\n"
 	"[\"connects (5 min)\",nf(wv5(nt.binary,'conns'))],\n"
@@ -1281,7 +1284,7 @@ const char pc_status_page[] =
 	"[\"lost (left the window unseen)\",nf(wv5(s.pubsub,'relay_lost')),wv5(s.pubsub,'relay_lost')>0],\n"
 	"[\"duplicates dropped\",nf(wv5(s.pubsub,'relay_duplicates')),wv5(s.pubsub,'relay_duplicates')>0],\n"
 	"[\"too large to relay\",nf(wv5(s.pubsub,'relay_dropped')),wv5(s.pubsub,'relay_dropped')>0],\n"
-	"[\"relays this node asks for\",s.pubsub.relay_mode||\"all\"],\n"
+	"[\"relays this node asks for\",esc(s.pubsub.relay_mode||\"all\")],\n"
 	"[\"not sent: the peer holds no match\",nf(wv5(s.pubsub,'relay_skipped'))]]))+\n"
 	"card(\"cluster auth\",[[\"bad auth\",nf(W.bad_auth),W.bad_auth>0],\n"
 	"[\"lamport rejected\",nf(W.lamport_rejected),W.lamport_rejected>0],\n"
@@ -1290,7 +1293,7 @@ const char pc_status_page[] =
 	/* durability: flagged are dropped (acked writes that never reached the log), overruns,
 	 * and a probe that underestimated the device */
 	"card(\"durability \\u00b7 wal\", !s.wal ? [[\"wal\",\"off\"]] : [\n"
-	"[\"fsync\",s.wal.fsync||\"-\"],\n"
+	"[\"fsync\",esc(s.wal.fsync||\"-\")],\n"
 	"[\"records appended\",nf(wv5(s.wal,'appended'))],\n"
 	"[\"bytes appended\",sz(wv5(s.wal,'bytes'))],\n"
 	"[\"DROPPED (acked, unlogged)\",nf(wv5(s.wal,'dropped')),wv5(s.wal,'dropped')>0],\n"
@@ -1316,7 +1319,7 @@ const char pc_status_page[] =
 	"  (s.wal.staged!==undefined?s.wal.staged:((s.wal.last_seq||0)-(s.wal.synced_seq||0)))>0],\n"
 	"[\"unsynced (in the log, not yet fsynced)\",\n"
 	"  s.wal.unsynced!==undefined?nf(s.wal.unsynced):\"\\u2014\"],\n"
-	"[\"storage\",(s.wal.storage_class||\"?\")+\" \"+(s.wal.fstype||\"\")],\n"
+	"[\"storage\",esc((s.wal.storage_class||\"?\")+\" \"+(s.wal.fstype||\"\"))],\n"
 	/* "now" is the EWMA - the figure "probe underestimated" tests (recent >= 4x probe p50,
 	 * wal.c); avg is since start and max never decays */
 	/* in the unit a reader thinks in: lat() is the commands card's us / ms / s */
@@ -1371,8 +1374,8 @@ const char pc_status_page[] =
 	 * the fleet row adds collections by their own mode rule (COLF), agreeing with the table */
 	/* the union's estimate only when every reporting member sent its sketch - a partial
 	 * union can count low.  Top level: drawFleetTab uses it outside entc's scope. */
-	"function dfull(n){var d=FLD&&FLD[n];return d&&d.estimate!=null&&d.members===d.of?d:null;}\n"
-	"function drawFleetTab(ms,dist){var w=document.getElementById(\"fleetwrap\"),t=document.getElementById(\"fleettab\"),cps={},fe=0,fc=0,fhc=false,mark='',seen={};\n"
+	"function dfull(n){var d=FLD&&Object.prototype.hasOwnProperty.call(FLD,n)?FLD[n]:null;return d&&d.estimate!=null&&d.members===d.of?d:null;}\n"
+	"function drawFleetTab(ms,dist){var w=document.getElementById(\"fleetwrap\"),t=document.getElementById(\"fleettab\"),cps=om(),fe=0,fc=0,fhc=false,mark='',seen=om();\n"
 	"FLM=ms;FLD=dist||null;\n"
 	"var h='<thead><tr><th>node</th><th>member</th><th>version</th><th>install</th><th>staged</th><th class=n title=\"the entries this member holds, over all its collections - records and read-through copies\">entries</th><th class=n title=\"the read-through copies of Redis values this member holds, counted in its entries\">of them Redis copies</th></tr></thead><tbody>';\n"
 	"ms.slice().sort(function(a,b){return a.node-b.node;}).forEach(function(m){var e=0,cp=0,hc=false;(m.collections||[]).forEach(function(c){seen[c.name]=1;e+=c.entries>0?c.entries:0;if(c.copies!==undefined){hc=true;cp+=c.copies;cps[c.name]=(cps[c.name]||0)+c.copies;}});fc+=cp;fhc=fhc||hc;\n"
