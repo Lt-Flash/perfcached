@@ -53,12 +53,6 @@
           for, with the shorter timeout: it may be the key's only holder.
           Another node's "not here" ended the read as "owner
           unavailable" naming the degraded peer before it could answer.
-        * [cluster] A peer silent for longer than peer_suspect_ms (a cut
-          link, a paused node) is not counted as packet loss when it
-          comes back: a 6 s partition left the pair degraded for 30 s
-          after the heal.  A second such silence within the 30 s window
-          does count, with the first: a heavy loss drops beats in runs
-          that long, and a 70% loss was otherwise never seen.
         * [cluster] While a node sends records to a peer that does not
           acknowledge them (a migration or repair to a frozen node, up to
           5 s), it keeps reading its peers' heartbeats and ends the

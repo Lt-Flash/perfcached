@@ -22,28 +22,6 @@ static int lose_1_of_50(int i) { return i % 50 == 25; }
 static int lose_none(int i) { (void)i; return 0; }
 /* a flapping link: lossy for 4 s of every 10 */
 static int lose_flap(int i) { return i % 10 < 4 && i % 2 == 0; }
-/* a clean link cut for 6 s (partitiontest's cut: the peer purged, then back) */
-static int lose_cut(int i) { return i >= 30 && i < 36; }
-/* and cut twice inside one window */
-static int lose_cut2(int i) { return (i >= 30 && i < 36) || (i >= 48 && i < 54); }
-/* netcutshim's 70%: 7 of every 10 datagrams on the link dropped evenly - with two other datagrams
- * beside each beat, the beats keep 3 and lose the next 7 in a row, every run as long as a cut */
-static int lose_shim_70(int i)
-{
-	unsigned int c = 3u * (unsigned int)i;
-
-	return (c + 1) * 70 / 100 > c * 70 / 100;
-}
-/* 70% at random: runs of 3 and more come often */
-static uint32_t rng;
-static int lose_rand_70(int i)
-{
-	(void)i;
-	rng = rng * 1103515245u + 12345u;
-	return (rng >> 16) % 100 < 70;
-}
-/* S536's default peer_suspect_ms: runs of over 2 missing beats are silence */
-#define SIL clloss_silence_gap(2500)
 
 static int run_until(struct clloss_pair *p, uint32_t *seq, long long *now, int secs,
 		int (*lose)(int i), int want)
@@ -53,7 +31,7 @@ static int run_until(struct clloss_pair *p, uint32_t *seq, long long *now, int s
 	for (s = 0; s < secs; s++) {
 		++*seq;
 		if (!lose(s))
-			clloss_pair_beat(p, *seq, *now, SIL);
+			clloss_pair_beat(p, *seq, *now);
 		*now += 1000;
 		if (clloss_pair_tick(p, *now, 10, 2) == want)
 			return s + 1;
@@ -115,39 +93,26 @@ int main(void)
 		long long now = T0;
 
 		clloss_pair_reset(&p);
-		clloss_pair_beat(&p, 0, now, CLLOSS_GAP_SILENCE);
+		clloss_pair_beat(&p, 0, now);
 		clloss_win_sum(&p.beats, now, &ok, &bd);
 		CHK(!p.seq_on && ok == 0 && bd == 0,
 			"number 0 - an older peer with no number: not measured by beats");
-		clloss_pair_beat(&p, 5, now, CLLOSS_GAP_SILENCE);
-		clloss_pair_beat(&p, 5, now, CLLOSS_GAP_SILENCE);   /* the watchdog's re-send */
-		clloss_pair_beat(&p, 6, now, CLLOSS_GAP_SILENCE);
-		clloss_pair_beat(&p, 9, now, CLLOSS_GAP_SILENCE);   /* 7 and 8 lost */
-		clloss_pair_beat(&p, 8, now, CLLOSS_GAP_SILENCE);   /* late: counts nothing */
+		clloss_pair_beat(&p, 5, now);
+		clloss_pair_beat(&p, 5, now);           /* the watchdog's re-send */
+		clloss_pair_beat(&p, 6, now);
+		clloss_pair_beat(&p, 9, now);           /* 7 and 8 lost */
+		clloss_pair_beat(&p, 8, now);           /* late: counts nothing */
 		clloss_win_sum(&p.beats, now, &ok, &bd);
 		CHK(ok == 3 && bd == 2, "5, 5 again, 6, 9, then a late 8: 3 heard, 2 lost (%lu/%lu)",
 			ok, bd);
-		clloss_pair_beat(&p, 9 + CLLOSS_GAP_SILENCE + 5, now, CLLOSS_GAP_SILENCE);
+		clloss_pair_beat(&p, 9 + CLLOSS_GAP_SILENCE + 5, now);
 		clloss_win_sum(&p.beats, now, &ok, &bd);
 		CHK(ok == 4 && bd == 2, "a gap over CLLOSS_GAP_SILENCE is silence (S536), not loss");
-		clloss_pair_beat(&p, 1, now, CLLOSS_GAP_SILENCE);   /* it restarted */
-		clloss_pair_beat(&p, 2, now, CLLOSS_GAP_SILENCE);
+		clloss_pair_beat(&p, 1, now);           /* it restarted */
+		clloss_pair_beat(&p, 2, now);
 		clloss_win_sum(&p.beats, now, &ok, &bd);
 		CHK(ok == 6 && bd == 2 && p.last_seq == 2,
 			"a number far below the last: a restart, counted from there with no loss");
-		/* the suspect mark's interval: more beats missing than peer_suspect_ms spans is the
-		 * silence it acted on, not loss */
-		CHK(SIL == 2 && clloss_silence_gap(3000) == 3 &&
-		    clloss_silence_gap(0) == CLLOSS_GAP_SILENCE && clloss_silence_gap(500) == 1 &&
-		    clloss_silence_gap(60000) == CLLOSS_GAP_SILENCE,
-			"the silence gap: 2 beats at peer_suspect_ms 2500, 3 at 3000, CLLOSS_GAP_SILENCE "
-			"with the mark off, never under 1 nor over CLLOSS_GAP_SILENCE");
-		clloss_pair_beat(&p, 5, now, SIL);      /* 3 and 4 lost: counted */
-		clloss_pair_beat(&p, 12, now, SIL);     /* 6..11 - a 6 s cut: silence */
-		clloss_win_sum(&p.beats, now, &ok, &bd);
-		CHK(ok == 8 && bd == 4,
-			"at peer_suspect_ms 2500: 2 beats missing are loss, 6 (a cut) are silence (%lu/%lu)",
-			ok, bd);
 		clloss_pair_answer(&p, 1, now);
 		clloss_pair_answer(&p, 0, now);
 		clloss_win_sum(&p.answers, now, &ok, &bd);
@@ -182,43 +147,6 @@ int main(void)
 		seq = 0;
 		s = run_until(&p, &seq, &now, 60, lose_7_of_10, 1);
 		CHK(s > 0 && s <= 30, "7 of 10 beats lost: DEGRADED too (after %d s)", s);
-		/* a clean link cut for 6 s and back (a partition healed): silence, not a lossy link -
-		 * counted as loss it held the pair DEGRADED 30 s after the heal */
-		clloss_pair_reset(&p);
-		seq = 0;
-		s = run_until(&p, &seq, &now, 90, lose_cut, 1);
-		CHK(s < 0 && !p.degraded, "a 6 s cut in a clean link: never DEGRADED (entered after %d s)",
-			s);
-		/* but a run that long is not always a cut: a heavy loss drops runs too, and a link that
-		 * falls silent again within the window is losing them */
-		clloss_pair_reset(&p);
-		seq = 0;
-		s = run_until(&p, &seq, &now, 90, lose_cut2, 1);
-		CHK(s > 0, "two 6 s cuts 12 s apart: DEGRADED (after %d s) - a second silence in the "
-			"window is loss", s);
-		clloss_pair_reset(&p);
-		seq = 0;
-		s = run_until(&p, &seq, &now, 60, lose_shim_70, 1);
-		CHK(s > 0 && s <= 30, "70%% dropped evenly by netcutshim, the beats losing 7 in a row: "
-			"DEGRADED within the window (after %d s)", s);
-		CHK(p.beats_pct >= 60, "its beat share counts the runs (%d%%)", p.beats_pct);
-		{
-			int worst = 0, never = 0;
-			uint32_t seed;
-
-			for (seed = 1; seed <= 20; seed++) {
-				rng = seed;
-				clloss_pair_reset(&p);
-				seq = 0;
-				s = run_until(&p, &seq, &now, 60, lose_rand_70, 1);
-				if (s < 0)
-					never = 1;
-				else if (s > worst)
-					worst = s;
-			}
-			CHK(!never && worst <= 35, "70%% lost at random, 20 seeds: each DEGRADED within the "
-				"window and a few beats (the slowest after %d s)", never ? -1 : worst);
-		}
 		clloss_pair_reset(&p);
 		seq = 0;
 		s = run_until(&p, &seq, &now, 300, lose_1_of_50, 1);
