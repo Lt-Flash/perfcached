@@ -256,7 +256,10 @@ if mode == "eager":
     time.sleep(15)
     chk(all(verdict_on(i, ID[L]) for i in obs), "15 s after the loss stopped: still DEGRADED (the "
         "hysteresis - leave only after 30 s under 2%)")
-    t, _ = wait(lambda: not any(verdict_on(i, ID[L]) for i in obs) and not any(peer(i, ID[L]).get("degraded") for i in obs), 60)
+    # L's own pairs too: L lost at its end both ways, so it saw its peers lossy as well, and C's 1 in 50
+    # on L keeps a pair still held from A at the leave threshold (2%) - it would never leave
+    t, _ = wait(lambda: not any(verdict_on(i, ID[L]) for i in obs) and not any(peer(i, ID[L]).get("degraded") for i in obs)
+                and not any(peer(L, ID[j]).get("degraded") for j in obs), 60)
     el = time.time() - t0
     chk(t is not None and el >= 25, "and it clears %.0f s after the loss stopped" % el)
     mb = members(obs[0])

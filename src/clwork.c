@@ -576,8 +576,11 @@ uint32_t pc_pull_begin_kind(const char *col, size_t collen,
 
 	/* S537 rule 6: a peer DEGRADED from here is asked but not waited for - the miss is the
 	 * healthy peers' to decide (unconfirmed while it has not said no).  With nobody healthy
-	 * the degraded ones are waited for, with the shorter wait */
-	if (ndeg && ndeg == up) {
+	 * the degraded ones are waited for, with the shorter wait.  Only under eager and store
+	 * (rule 3): under shard, proxy and spread the degraded peer may be the key's one holder,
+	 * so it is waited for with the shorter wait, as a pull to it alone is - else another
+	 * node's "no" ended the read as "owner unavailable" naming it before it could answer */
+	if (ndeg && (ndeg == up || pc_pull_single_holder(col, collen))) {
 		cut = clpeers_degraded_cut_ms;
 		ndeg = 0;                      /* all of them waited for */
 	}

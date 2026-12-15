@@ -161,6 +161,7 @@ struct peer *clpeers_upsert(struct clpeers *pt, const pc_addr *addr,
 		freep->unavail_since_ms = 0;
 		freep->told_unavail = 0;
 		clpeers_loss_reset(freep);
+		freep->nstate = PC_NST_STARTING;   /* askable on its own READY only (S536) */
 		/* publish the slot after addr is in place */
 		freep->addr = *addr;
 		__atomic_store_n(&pt->n_peers, pt->n_peers + 1,
@@ -191,6 +192,8 @@ struct peer *clpeers_upsert(struct clpeers *pt, const pc_addr *addr,
 	freep->unavail_since_ms = 0;
 	freep->told_unavail = 0;
 	clpeers_loss_reset(freep);
+	/* nor its state: the last occupant's READY made the newcomer askable before its own */
+	freep->nstate = PC_NST_STARTING;
 	freep->addr = *addr;
 	return freep;
 }

@@ -807,6 +807,9 @@ int pc_place(void);
 /* a proxy-mode pull that may unicast to a known holder */
 uint32_t pc_pull_begin_at(const char *col, size_t collen, const char *key,
 		size_t klen, int holder_node);
+/* 1 when a key of @col has one possible holder, or K (shard, proxy, spread): a read nobody there
+ * answered is "owner unavailable", never a miss (pulldone.c) */
+int pc_pull_single_holder(const char *col, size_t collen);
 
 /* forward a JSON path op to the holder, parked like pc_fwd_begin; the holder runs pc_json_rmw
  * under ITS stripe and the ack carries status/newval/count/fragment */

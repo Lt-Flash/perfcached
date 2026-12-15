@@ -17,7 +17,8 @@
  * a 50% loss */
 #define CLLOSS_MIN_SAMPLES   10
 /* a run of more missing beats than this is silence - the peer was away (S536's suspect mark
- * covers it), not a lossy link - and is not counted */
+ * covers it), not a lossy link - and is not counted; with the suspect mark on, the shorter
+ * clloss_silence_gap() decides.  A number this far below the last is a restart */
 #define CLLOSS_GAP_SILENCE   10
 /* a pair stays DEGRADED at least this long; it leaves once the whole window is under the leave
  * share - so a flapping link cannot flip it every few seconds */
@@ -69,10 +70,22 @@ struct clloss_pair {
 };
 
 void clloss_pair_reset(struct clloss_pair *p);
+/* the longest run of missing beats (one a second) still counted as loss, for S536's
+ * peer_suspect_ms (0 = off: CLLOSS_GAP_SILENCE).  Beats missing for longer than the suspect
+ * interval are a silence the suspect mark already acted on - a cut or a pause, the peer away -
+ * not a lossy link: counted, a 6 s cut alone would hold the pair DEGRADED for CLLOSS_HOLD_MS */
+static inline uint32_t clloss_silence_gap(int suspect_ms)
+{
+	uint32_t g = suspect_ms > 0 ? (uint32_t)suspect_ms / 1000 : CLLOSS_GAP_SILENCE;
+
+	return g < 1 ? 1 : g > CLLOSS_GAP_SILENCE ? CLLOSS_GAP_SILENCE : g;
+}
 /* a beat numbered @seq arrived (0 = the peer sends no number: nothing counted).  A repeat or an
  * older number (the watchdog re-sends the last frame; a reordered datagram) counts nothing; a
- * number far below the last is a restart and starts the count again */
-static inline void clloss_pair_beat(struct clloss_pair *p, uint32_t seq, long long now_ms)
+ * number far below the last is a restart and starts the count again; a run of more than
+ * @silence missing beats (clloss_silence_gap) is not counted */
+static inline void clloss_pair_beat(struct clloss_pair *p, uint32_t seq, long long now_ms,
+		uint32_t silence)
 {
 	uint32_t gap;
 
@@ -96,7 +109,7 @@ static inline void clloss_pair_beat(struct clloss_pair *p, uint32_t seq, long lo
 	}
 	gap = seq - p->last_seq - 1;
 	p->last_seq = seq;
-	clloss_win_add(&p->beats, now_ms, 1, gap > CLLOSS_GAP_SILENCE ? 0 : gap);
+	clloss_win_add(&p->beats, now_ms, 1, gap > silence ? 0 : gap);
 }
 
 /* a request to it was answered in time (@ok) or left unanswered at its deadline */

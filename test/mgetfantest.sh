@@ -113,6 +113,20 @@ elif w == "state":
         print("%s/%s" % ((r.get("cluster") or {}).get("peers_up"), r.get("state")))
     except Exception as e:
         print("down/%s" % type(e).__name__)
+elif w == "peers":     # peers <port>: each peer as node 1 sees it, for a failure's record
+    try:
+        r = call(native(sys.argv[2]), "stats")["result"]
+        c = r.get("cluster") or {}
+        print("node=%s state=%s master=%s" % (c.get("node"), r.get("state"), c.get("master")))
+        for q in c.get("peers", []):
+            print("  peer node=%s up=%s state=%s unavailable=%s unavailable_why=%s "
+                  "unavailable_until_ms=%s pull_unanswered=%s degraded=%s beats_lost_pct=%s "
+                  "answers_lost_pct=%s degraded_verdict=%s" % tuple(q.get(f) for f in (
+                  "node", "up", "state", "unavailable", "unavailable_why", "unavailable_until_ms",
+                  "pull_unanswered", "degraded", "beats_lost_pct", "answers_lost_pct",
+                  "degraded_verdict")))
+    except Exception as e:
+        print("stats failed: %r" % e)
 elif w == "ent":
     r = call(native(sys.argv[2]), "stats", col="0")["result"]
     print(r["collections"][0]["entries"])
@@ -346,12 +360,27 @@ replicas = 2" "pull = 1"; then
 		ok "spread K=2: held $E, through each node all 40 found" || bad "spread: stored $S, held $E: $R"
 	# S536: node 3 frozen - a key it holds with node 2 is read from node 2: one silent holder is
 	# not all of them
+	N3=$(python3 "$DRV" cstat 16943 node)
 	kill -STOP "$PID43"
 	R=$(python3 "$DRV" nmget 16941 sp 40 0)
+	# node 1's view of its peers at the failure, read before node 3 is thawed
+	PV=$(python3 "$DRV" peers 16941)
 	kill -CONT "$PID43"
-	[ "$(val "$R" found)" = 40 ] && [ "$(val "$R" unanswered)" = 0 ] && [ "$(val "$R" bad)" = 0 ] &&
-		ok "spread, node 3 frozen: through node 1 all 40 found - its keys from their other holder ($(val "$R" ms) ms)" ||
-		bad "spread, node 3 frozen: $R"
+	if [ "$(val "$R" found)" = 40 ] && [ "$(val "$R" unanswered)" = 0 ] && [ "$(val "$R" bad)" = 0 ]; then
+		ok "spread, node 3 frozen: through node 1 all 40 found - its keys from their other holder ($(val "$R" ms) ms)"
+	else
+		bad "spread, node 3 frozen (node $N3): $R"
+		# 0.7.5.8-rc1, GitHub check repl2 once: 'owner unavailable (node 923) ms=5081', cause
+		# not found from the CI log alone - keep what tells it next time
+		K=$(mktemp -d /var/tmp/pcmgf-fail.XXXXXX)
+		cp "$D"/n4?.log "$K"/ 2>/dev/null
+		echo "  -- node 1's peers when it failed (node 3 = node $N3; kept in $K):"
+		echo "$PV" | sed 's/^/     /'
+		for n in 1 2 3; do
+			echo "  -- node $n's log (last 80 lines):"
+			tail -80 "$D/n4$n.log" | sed 's/^/     /'
+		done
+	fi
 else
 	bad "spread: the fleet did not start"
 fi

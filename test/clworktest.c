@@ -50,6 +50,9 @@ int pc_cluster_replicas(void) { return K; }
 /* clwork asks upstream.c how long a through key's pull or forward may wait (the owner
  * fetches first); no upstream here */
 int pc_upstream_pull_extra_ms(const char *col, size_t collen) { (void)col; (void)collen; return 0; }
+/* pulldone.c's word on the collection: 1 = shard, proxy or spread (one holder, or K) */
+static int single;
+int pc_pull_single_holder(const char *col, size_t collen) { (void)col; (void)collen; return single; }
 int pc_worker_id(void) { return 0; }
 /* clrp.o's one call into cluster.c - a relay-port group's apply */
 void cl_repl_apply_group(const unsigned char *pt, size_t n, const pc_addr *from)
@@ -559,6 +562,20 @@ int main(void)
 			    s->deadline_ms == d7,
 				"S537 pull with every peer degraded: both waited for, with the degraded timeout");
 			clpend_unlock(&PD);
+			/* shard, proxy, spread: the degraded node 7 may be the key's one holder - node 5's
+			 * no must not end the read before it answers: both waited for, the short wait */
+			PT.peers[0].loss.degraded = 0;
+			single = 1;
+			reset();
+			req = pc_pull_begin("c", 1, "m7", 2);
+			clpend_lock(&PD);
+			s = clpend_find(&PD, req);
+			chk(req && nout == 2 && s && s->expect == 2 && !s->nowait[0] &&
+			    s->deadline_ms == d7,
+				"S537 pull in a single-holder collection: the degraded node 7 is waited for "
+				"too, with the degraded timeout - not 'owner unavailable' on node 5's no");
+			clpend_unlock(&PD);
+			single = 0;
 			PT.peers[0].loss.degraded = PT.peers[1].loss.degraded = 0;
 			clpeers_degraded_cut_ms = 0;
 		}

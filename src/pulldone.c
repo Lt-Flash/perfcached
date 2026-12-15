@@ -150,8 +150,9 @@ static struct parked *park_find(unsigned int req)
 static void pull_complete_body(const struct pc_pull_done *d, int rd);
 
 /* S536: a collection whose key has ONE possible holder (shard's owner, proxy's holder) or K
- * (spread): a read nobody there answered cannot be a miss - only that node could say */
-static int single_holder(const char *col, size_t collen)
+ * (spread): a read nobody there answered cannot be a miss - only that node could say.  The
+ * broadcast pull asks it too (S537: whom a miss may be decided without) */
+int pc_pull_single_holder(const char *col, size_t collen)
 {
 	pcache_htable_t *ht = pc_store_find(col, collen);
 
@@ -344,7 +345,7 @@ void pc_proto_pull_complete(const struct pc_pull_done *d)
 		/* eager, store: a pull some peer left unanswered is a miss - every other node said
 		 * no or nothing - only one never cached (S536 rule 3) */
 		if (d->kind == PC_DONE_PULL && !d->found && pk->hargs && !pk->pres &&
-		    (d->timedout || d->unasked) && !single_holder(pk->col, pk->collen) &&
+		    (d->timedout || d->unasked) && !pc_pull_single_holder(pk->col, pk->collen) &&
 		    !pc_upstream_pull_lost(pk->col, pk->collen, pk->key, pk->klen)) {
 			un = *d;
 			un.timedout = un.unasked = 0;
@@ -476,7 +477,7 @@ static void pull_complete_body(const struct pc_pull_done *d, int rd)
 	if (!pull_uperr && (d->timedout || d->unasked ||
 	        (d->kind == PC_DONE_PULL && d->unconfirmed)) &&
 	    (d->kind == PC_DONE_PULL ? !d->found : rd)) {
-		if (d->kind == PC_DONE_PULL && !single_holder(pk->col, pk->collen))
+		if (d->kind == PC_DONE_PULL && !pc_pull_single_holder(pk->col, pk->collen))
 			unconf = 1;
 		else
 			unav = 1;

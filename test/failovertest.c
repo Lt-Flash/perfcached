@@ -627,6 +627,21 @@ member:
 			if (saw_standby && k > 30)
 				break;
 		}
+		/* the restart can outlast the 8 s of traffic (check-asan on 224: the member was
+		 * back 2.9 s later): wait up to 12 s more, pinging so the handle re-dials and reads pushes */
+		for (; !saw_standby && k < 200; k++) {
+			struct timespec ws = { 0, 100 * 1000 * 1000L };
+
+			(void)perfd_ping(p);
+			nanosleep(&ws, NULL);
+			for (i = 0; i < perfd_member_count(p); i++) {
+				int port = 0;
+
+				perfd_member_info(p, i, NULL, 0, &port, NULL, NULL);
+				if (port == bp && !strcmp(perfd_member_state(p, i, why, sizeof why), "standby"))
+					saw_standby = 1;
+			}
+		}
 		if (fails == 0)
 			okf("no request failed while a member was bounced (%d write(s) "
 				"to its keys refused while it restarted, each stored on a "

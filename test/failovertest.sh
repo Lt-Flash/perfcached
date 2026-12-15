@@ -318,7 +318,7 @@ if cue "$D/mb.out" "BOUNCE-PORT [0-9]*" 20; then
 else
 	bad "the member client never asked for the bounce: $(tail -2 "$D/mb.out" | tr '\n' ' ')"
 fi
-if cue "$D/mb.out" ADD-NODE 40; then
+if cue "$D/mb.out" ADD-NODE 60; then
 	start 7 S4
 	ok
 else

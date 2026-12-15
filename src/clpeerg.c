@@ -313,6 +313,10 @@ void peer_gone(struct peer *p, int why)
 	}
 	/* S536: nothing waits for it any more - its goodbye or its purge answers for it */
 	clpend_node_gone(cl_pend(), p->node, now);
+	/* and it serves nothing until its own heartbeat says READY again: a stopping node says
+	 * DRAINING in the same breath as its goodbye, so the slot still read READY - and a rejoin
+	 * at this address, which reuses the slot, made it askable while it was still starting */
+	p->nstate = PC_NST_STARTING;
 	/* stamp BEFORE clearing the id - the spread grace reads this
 	 * to keep the departed node's placement slots for a while longer */
 	p->gone_ms = cl_now_ms();

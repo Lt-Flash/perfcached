@@ -49,6 +49,18 @@
           cluster.no_healthy_standby name the rest.  The heartbeat carries
           the loss list (3 bytes per lossy peer, at most 64) inside
           max_datagram; an older node is not measured by beats.
+        * [cluster] In shard, proxy and spread a degraded peer is waited
+          for, with the shorter timeout: it may be the key's only holder.
+          Another node's "not here" ended the read as "owner
+          unavailable" naming the degraded peer before it could answer.
+        * [cluster] A peer silent for longer than peer_suspect_ms (a cut
+          link, a paused node) is not counted as packet loss when it
+          comes back: a 6 s partition left the pair degraded for 30 s
+          after the heal.
+        * [cluster] A node that stops and rejoins is asked nothing until
+          its own heartbeat says it is ready.  Its peers kept the ready
+          state it had before it left, so in the moment it rejoined they
+          sent it reads it dropped, and each waited out the pull timeout.
         * [libperfd] 0.7.6.5: PERFD_E_UNAVAILABLE, appended (existing
           kinds keep their values).  A member the daemon or a failed
           call says is unavailable is marked: calls whose key only it

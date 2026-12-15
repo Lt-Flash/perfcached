@@ -280,8 +280,20 @@ int main(void)
 	CHK(C.pt.peers[1].node == 7 && C.st.assigns == 1, "(10.0.0.5 was assigned its proposal, 7)");
 	join(6, 7, 9, 1);
 	CHK(assigned_id == 4, "a proposal taken: the lowest free (4)");
-	join(6, 50, 9, 1);
-	CHK(assigned_id == 4, "a member re-joining keeps its id over a new proposal");
+	{
+		pc_addr a6 = addr(6);
+
+		/* its slot still says READY (from before a crash, or a goodbye that came with
+		 * DRAINING): a joining node is asked nothing until its own heartbeat says READY */
+		p = clpeers_by_addr(&C.pt, &a6);
+		if (p)
+			p->nstate = PC_NST_READY;
+		join(6, 50, 9, 1);
+		CHK(assigned_id == 4, "a member re-joining keeps its id over a new proposal");
+		CHK(p && p->nstate == PC_NST_STARTING && !clpeers_askable(p, now),
+			"S536: and its slot is published STARTING, not the READY it held - not askable "
+			"before its own READY");
+	}
 	join(3, 50, 0x33, 2);
 	CHK(assigned_id == 3, "a departed identity returns as its reserved id (3)");
 	C.pt.peers[0].has_ident = 1;

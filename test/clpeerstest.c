@@ -90,9 +90,12 @@ int main(void)
 
 	a = A(9);
 	created = 0;
+	PT.peers[2].nstate = PC_NST_READY;         /* whatever the memory held */
 	p = clpeers_upsert(&PT, &a, now, &created);
 	check(p == &PT.peers[2] && created == 1,
 		"a new address is appended and reports created");
+	check(p->nstate == PC_NST_STARTING && !clpeers_askable(p, now),
+		"S536: an appended slot starts STARTING - askable only on its own READY");
 	check(PT.n_peers == 3, "the table grew by one");
 
 	/* a reclaimed slot must not inherit the last occupant's flags, or the new peer never gets
@@ -120,10 +123,13 @@ int main(void)
 	PT.peers[0].gone_ms = now - PEER_SLOT_GRACE_MS;
 	PT.peers[0].has_ident = 1;
 	PT.peers[0].incarn = 5;
+	PT.peers[0].nstate = PC_NST_READY;
 	a = A(78);
 	p = clpeers_upsert(&PT, &a, now, &created);
 	check(p == &PT.peers[0] && !p->last_seen_ms && !p->gone_ms && !p->has_ident &&
 		!p->incarn, "the reclaimed slot's last sighting, purge time and identity are cleared");
+	check(p->nstate == PC_NST_STARTING,
+		"S536: and its last occupant's READY - the newcomer is askable on its own READY only");
 
 	/* a slot purged inside its placement grace still holds its slots: appended past it */
 	fill(2, now);

@@ -70,7 +70,8 @@ int cldeg_self_degraded(void)
 void cldeg_heard(struct peer *p, const struct clmemb_alive *a, long long now)
 {
 	if (a->have & CLMEMB_A_SEQ)
-		clloss_pair_beat(&p->loss, a->beat_seq, now);
+		clloss_pair_beat(&p->loss, a->beat_seq, now,
+			clloss_silence_gap(clpeers_suspect_ms));
 	if (a->have & CLMEMB_A_LOSS) {
 		struct clloss_ent e[CLMEMB_LOSS_MAX];
 		int i;

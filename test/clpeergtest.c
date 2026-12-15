@@ -222,6 +222,8 @@ int main(void)
 		gone_calls, gone_node);
 	CHK(q->node == 0 && q->gone_ms == now && prefer_id == 0 && unforced == 1 && ps_forgets == 1 &&
 		notes == 1, "cleared, stamped, the preference dropped, its forced lane released");
+	CHK(q->nstate == PC_NST_STARTING, "S536: its READY is dropped with it - a rejoin reusing "
+		"the slot is not askable before its own READY (state %d)", q->nstate);
 	CHK(clres_holds(&reserved, 3, now) && notifies == 1 && strstr(notified, "event=expelled;") &&
 		strstr(notified, "node=3;") && strstr(notified, "port=7000;") &&
 		strstr(notified, "members=3;"), "its id reserved; the clients told, itself still counted (%s)",
