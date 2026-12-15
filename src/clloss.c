@@ -65,9 +65,12 @@ static int under(unsigned long ok, unsigned long bad, int pct)
 
 int clloss_pair_tick(struct clloss_pair *p, long long now_ms, int enter_pct, int leave_pct)
 {
-	unsigned long bo, bb, ao, ab;
+	unsigned long bo, bb, ao, ab, qr, qb;
 
 	clloss_win_sum(&p->beats, now_ms, &bo, &bb);
+	clloss_win_sum(&p->quiet, now_ms, &qr, &qb);
+	if (qr >= CLLOSS_SILENCES_LOSS)
+		bb += qb;
 	clloss_win_sum(&p->answers, now_ms, &ao, &ab);
 	p->beats_pct = share(bo, bb);
 	p->answers_pct = share(ao, ab);

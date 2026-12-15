@@ -17,9 +17,13 @@
  * a 50% loss */
 #define CLLOSS_MIN_SAMPLES   10
 /* a run of more missing beats than this is silence - the peer was away (S536's suspect mark
- * covers it), not a lossy link - and is not counted; with the suspect mark on, the shorter
- * clloss_silence_gap() decides.  A number this far below the last is a restart */
+ * covers it), not a lossy link - and is not counted while it stands alone in the window; with
+ * the suspect mark on, the shorter clloss_silence_gap() decides.  A number this far below the
+ * last is a restart */
 #define CLLOSS_GAP_SILENCE   10
+/* this many silences inside one window are a link losing packets in runs, not a cut: each one's
+ * missing beats count as loss again */
+#define CLLOSS_SILENCES_LOSS 2
 /* a pair stays DEGRADED at least this long; it leaves once the whole window is under the leave
  * share - so a flapping link cannot flip it every few seconds */
 #define CLLOSS_HOLD_MS       30000
@@ -62,6 +66,8 @@ int clloss_win_pct(const struct clloss_win *w, long long now_ms);
 /* ---- one pair: this node's view of one peer ---- */
 struct clloss_pair {
 	struct clloss_win beats, answers;
+	/* the runs too long to count (clloss_silence_gap): ok = runs, bad = the beats they missed */
+	struct clloss_win quiet;
 	uint32_t last_seq;             /* the highest beat sequence heard */
 	unsigned char seq_on;          /* a sequence was heard (an older peer sends none) */
 	unsigned char degraded;        /* DEGRADED from this node's view (rule 6); workers read it */
@@ -70,10 +76,13 @@ struct clloss_pair {
 };
 
 void clloss_pair_reset(struct clloss_pair *p);
-/* the longest run of missing beats (one a second) still counted as loss, for S536's
+/* the longest run of missing beats (one a second) counted as loss as it arrives, for S536's
  * peer_suspect_ms (0 = off: CLLOSS_GAP_SILENCE).  Beats missing for longer than the suspect
  * interval are a silence the suspect mark already acted on - a cut or a pause, the peer away -
- * not a lossy link: counted, a 6 s cut alone would hold the pair DEGRADED for CLLOSS_HOLD_MS */
+ * not a lossy link: counted, a 6 s cut alone would hold the pair DEGRADED for CLLOSS_HOLD_MS.
+ * Such a run is kept aside (quiet), not dropped: a heavy loss also leaves runs this long, often
+ * - 7 datagrams of 10 dropped evenly can take 7 beats in a row - and CLLOSS_SILENCES_LOSS of
+ * them in the window count after all (clloss_pair_tick) */
 static inline uint32_t clloss_silence_gap(int suspect_ms)
 {
 	uint32_t g = suspect_ms > 0 ? (uint32_t)suspect_ms / 1000 : CLLOSS_GAP_SILENCE;
@@ -110,6 +119,8 @@ static inline void clloss_pair_beat(struct clloss_pair *p, uint32_t seq, long lo
 	gap = seq - p->last_seq - 1;
 	p->last_seq = seq;
 	clloss_win_add(&p->beats, now_ms, 1, gap > silence ? 0 : gap);
+	if (gap > silence)
+		clloss_win_add(&p->quiet, now_ms, 1, gap);
 }
 
 /* a request to it was answered in time (@ok) or left unanswered at its deadline */
@@ -119,7 +130,8 @@ static inline void clloss_pair_answer(struct clloss_pair *p, int ok, long long n
 }
 /* retake the shares and the state: +1 it entered DEGRADED (either share over @enter_pct with
  * enough samples), -1 it left (CLLOSS_HOLD_MS after entering, both shares under @leave_pct over
- * the whole window), 0 no change */
+ * the whole window), 0 no change.  The beat share counts the window's silences too once there
+ * are CLLOSS_SILENCES_LOSS of them: one is a cut, more are a link that keeps dropping runs */
 int clloss_pair_tick(struct clloss_pair *p, long long now_ms, int enter_pct, int leave_pct);
 /* the figure a beat reports for it: the worse share, 1..100 */
 int clloss_pair_report(const struct clloss_pair *p);

@@ -647,10 +647,6 @@ long long pc_cluster_now_ms(void)
 /* ---- the peer thread ---------------------------------------------------- */
 
 
-/* the pending table's timeouts, every PEND_SWEEP_MS while a request waits (the loop's poll is
- * capped to it), so a pull gives up close to pull_timeout_ms; skipped while nothing waits */
-#define PEND_SWEEP_MS 25
-
 
 /* ---- automatic membership: the peer thread ONLY ------------------------- */
 

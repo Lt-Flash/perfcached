@@ -56,7 +56,15 @@
         * [cluster] A peer silent for longer than peer_suspect_ms (a cut
           link, a paused node) is not counted as packet loss when it
           comes back: a 6 s partition left the pair degraded for 30 s
-          after the heal.
+          after the heal.  A second such silence within the 30 s window
+          does count, with the first: a heavy loss drops beats in runs
+          that long, and a 70% loss was otherwise never seen.
+        * [cluster] While a node sends records to a peer that does not
+          acknowledge them (a migration or repair to a frozen node, up to
+          5 s), it keeps reading its peers' heartbeats and ends the
+          requests that time out meanwhile.  A spread read waiting on the
+          frozen holder waited those 5 s and then failed as "owner
+          unavailable" instead of asking the other holder.
         * [cluster] A node that stops and rejoins is asked nothing until
           its own heartbeat says it is ready.  Its peers kept the ready
           state it had before it left, so in the moment it rejoined they

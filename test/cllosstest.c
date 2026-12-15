@@ -24,6 +24,24 @@ static int lose_none(int i) { (void)i; return 0; }
 static int lose_flap(int i) { return i % 10 < 4 && i % 2 == 0; }
 /* a clean link cut for 6 s (partitiontest's cut: the peer purged, then back) */
 static int lose_cut(int i) { return i >= 30 && i < 36; }
+/* and cut twice inside one window */
+static int lose_cut2(int i) { return (i >= 30 && i < 36) || (i >= 48 && i < 54); }
+/* netcutshim's 70%: 7 of every 10 datagrams on the link dropped evenly - with two other datagrams
+ * beside each beat, the beats keep 3 and lose the next 7 in a row, every run as long as a cut */
+static int lose_shim_70(int i)
+{
+	unsigned int c = 3u * (unsigned int)i;
+
+	return (c + 1) * 70 / 100 > c * 70 / 100;
+}
+/* 70% at random: runs of 3 and more come often */
+static uint32_t rng;
+static int lose_rand_70(int i)
+{
+	(void)i;
+	rng = rng * 1103515245u + 12345u;
+	return (rng >> 16) % 100 < 70;
+}
 /* S536's default peer_suspect_ms: runs of over 2 missing beats are silence */
 #define SIL clloss_silence_gap(2500)
 
@@ -171,6 +189,36 @@ int main(void)
 		s = run_until(&p, &seq, &now, 90, lose_cut, 1);
 		CHK(s < 0 && !p.degraded, "a 6 s cut in a clean link: never DEGRADED (entered after %d s)",
 			s);
+		/* but a run that long is not always a cut: a heavy loss drops runs too, and a link that
+		 * falls silent again within the window is losing them */
+		clloss_pair_reset(&p);
+		seq = 0;
+		s = run_until(&p, &seq, &now, 90, lose_cut2, 1);
+		CHK(s > 0, "two 6 s cuts 12 s apart: DEGRADED (after %d s) - a second silence in the "
+			"window is loss", s);
+		clloss_pair_reset(&p);
+		seq = 0;
+		s = run_until(&p, &seq, &now, 60, lose_shim_70, 1);
+		CHK(s > 0 && s <= 30, "70%% dropped evenly by netcutshim, the beats losing 7 in a row: "
+			"DEGRADED within the window (after %d s)", s);
+		CHK(p.beats_pct >= 60, "its beat share counts the runs (%d%%)", p.beats_pct);
+		{
+			int worst = 0, never = 0;
+			uint32_t seed;
+
+			for (seed = 1; seed <= 20; seed++) {
+				rng = seed;
+				clloss_pair_reset(&p);
+				seq = 0;
+				s = run_until(&p, &seq, &now, 60, lose_rand_70, 1);
+				if (s < 0)
+					never = 1;
+				else if (s > worst)
+					worst = s;
+			}
+			CHK(!never && worst <= 35, "70%% lost at random, 20 seeds: each DEGRADED within the "
+				"window and a few beats (the slowest after %d s)", never ? -1 : worst);
+		}
 		clloss_pair_reset(&p);
 		seq = 0;
 		s = run_until(&p, &seq, &now, 300, lose_1_of_50, 1);
