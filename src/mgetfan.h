@@ -23,6 +23,7 @@ struct pc_mget;
 #define PC_MK_HIT         1
 #define PC_MK_WAIT        2
 #define PC_MK_UNANSWERED  3
+#define PC_MK_UNAVAIL     4            /* its only holder(s) silent: the mget fails */
 
 #define PC_MGET_DOOR_CMD  1            /* a CMD frame: a tree, by frame id */
 #define PC_MGET_DOOR_RESP 2            /* RESP: an array, in pipeline order */
@@ -55,8 +56,10 @@ int pc_mget_wait(struct pc_mget *m, unsigned int i, const char *key,
 unsigned int pc_mget_waiting(const struct pc_mget *m);
 long long pc_mget_deadline(const struct pc_mget *m);
 
-/* the reply, in the door's shape: {values: [...]} into @w, or a RESP
- * array (-TRYAGAIN when a key is unanswered) */
+/* the reply, in the door's shape: {values: [...]} into @w, or a RESP array.  A key no READY
+ * node answered is nil under eager and store (S536); under shard, proxy and spread the whole
+ * mget fails - RESP -CLUSTERDOWN naming the node (the CMD door asks pc_mget_unavail first).
+ * -TRYAGAIN is left for a key whose owner's upstream fetch was lost */
 void pc_mget_tree(const struct pc_mget *m, struct pc_tw *w);
 void pc_mget_resp(const struct pc_mget *m, struct pc_jw *w);
 
@@ -79,9 +82,13 @@ int pc_mget_attach(struct pc_mget *m, void *conn, int door, const char *id);
 void *pc_mget_conn(const struct pc_mget *m);
 int pc_mget_door(const struct pc_mget *m);
 const char *pc_mget_id(const struct pc_mget *m);
+/* 1 when a key's only holder(s) did not answer, so the whole mget fails "owner unavailable
+ * (node *@node)" (0 when that node is not known); else 0 */
+int pc_mget_unavail(const struct pc_mget *m, int *node);
 
 /* a pull's answer: 0 when not an mget's, 1 when it was (taken); *@done is set to the mget
- * when that was its last key - the door answers it and frees it */
+ * when that was its last key, or when a silent owner failed it - the door answers it and frees
+ * it (what it still waited on is cancelled) */
 int pc_mget_pull_done(const struct pc_pull_done *d, struct pc_mget **done);
 
 /* a connection closed: its mgets are dropped, their lookups cancelled */
@@ -89,7 +96,8 @@ void pc_mget_drop_conn(void *conn);
 
 /* ---- counters (any thread) ------------------------------------------- */
 
-/* mgets that waited on remote lookups, those that ended with a key unanswered, those refused;
+/* mgets that waited on remote lookups, those that ended with a key no READY node answered (a nil
+ * left unconfirmed, a silent owner, a lost upstream fetch), those refused;
  * @since_reset: from the last stats reset (/stats), else from the start (/metrics) */
 void pc_mget_stats(int since_reset, unsigned long long *fanout,
 		unsigned long long *unanswered, unsigned long long *refused);

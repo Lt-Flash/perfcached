@@ -27,5 +27,7 @@ void yield_follow(const pc_addr *from, int their_id);
 void handover_tick(long long now);
 void handle_handover(const unsigned char *pt, size_t n,
 		const pc_addr *from);
+/* a member's tick: a handover taken while its term was not yet on disk is tried again */
+void handover_taken_tick(long long now);
 
 #endif /* PC_CLMASTER_H */

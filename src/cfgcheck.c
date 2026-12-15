@@ -93,6 +93,20 @@ int cfg_validate(struct pstate *ps, const char *path,
 		}
 	}
 
+	/* S537: a pair leaves DEGRADED under the leave share, entered over the enter share - a leave
+	 * share at or over the enter one would have no hysteresis left */
+	if (cfg->cl_deg_leave_pct >= cfg->cl_deg_enter_pct) {
+		PERR(ps, "[cluster] degraded_leave_pct (%d) must be below degraded_enter_pct (%d)\n",
+			cfg->cl_deg_leave_pct, cfg->cl_deg_enter_pct);
+		return -1;
+	}
+	if (cfg->cl_deg_timeout_ms && cfg->cl_deg_timeout_ms > cfg->cl_pull_timeout_ms) {
+		PERR(ps, "[cluster] degraded_timeout_ms (%d) is over pull_timeout_ms (%d) - it is the "
+			"SHORTER timeout a degraded holder gets; 0 = a quarter of pull_timeout_ms\n",
+			cfg->cl_deg_timeout_ms, cfg->cl_pull_timeout_ms);
+		return -1;
+	}
+
 	/* n_col may be 0 when [cluster] declares the set and this node has no local blocks:
 	 * the set is expanded below, and a joiner naming no clustered collection is supported */
 	if (!cfg->n_col && !cfg->n_cl_col) {

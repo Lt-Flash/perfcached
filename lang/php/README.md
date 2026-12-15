@@ -84,8 +84,20 @@ A ttl is whole seconds, 0 (no expiry) to 2,147,483,647; any other is a
 | `maintain()`, `ping()`, `close()` | nothing |
 | `stats(col = null)` | the daemon's stats document, as an array |
 
-An `mget` with a key whose node did not answer in time throws
-`PerfcachedRefusedException`, and never reads as a miss: ask again.
+An `mget` with a key no ready node answered (perfcached 0.7.5.8) reads it
+as `get` would: under `eager` and `store` it is null beside the other
+values; under `shard`, `proxy` and `spread` the whole `mget` throws
+`PerfcachedUnavailableException` (below).  A daemon before 0.7.5.8 throws
+`PerfcachedRefusedException` for such a key instead, and it never reads as
+a miss: ask again.
+
+In a `shard` or `spread` fleet a key whose only holder(s) did not answer
+throws `PerfcachedUnavailableException` ("owner unavailable (node N)"), a
+`PerfcachedRefusedException`: nobody else holds the key, and the handle sends
+that node nothing for 2 s (when the fleet itself reported it silent: until it
+says it serves again), or until the fleet says it serves again - asking again
+at once is refused again, without a request.  It is not a miss.  The
+Symfony adapter reads such keys as misses, with a warning in its log.
 
 ## Options
 
@@ -198,7 +210,8 @@ $pc->subscribe(['dev_device_updates'], function ($pc, $channel, $message) {
 A bad argument is a `ValueError`.  Every other failure throws a
 `PerfcachedException`, a `RuntimeException`, with `perfd_error_kind` as its
 code: `PerfcachedTransportException`,
-`PerfcachedAuthException`, `PerfcachedRefusedException`,
+`PerfcachedAuthException`, `PerfcachedRefusedException` (and under it
+`PerfcachedUnavailableException`, a key's only holder silent),
 `PerfcachedServerException` or `PerfcachedArgumentException`, or the base class
 for the rest.
 

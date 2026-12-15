@@ -217,7 +217,7 @@ void handle_pull_rsp(const unsigned char *pt, size_t n)
 	struct clpend_ans_out a;
 	struct clpull_rsp r;
 	uint32_t req, vlen;
-	int found, from;
+	int found, from, ar;
 	unsigned int ttl_left;
 	unsigned long long ver;
 
@@ -234,16 +234,32 @@ void handle_pull_rsp(const unsigned char *pt, size_t n)
 	if (!clpull_rsp_whole(&r, n))
 		return;
 	pc_lamport_observe(ver);
+	/* an answer, whatever it says: the node is not silent (S536's alert) */
+	{
+		struct peer *hp = peer_by_node(from);
+
+		if (hp)
+			clpeers_heard_answer(hp);
+	}
 
 	/* what the reply MEANS is clpend's, the side effects this file's; it returns unlocked with
 	 * everything COPIED out of the slot, so the reconcile arm can touch the store */
-	switch (clpend_answer(&C.pd, req, found, from, ver,
+	ar = clpend_answer(&C.pd, req, found, from, ver,
 			/* the bytes answered, so equal versions with different values
 			 * read as the race they are; never 0 when a value came */
 			found && vlen ? pc_crc32c(0, r.val, vlen) | 1u : 0,
 			/* only the probe transform uses it, and only a
 			 * positive can transform - so a miss pays nothing */
-			found ? cl_now_ms() + C.pull_timeout_ms + 700 : 0, &a)) {
+			found ? cl_now_ms() + C.pull_timeout_ms + 700 : 0, &a);
+	/* S537: an answer to a request still waiting is one in time (a late one finds its slot
+	 * gone and was counted lost at the deadline) */
+	if (ar != CLPEND_ANS_IGNORE) {
+		struct peer *hp = peer_by_node(from);
+
+		if (hp)
+			clloss_pair_answer(&hp->loss, 1, cl_now_ms());
+	}
+	switch (ar) {
 	case CLPEND_ANS_PROBE_FWD: {
 		/* the responsible holder answered: the park became a
 		 * forward to it, and the same req rides the datagram */
@@ -301,10 +317,25 @@ void handle_pull_rsp(const unsigned char *pt, size_t n)
 
 	case CLPEND_ANS_MISS:
 		C.st.pull_misses++;
+		if (a.unavail_node) {
+			/* every node asked said no, but one was not asked for its
+			 * mark: a miss nobody may cache, or the owner unavailable */
+			post_done_unconfirmed(a.worker, req, PC_DONE_PULL,
+				a.unavail_node, 0, 0);
+			return;
+		}
 		post_done(a.worker, req, 0, 0, NULL, 0);
 		return;
 
 	case CLPEND_ANS_RESUME:
+		if (a.unavail_node) {
+			/* the probe could not ask a node that may hold the key:
+			 * refused as a probe timeout is, nothing written */
+			post_done_unconfirmed(a.worker, req, PC_DONE_SET_RESUME,
+				a.unavail_node, a.probe_op, 1);
+			free(a.stash);
+			return;
+		}
 		/* fleet-wide confirmed absent: replay the write on the
 		 * worker, the probe suppressed */
 		C.st.pull_misses++;

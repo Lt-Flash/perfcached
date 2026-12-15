@@ -6,7 +6,7 @@
   <br>libperfd
 </h1>
 
-The C client for perfcached: **libperfd 0.7.6.4**, for perfcached 0.7.5.7.
+The C client for perfcached: **libperfd 0.7.6.5**, for perfcached 0.7.5.8.
 Blocking calls with one thread per handle, pipelining, an opt-in
 event-loop surface, and a handle that follows the fleet - standby
 connections, failover, routing each key to its node.  It speaks the
@@ -139,11 +139,17 @@ handle: a NULL handle is not checked by most calls - pass a live one.
 
 **Several keys.**  `perfd_mget` asks one node for many keys; the node
 looks up the ones it does not hold on the nodes that do, all at once
-under one deadline.  A key whose node did not answer in time fails the
-whole call with `PERFD_E_REFUSED` - retry - never reads as a miss.
-`perfd_mget_ex` gives each key its own status instead
-(`PERFD_MGET_FOUND`, `PERFD_MGET_ABSENT`, `PERFD_MGET_UNANSWERED`), so
-only the unanswered ones need asking again.
+under one deadline.  A key no ready node answered (perfcached 0.7.5.8)
+is what a `perfd_get` of it would be: under `eager` and `store` a miss
+(NULL - the daemon caches nothing for it, so it reads back once its node
+answers); under `shard`, `proxy` and `spread`, where only that node can
+hold it, the whole call fails `PERFD_E_UNAVAILABLE` ("owner unavailable
+(node N)") and marks N, as a get does - and while N is marked, an mget
+holding a key only N can hold (`shard`, `spread`) fails at once, nothing
+sent.  `perfd_mget_ex` gives each key its own status instead
+(`PERFD_MGET_FOUND`, `PERFD_MGET_ABSENT`); a daemon before 0.7.5.8 flags a
+key whose node did not answer in time `PERFD_MGET_UNANSWERED`, and fails
+`perfd_mget` with `PERFD_E_REFUSED` for it - retry.
 
 **Pipelining.**  `perfd_append()` queues requests, `perfd_flush()`
 writes them, `perfd_next_reply()` returns each reply in request order
@@ -392,8 +398,41 @@ established socket, not a new handshake.
   shows what the daemon advertised.
 - **A frozen member** that accepts the connection and says nothing costs
   at most `connect_timeout_ms`, reported as `PERFD_E_TRANSPORT`.
+- **A silent owner.**  In `shard` and `spread` only a key's holders can
+  answer it.  When they did not, the daemon says `owner unavailable (node
+  N)` (`PERFD_E_UNAVAILABLE`), and the handle marks node N silent; a call
+  whose link to N died, and that did not then succeed through another
+  member, marks it too.  While N is marked, a call whose key only N can
+  answer (every holder marked, under `spread`) fails at once with
+  `PERFD_E_UNAVAILABLE`, nothing sent; a key with another holder goes
+  there, and a hint never sends to a marked or not-ready member.  The mark
+  ends after 2 s, or at once when the fleet says N serves (a `state` push
+  saying ready, a `joined`) or a dial reaches it - so the
+  first call after N's READY goes to it.  The fleet marks too: a node that
+  finds a peer silent pushes `state` `unavailable` for it, and that mark
+  holds until the push saying it serves again (or a `joined`), not 2 s.  `PERFD_UNAVAILABLE_MS` in the
+  environment, read when a handle is made, sets the 2 s (0: never mark).
+  It is not retried elsewhere, and it is not a miss: nobody else holds
+  the key.  An event-loop handle refuses such a `perfd_submit_kv` the
+  same way (-1, no callback), and the async pool such a get
+  (`perfd_error(NULL)`).
+- **A degraded member.**  A member whose link loses packets stays up
+  and serving, so it is not marked silent; when a majority of the other
+  members find it lossy, the fleet pushes `state` `degraded` for it, and
+  its real state (`ready`) when that verdict clears.  The handle keeps
+  routing to it what only it can answer - a `shard` key it owns, a
+  `spread` key with no other holder connected - and takes another member
+  first wherever it has a choice: the standby a failover adopts, the
+  member a re-dial (a bare handle's too) reaches first, the holder a
+  `spread` key goes to, the holder the async pool dials, the member a
+  spreading policy moves to (a spreading handle on a member that turns
+  degraded moves off it), and which standbys fill a capped set.  It is
+  never treated as down or unavailable; a mark of silence on it still
+  wins.  A member list that still says `ready` does not end a pushed
+  verdict - only the clearing push (or a `joined`) does.
 - **Watch it**: `perfd_member_count`, `perfd_member_info`,
-  `perfd_member_state` (active, standby, down with why, not-ready,
+  `perfd_member_state` (unavailable while marked silent, degraded while
+  the fleet finds it lossy, active, standby, down with why, not-ready,
   idle), `perfd_active_node`, `perfd_spare_count`, `perfd_failovers`,
   `perfd_server_version`, `perfd_routing`.
 - **An idle handle acts on nothing**: call `perfd_maintain(p)` from a
@@ -425,13 +464,14 @@ Branch on `perfd_error_kind(p)`, never on the text:
 |---|---|
 | `PERFD_E_TRANSPORT` | connect, send, receive, a lost connection (the handle is poisoned) |
 | `PERFD_E_AUTH` | the handshake: wrong or missing secret |
-| `PERFD_E_REFUSED` | the daemon applied nothing: limits, not READY, busy, a forward lost, an mget timeout, a read whose owner did not answer in time - retry |
+| `PERFD_E_REFUSED` | the daemon applied nothing: limits, not READY, busy, a forward lost, an mget timeout (a daemon before 0.7.5.8), a read whose owner did not answer in time - retry |
 | `PERFD_E_SERVER` | any other error the daemon answered (`value too large`, ...) |
 | `PERFD_E_ARG` | a bad argument |
 | `PERFD_E_NOMEM` | out of memory, or the crypto library failed |
 | `PERFD_E_PROTOCOL` | a reply the library could not read |
 | `PERFD_E_STATE` | the call does not fit the handle's state (`perfd_enable` on a plaintext link, a typed call inside a pipeline) |
 | `PERFD_E_BACKOFF` | a recent dial found no seed answering: the call failed at once, nothing sent (1 s, doubling to 30 s) |
+| `PERFD_E_UNAVAILABLE` | the only node(s) holding the key did not answer (`shard`, `spread`): the daemon's `owner unavailable (node N)`, or this handle's 2 s mark on N, nothing sent - not a miss, and not worth retrying at once (`PERFD_HAS_E_UNAVAILABLE`; `perfd_exec` answers it as the RESP door does, `CLUSTERDOWN Hash slot not served (owner node N unavailable)`) |
 
 `perfd_set_log(cb, ctx)`, set once before the first connect, takes the
 library's log lines (errors go to stderr otherwise).

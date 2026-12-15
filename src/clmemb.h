@@ -27,7 +27,16 @@
 /* the digest of the config's own collection set (cfg2), last in ALIVE (behind the watermarks
  * group), MASTER_ALIVE and JOIN_REQ; buffers take the _BUF sizes */
 #define CLMEMB_CFG2_LEN       8
-#define CLMEMB_ALIVE_BUF     (CLMEMB_ALIVE_MAX + CLMEMB_CFG2_LEN)
+/* S537, behind cfg2 (written only with it): the beat's sequence number, then the loss list -
+ * [total u16][n u8] and n x [node u16][loss % u8].  An older parser stops at cfg2 and reads none */
+#define CLMEMB_LOSS_MAX      64    /* = CLLOSS_LIST_MAX */
+#define CLMEMB_LOSS_LEN      3
+#define CLMEMB_TAIL_LEN      (4 + 2 + 1)            /* the sequence and the list's header */
+#define CLMEMB_TAIL_MAX      (CLMEMB_TAIL_LEN + CLMEMB_LOSS_LEN * CLMEMB_LOSS_MAX)  /* 199 */
+/* what sealing adds to a frame (CH-1's 63-byte header and the tag): the beat's list is clipped so
+ * the sealed ALIVE stays inside max_datagram (1,232 by default) - never the TCP lane */
+#define CLMEMB_SEALED_OVER   79
+#define CLMEMB_ALIVE_BUF     (CLMEMB_ALIVE_MAX + CLMEMB_CFG2_LEN + CLMEMB_TAIL_MAX)
 
 #define CLMEMB_A_MEM       0x0001u  /* total_mb, live_kb        n >= 15 */
 #define CLMEMB_A_CFG       0x0002u  /* mode, eager, cfg_digest  n >= 25 */
@@ -68,6 +77,8 @@
 #define CLMEMB_A_MARKS     0x100000u /* nmarks pairs            n >= ... + 7 + 8 * ncfg + 20 * nmarks */
 #define CLMEMB_A_LINK      0x200000u /* link_pct, link_level, after the marks */
 #define CLMEMB_A_CFG2      0x400000u /* cfg_digest2, after the link (ext and cfg2 set) */
+#define CLMEMB_A_SEQ       0x800000u /* beat_seq, after cfg2 (S537) */
+#define CLMEMB_A_LOSS      0x1000000u /* loss_total, nloss, loss[], after the sequence */
 #define CLMEMB_SOLEWIT_MANY 0xFFFF
 #define CLMEMB_FEAT_TYPES2 0x01     /* rate-limit and hash records */
 #define CLMEMB_FEAT_HREAD  0x02     /* answers a forwarded hash READ with the record */
@@ -97,6 +108,7 @@ static inline uint64_t clmemb_col_hash(const char *name)
 }
 
 struct clmemb_mark { uint64_t oid; uint32_t incarn; uint64_t mark; };
+struct clmemb_loss { uint16_t node; uint8_t pct; };
 
 struct clmemb_alive {
 	unsigned have;
@@ -136,6 +148,11 @@ struct clmemb_alive {
 	/* the first ncols of ncols_total live collections */
 	int ncols, ncols_total;
 	struct clmemb_col cols[CLMEMB_COLS_MAX];
+	/* S537: the beat's number (1 up, 0 = not written: the tail is left off), and this beat's
+	 * slice of the sender's loss list - loss_total entries in all, these nloss now */
+	uint32_t beat_seq;
+	int loss_total, nloss;
+	struct clmemb_loss loss[CLMEMB_LOSS_MAX];
 };
 
 /* @type is M_ALIVE; `have` is ignored on this side.  Returns the length

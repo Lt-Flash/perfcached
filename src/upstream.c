@@ -72,7 +72,6 @@ int pc_upstream_any(void)
 	return ncols > 0;
 }
 
-
 /* another node's read-through fetcher read @col, which reads through itself: answered
  * from what this node holds, never fetched onward (one hop); counted for the alert */
 void pc_upstream_chain_note(const char *col, size_t collen)
@@ -128,7 +127,6 @@ void pc_upstream_tls_commit(int apply)
 		uc->tls_next = NULL;
 	}
 }
-
 
 int pc_upstream_health(int i, struct pc_up_health *h)
 {
@@ -1977,13 +1975,14 @@ io_rc:
 
 /* ---- the connection threads ------------------------------------------- */
 
-/* finish @e: count every waiting request down, post the ones done */
-static void finish(struct up_col *uc, struct up_key *e, int status)
+/* finish @e: count every waiting request down, post the ones done (@held: uc->mx already held) */
+static void finish(struct up_col *uc, struct up_key *e, int status, int held)
 {
 	struct up_wait *w, *wn;
 	struct up_key **pp;
 
-	pthread_mutex_lock(&uc->mx);
+	if (!held)
+		pthread_mutex_lock(&uc->mx);
 	pp = uc->inflight ? &uc->inflight[echo_hash(e->key, e->klen) & (UP_IFH - 1)] : NULL;
 	for (; pp && *pp && *pp != e; pp = &(*pp)->next)
 		;
@@ -2327,7 +2326,7 @@ static void fail_or_retry(struct up_srv *s, struct up_key *e)
 		return;
 	}
 	pthread_mutex_unlock(&uc->mx);
-	finish(uc, e, PC_UPV_ERROR);
+	finish(uc, e, PC_UPV_ERROR, 0);
 }
 
 static void *conn_main(void *arg)
@@ -2457,7 +2456,7 @@ static void *conn_main(void *arg)
 			pthread_mutex_unlock(&uc->mx);
 			ST_ADD(uc->errors, 1);
 			ST_ADD(s->errors, 1);
-			finish(uc, e, PC_UPV_ERROR);
+			finish(uc, e, PC_UPV_ERROR, 0);
 			continue;
 		}
 		if (rc == -6) {                /* TRYAGAIN, CLUSTERDOWN, -LOADING: the connection stands */
@@ -2525,8 +2524,9 @@ static void *conn_main(void *arg)
 				rm_end(uc);
 				rewarm_add_locked(uc, e->key, e->klen);
 			}
-			pthread_mutex_unlock(&uc->mx);
-			finish(uc, e, PC_UPV_OK);
+			/* out of flight under the lock its e->inv check ran under: let go between, a push
+			 * dropped the copy and marked e, its echo refetch joined e - and no copy was left */
+			finish(uc, e, PC_UPV_OK, 1);
 			continue;
 		}
 		if (rc == -2) {

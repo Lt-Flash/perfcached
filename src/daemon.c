@@ -1916,6 +1916,10 @@ int pc_daemon_run(struct pc_config *cfg)
 		pc_cluster_set_acks(cfg->cl_tomb_acks);
 		pc_cluster_set_resync_after(cfg->cl_resync_after_s);
 		pc_cluster_set_data_multicast(cfg->cl_data_mcast);
+		pc_cluster_set_peer_unavailable_ms(cfg->cl_peer_unavail_ms);
+		pc_cluster_set_peer_suspect_ms(cfg->cl_peer_suspect_ms);
+		pc_cluster_set_degraded(cfg->cl_deg_enter_pct, cfg->cl_deg_leave_pct,
+			cfg->cl_deg_timeout_ms);
 		cfgsig_build(cfg);
 		/* the cluster binds its sockets to the advertise
 		 * address - wait for it like a listener's */

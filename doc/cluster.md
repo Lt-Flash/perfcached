@@ -391,6 +391,124 @@ stalled node stays a member, so nothing re-shards over it, and it refuses
 nothing.  One apply thread of several (`apply_threads`, above) wedged
 with records queued on it is reported the same way.  A stalled *master* is replaced: its claim is not repeated, the
 others do not consider it in the election, and it steps down when it
-returns and hears the higher term.  Only `ready` (and `draining`, which still answers for what it
-holds) is selected by libperfd; a client or peer built before a state
-existed reads it as "not ready".
+returns and hears the higher term.  Only `ready` is selected by libperfd (0.7.5.8; before, also
+`draining`); a client or peer built before a state existed reads it as "not ready".
+
+## A node serves nothing until it is ready
+
+**A node serves nothing until it is `ready` (0.7.5.8).**  Its peers send a node that is
+`starting`, `recovering`, `connecting`, `stalled`, `healing`, `failed` or `draining` no pull, no
+write probe and no forward, never
+count it among the answers a request waits for, and never remember it as a key's holder.  It is
+not idle meanwhile: it replays its own log, takes the copy or the catch-up it asks its peers
+for, and receives every replicated write, delete and repair - those wait for no answer, so they
+keep going to it.  A `healing` node has not finished, a `failed` one owns nothing, and a
+`draining` one is stopping (its keys handed over or held by the others): none is asked, whatever
+it still holds.  Before 0.7.5.8 a restarted node was asked while it recovered, dropped the asks, and every miss
+on its peers waited `pull_timeout_ms` and ended "cluster busy" for the 20-30 s it took.
+
+**`ready` is told at once.**  The moment a node turns `ready` (or changes state at all) it sends
+its heartbeat to every peer and tells its own clients, not on its next beat; its peers tell
+theirs as they hear it.  That heartbeat is what lets its peers ask it again.
+
+**A peer that does not answer is not asked.**  Two marks take a peer out of every request
+while it is in a serving state:
+
+- its heartbeats stopped for `[cluster] peer_suspect_ms` (default 2500, 0 = off; at least
+  1500) - the mark lasts as long as the silence and its next heartbeat ends it.  The 10 s after
+  which a silent peer counts as gone still decides placement, so one late beat moves no keys;
+- it left a pull or a forward unanswered at its deadline - marked for
+  `[cluster] peer_unavailable_ms` (default 2000, 0 = never), ended at once by its next
+  heartbeat saying `ready`.
+
+While a peer is marked, a read under `eager` or `store` does not ask it, and its "no" is not
+needed: the read is a miss nobody caches.  Under `shard`, `proxy` and `spread` a read or write
+whose only holder it is fails at once with "owner unavailable (node N)" (RESP `-CLUSTERDOWN
+Hash slot not served (owner node N unavailable)`, Redis's own words for a slot no working node
+serves); under `spread` a read takes another of the key's holders first.  A conditional write
+whose probe could not reach every holder is refused as retryable, as before.  Every node tells
+its own clients `state unavailable` for a peer it marks and its real state when the mark ends,
+so a routing client fails that node's keys without sending them.
+
+`stats cluster.peers[]` shows each peer's `pull_unanswered` (requests it left unanswered),
+`unavailable_until_ms` (when its request mark ends, wall-clock ms, 0 = not marked),
+`unavailable` with `unavailable_ms` and `unavailable_why` (`silent` or `unanswered`) and its
+`state`; `cluster.pull_unanswered` and `cluster.unavailable_fail_fast` count them for the node,
+and `/members` gives each member's `unavailable_ms` and `unavailable_why` as this node sees
+it.  A peer that says `ready` and still answers nothing for 30 s raises
+`cluster.peer_silent` ([alerts.md](alerts.md)).
+
+## A lossy link makes a peer degraded
+
+**A peer whose packets are partly lost is `degraded`, not up or down (0.7.5.8).**  A link that
+loses a share of its packets never stops the heartbeats long enough to mark a peer silent, and
+before 0.7.5.8 every request that touched it waited out its timeout a third of the time, unseen.
+Each node now measures, per peer, over a sliding 30 s window:
+
+- **heartbeats lost** - each heartbeat carries a sequence number (an additive field at the end of
+  the keepalive; a peer on an older build sends none and is simply not measured by beats), and the
+  gaps are counted.  A run of more than 10 missing beats is a silence (the 2.5 s mark above covers
+  it), not loss;
+- **answers lost** - pulls and forwards it left unanswered at their deadline (an answer after the
+  deadline is a lost one too).
+
+**Entering and leaving.**  A peer is `degraded` from this node once either share is over
+`[cluster] degraded_enter_pct` (default 10) with at least 10 samples in the window; it leaves once
+the whole 30 s are under `[cluster] degraded_leave_pct` (default 2, below the enter share) and
+at least 30 s after it entered - so a link that flaps stays degraded instead of flipping every few
+seconds, and a link that heals clears about 30 s after the loss stopped.
+
+**Two layers: per pair, then a verdict.**
+
+- **Per pair, acted on at once.**  Each node uses its own figures for its own requests: under
+  `eager` and `store` a miss is not waited for on a peer degraded from here - it is still asked and
+  its "yes" still counts if it comes first, but the healthy peers decide the miss, which (as for a
+  silent peer) is never cached.  Under `shard`, `proxy` and `spread` its keys can be served only by
+  it, so it is still asked, with a shorter wait - `[cluster] degraded_timeout_ms` (default 0 = a
+  quarter of `pull_timeout_ms`) - so a lost answer fails fast as "owner unavailable" instead of
+  holding a worker; `spread` reads prefer its healthy co-holders.  Forwarded writes keep their
+  timeout: a write's answer is its outcome.
+- **The verdict, from what everyone reports.**  Every heartbeat carries the sender's loss figures
+  for the peers degraded from it - 3 bytes each (node id, loss %), nothing at all on a healthy
+  fleet, at most 64 a beat (the worst first, the rest rotating in on later beats) and never more
+  than keeps the sealed heartbeat inside `max_datagram`; a report expires after 3 missed refreshes.
+  A node is **DEGRADED** when a majority of the other members report loss towards it - or when it
+  reports loss towards a majority of them while they see each other clean (its own NIC, cable or
+  port).  Every node computes the same verdict from the same reports, with no voting round; it
+  keeps one counter per reported node, so the work is the reports received, never members x
+  members.  When a majority of the fleet would be degraded the network is the lossy one: no node is
+  degraded, `cluster.network_lossy` is raised and no role moves.  One lossy path between two
+  otherwise clean nodes degrades neither and raises `cluster.path_lossy` naming the pair.  A
+  two-node fleet has no majority: the alerts only, no verdict.
+
+**What the verdict moves.**  Every node tells its own clients `state degraded` for a degraded
+member (and its real state when the verdict clears), and `/members` says `degraded` in the
+member's `state` while it holds, so a client that missed the push converges on its next refresh;
+a client still routes to it and prefers other members where it has a choice.  S536's
+`unavailable` is never this word: it is its own field.  Roles go by the verdict only:
+
+- a degraded standby is passed over as a stalled one is - the master picks a healthy standby on
+  its next map;
+- a degraded master hands mastership to a healthy member (the standby when it is healthy) through
+  the same handover as `master_prefer` - no election, no masterless gap - once the verdict has held
+  60 s, at most once in 5 minutes, and never to a node a healthy member reports lossy;
+- with master and standby both degraded the master hands over to a healthy third, which picks a
+  healthy standby; with no healthy candidate the least lossy one is kept and
+  `cluster.no_healthy_standby` is raised;
+- loss never moves a key and never starts an election - an election stays the path for a master
+  that is gone.  Draining a degraded node is the operator's call.
+
+**Seen.**  `stats cluster.peers[]` gives each peer's `beats_lost_pct` and `answers_lost_pct`
+(this node's figures, -1 while there are too few samples), `degraded` with `degraded_since`
+(degraded from this node, wall-clock ms), `degraded_verdict` with `degraded_verdict_since` and
+`lossy_reported_by` (the members that report it lossy); `stats cluster.degraded` gives the verdict
+as this node takes it - `self`, `nodes`, `network_lossy`, `lossy_paths`, `no_healthy_standby`,
+`handovers` and the settings.  `/members` gives each member's `degraded`, this node's
+`beats_lost_pct` / `answers_lost_pct` for it and `loss_reported_pct`, the worst any member
+reports.  The alerts are `cluster.peer_degraded`, `cluster.path_lossy`, `cluster.network_lossy`
+and `cluster.no_healthy_standby` ([alerts.md](alerts.md)).
+
+**Mixed fleets.**  The sequence number and the list ride behind the last keepalive field, so an
+older member reads the heartbeat as before and ignores them; it neither measures nor reports, and
+counts as an observer that sees no loss.  A client library from before 0.7.5.8 takes `degraded`
+as not ready and sends a degraded member's keys to another member, which forwards them.

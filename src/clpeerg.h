@@ -19,6 +19,9 @@ void prefer_clear(void);
 void clients_membership(const char *event, struct peer *p, int node);
 /* this node's state, told to its clients when it changed */
 void self_state_tick(void);
+/* every pass of the cluster loop: the joiner link checks, and a change of this node's state
+ * told AT ONCE (S536 rule 2) - an ALIVE to every peer, a state push to its own clients */
+void loop_tick(long long now);
 /* a peer gone (@why: CLRES_GONE_*), or forgotten by address */
 void peer_gone(struct peer *p, int why);
 void peer_forget(const pc_addr *from);

@@ -37,8 +37,8 @@ $ redis-cli -p 6380 -a resp-password-example --no-auth-warning GET user:42
 alice
 ```
 
-**Current release: 0.7.5.7** (2026-12-12), with libperfd 0.7.6.4 and
-php-perfcached 0.3.0.  [GUIDE.md](GUIDE.md) shows how to install it,
+**Current release: 0.7.5.8** (2026-12-12), with libperfd 0.7.6.5 and
+php-perfcached 0.4.0.  [GUIDE.md](GUIDE.md) shows how to install it,
 build a cluster, take over from Redis, upgrade, back up and watch it,
 with real output.
 
@@ -171,7 +171,7 @@ to repeat it: [doc/benchmarks.md](doc/benchmarks.md).
   `resp_allow` and `[secrets] resp`, or on TLS.
 - **Upgrading from 0.7.4.x is a whole-fleet stop**: 0.7.5 and later
   speak cluster wire epoch 4 alone and refuse an older node.  Stop
-  every node (`perfcli -E <enable> fleetstop`), install 0.7.5.7, start
+  every node (`perfcli -E <enable> fleetstop`), install 0.7.5.8, start
   them all; the state is kept ([GUIDE.md](GUIDE.md#upgrade)).  Use
   libperfd 0.7.6 or later with it: an older libperfd does not route by
   key against 0.7.5 and later (every request takes a forward hop) and
@@ -237,6 +237,21 @@ persistent pool holds at most 32 handles.  The dashboard reads its
 config as the daemon does: quote a secret that holds `#`.  It rolls node
 by node from any 0.7.5.x.
 
+**0.7.5.8** makes a rolling restart invisible to clients.  A node is
+asked nothing until it is `ready` - not while it recovers, connects,
+heals, fails or drains - and it says `ready` to its peers and clients
+the moment it is.  A read another node does not answer is never "cluster
+busy": in `eager` and `store` it is a miss, never cached; in `shard`,
+`proxy` and `spread`, where only that node can hold the key, it fails
+at once as `CLUSTERDOWN Hash slot not served (owner node N
+unavailable)`, and no request waits on a node known silent.  libperfd
+0.7.6.5 adds `PERFD_E_UNAVAILABLE`; php-perfcached 0.4.0 adds
+`PerfcachedUnavailableException`.  A peer behind a lossy link is
+measured and, when most of the fleet sees it, marked `degraded`: nobody
+waits on it, clients prefer other members, and it gives up the master or
+backup role to a healthy node - without moving keys.  It rolls node by
+node from any 0.7.5.x.
+
 Report anything odd as an
 [issue](https://github.com/Lt-Flash/perfcached/issues), with `perfcached
 -V`, the config (secrets removed) and the log around the event.  A
@@ -251,13 +266,13 @@ security problem goes privately, as [SECURITY.md](SECURITY.md) says.
 node only) - they install the same files and replace each other - and
 `perfcached-dashboard` (Debian 13 and 12, Ubuntu 24.04).  On Alpine all
 three come as signed `.apk` files; a release tarball installs under
-`/opt/perfcached-0.7.5.7`.
+`/opt/perfcached-0.7.5.8`.
 
 ```
-sudo apt install ./perfcached_0.7.5.7-1+deb13_amd64.deb
+sudo apt install ./perfcached_0.7.5.8-1+deb13_amd64.deb
 ```
 
-**libperfd** 0.7.6.4: `libperfd0` (the shared library) and
+**libperfd** 0.7.6.5: `libperfd0` (the shared library) and
 `libperfd-dev` (header, static archive, pkg-config file) as `.deb`,
 `libperfd` / `libperfd-dev` as `.apk`.  A program built against
 `libperfd-dev` links the shared library, so a libperfd update with the
@@ -398,8 +413,8 @@ Every table, its method and how to reproduce it:
 
 ## Upgrading
 
-- **0.7.4.x to 0.7.5.7**: a whole-fleet stop (above).
-- **0.7.5.x to 0.7.5.7**: a rolling restart, as below; no collection
+- **0.7.4.x to 0.7.5.8**: a whole-fleet stop (above).
+- **0.7.5.x to 0.7.5.8**: a rolling restart, as below; no collection
   create, drop or rename while the fleet is mixed.  From 0.7.5, 0.7.5.1
   or 0.7.5.2, check the config with `perfcached -C` first: 0.7.5.3 and
   later refuse some forms older releases took ([ChangeLog](ChangeLog)).

@@ -23,6 +23,12 @@
 #include "clreq.h"
 #include "clfwdh.h"
 
+/* S537: an ack counts as its node's answer (clreq.c); not this test's subject */
+void cl_answer_heard(int node)
+{
+	(void)node;
+}
+
 static int fails;
 #define CHK(c, ...) do { if (c) printf("  ok   " __VA_ARGS__); \
 	else { printf("  FAIL " __VA_ARGS__); fails++; } printf("\n"); } while (0)

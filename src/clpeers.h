@@ -12,6 +12,7 @@
 #include "psrelay.h"                  /* struct psr_path */
 #include "psinterest.h"                /* struct psv_view */
 #include "pcaddr.h"
+#include "clloss.h"                  /* S537: struct clloss_pair */
 #define PEER_UP_MS      10000  /* 10 beats, MASTER_DEAD_MS's margin; per-op
                                 * paths never wait on this (own timeouts) */
 #define DUP_GRACE_MS (3LL * PEER_UP_MS)
@@ -139,9 +140,27 @@ struct peer {
 	/* when this peer last arrived empty - the sender holdoff is
 	 * measured from here, not from the flag, which can go stale */
 	long long fresh_ms;
+	/* S536: it left a pull or forward unanswered - not asked again until this time (ms, 0 =
+	 * not marked), unless a READY or changed-state ALIVE ends it first.  Workers read it
+	 * (relaxed), the peer thread writes it; the counter and the silence window are /stats'
+	 * and the peer_silent alert's (silent_since_ms 0 = it answered since) */
+	long long unavail_until_ms;
+	unsigned long long pull_unanswered;
+	long long silent_since_ms, silent_last_ms;
+	/* since when it has been unavailable (marked or suspect), 0 = it is not, and whether
+	 * this node's clients were told so; the peer thread's (loop_tick) */
+	long long unavail_since_ms;
+	unsigned char told_unavail;
 	/* this sweep cycle has been a backfill from its FIRST bucket: only such a cycle,
 	 * walked clean, may clear backfill[] */
 	unsigned char repl_bfcycle[PC_MAX_COLLECTIONS];
+	/* S537: what this node loses of it - its beats by their numbers, the requests it left
+	 * unanswered - and whether that makes it DEGRADED from here (loss.degraded, which workers
+	 * read: it is not waited on for an eager/store miss).  deg_verdict: the fleet's verdict on
+	 * it (rule 7), since when, and whether this node's clients were told; the peer thread's */
+	struct clloss_pair loss;
+	unsigned char deg_verdict, told_deg;
+	long long deg_verdict_since_ms, deg_clear_ms;
 };
 
 /* The membership plane's state.  `C` embeds one of these; every function
@@ -168,6 +187,77 @@ static inline int clpeers_live(const struct peer *p, long long now)
 	return __atomic_load_n(&p->node, __ATOMIC_ACQUIRE) &&
 	        now - p->last_seen_ms < PEER_UP_MS;
 }
+
+/* ---- S536: who may be ASKED - sent a pull, probe or forward whose answer a request waits on.
+ * A node serves nothing until it is READY: STARTING, RECOVERING and CONNECTING drop or refuse
+ * what they are asked, and a STALLED one's thread is not moving.  HEALING, FAILED and DRAINING are
+ * not READY either and are not asked, whatever they still hold (the operator, 12-12: "healing
+ * means it's not finished so not ready", "failed is not ready too ... it shouldn't be asked",
+ * "draining ... shouldn't be asked"): a healing node has not finished, a failed one owns nothing,
+ * and a draining one is stopping - set right before its goodbye, its keys handed over or held by
+ * the others, gone a second later.  Only requests narrow to this: replication pushes, deletes,
+ * repairs and a joiner's own catch-up still use the live set */
+static inline int clpeers_state_serves(int st)
+{
+	return st == PC_NST_READY;
+}
+
+/* left a request unanswered and not heard READY since: no request waits for it */
+static inline int clpeers_marked(const struct peer *p, long long now)
+{
+	long long u = __atomic_load_n(&p->unavail_until_ms, __ATOMIC_RELAXED);
+
+	return u && now < u;
+}
+
+/* [cluster] peer_suspect_ms (S536 rule 7): a peer whose own heartbeats stopped this long is
+ * not asked - no request has to time out first - until its next one; 0 = off.  Set once at
+ * startup, read by any thread */
+extern int clpeers_suspect_ms;
+/* S537: how much shorter than pull_timeout_ms a pull to a DEGRADED holder waits ([cluster]
+ * degraded_timeout_ms, a quarter of the pull timeout by default); set once at startup */
+extern int clpeers_degraded_cut_ms;
+
+/* its heartbeats stopped: silent for peer_suspect_ms by its own ALIVE (by any word of it when
+ * none came yet).  PEER_UP_MS's 10 s stays the placement test; this one decides whom to ask */
+static inline int clpeers_suspect(const struct peer *p, long long now)
+{
+	long long heard = __atomic_load_n(&p->alive_ms, __ATOMIC_RELAXED);
+
+	if (!heard)
+		heard = p->last_seen_ms;
+	return clpeers_suspect_ms > 0 && now - heard >= clpeers_suspect_ms;
+}
+
+/* not to be asked though in a serving state: marked for an unanswered request, or suspect */
+static inline int clpeers_unavailable(const struct peer *p, long long now)
+{
+	return clpeers_marked(p, now) || clpeers_suspect(p, now);
+}
+
+/* S537 rule 6: this node loses enough of what it sends that a request does not WAIT for it - an
+ * eager/store miss is decided by the others, a single-holder read gets the short timeout.  It is
+ * still asked, still pushed to.  Any thread (a byte the peer thread writes) */
+static inline int clpeers_pair_degraded(const struct peer *p)
+{
+	return __atomic_load_n(&p->loss.degraded, __ATOMIC_RELAXED) != 0;
+}
+
+/* the one predicate every request path asks: live, in a serving state, not unavailable */
+static inline int clpeers_askable(const struct peer *p, long long now)
+{
+	return clpeers_live(p, now) && clpeers_state_serves(p->nstate) &&
+		!clpeers_unavailable(p, now);
+}
+
+/* the peer thread's two writes: an unanswered request marks it for @ms (and counts it); a READY
+ * or changed-state ALIVE - its green light - ends the mark at once.  An answer ends the silence
+ * the peer_silent alert measures, not the mark */
+void clpeers_mark_unanswered(struct peer *p, long long now, int ms);
+void clpeers_mark_clear(struct peer *p);
+void clpeers_heard_answer(struct peer *p);
+/* S537: forget what was measured of the slot's last occupant (or of its last incarnation) */
+void clpeers_loss_reset(struct peer *p);
 
 /* a peer still holding its PLACEMENT SLOTS: wider than clpeers_live(), so a blip does
  * not move the set (no rebuild storm); ranking uses this, sending clpeers_live() */
@@ -199,6 +289,10 @@ struct peer *clpeers_by_addr(struct clpeers *pt, const pc_addr *a);
 
 /* how many peers are live at `now`.  Any thread. */
 int clpeers_count_live(struct clpeers *pt, long long now);
+/* the askable peer holding @node, or NULL; how many are askable; whether @node is live but
+ * not askable (in no serving state, or marked) - the caller fails its request at once.  Any thread */
+struct peer *clpeers_by_id_askable(struct clpeers *pt, int node, long long now);
+int clpeers_count_askable(struct clpeers *pt, long long now);
 
 /* find or create @addr's slot, NULL when full; purged slots are reused in place so
  * workers can iterate.  *created only when one was APPENDED.  Peer thread. */

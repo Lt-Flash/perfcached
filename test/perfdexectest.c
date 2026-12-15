@@ -22,6 +22,19 @@ static perfd_t *mk(void)
 	return pd_alloc(&o);
 }
 
+/* a reply frame as the daemon writes one: @flags BIN_F_ERR for an error frame */
+static size_t frame(unsigned char *b, int flags, unsigned long long id, const void *body, size_t n)
+{
+	b[0] = BIN_MAGIC;
+	b[1] = BIN_VER;
+	b[2] = BIN_RSP;
+	b[3] = (unsigned char)flags;
+	wle32(b + 4, (unsigned int)n);
+	wle64(b + 8, id);
+	memcpy(b + BIN_HDR, body, n);
+	return BIN_HDR + n;
+}
+
 /* the command (args split by |) is answered with an ERROR reply holding @want, no I/O */
 static void refuses(perfd_t *p, const char *cmd, const char *want)
 {
@@ -131,6 +144,14 @@ int main(void)
 				"B%zu %s", i + 1, r ? r->str : "(NULL)");
 			perfd_reply_free(r);
 		}
+		/* S536: a silent owner in Redis's words for a slot no working node serves */
+		snprintf(p->err, sizeof p->err, "owner unavailable (node 2)");
+		p->err_kind = PERFD_E_UNAVAILABLE;
+		r = exec_fail(p);
+		CHK(r && r->type == PERFD_REPLY_ERROR &&
+			!strcmp(r->str, "CLUSTERDOWN Hash slot not served (owner node 2 unavailable)"),
+			"B6a an unavailable owner: %s", r ? r->str : "(NULL)");
+		perfd_reply_free(r);
 		snprintf(p->err, sizeof p->err, "connection closed");
 		p->err_kind = PERFD_E_TRANSPORT;
 		CHK(exec_fail(p) == NULL, "B7 a transport error: NULL");
@@ -222,6 +243,65 @@ int main(void)
 			r = exec_jpath(&a, 0, jp, &v2, &root);
 			CHK(!r && !strcmp(jp, "$") && !v2 && root, "D7 no path: the root, a bare reply");
 		}
+	}
+	printf("--- E. MGET as a daemon of 0.7.5.8 answers it (S536): a key no ready node answered is nil "
+		"(eager, store), or the whole call is the silent owner's CLUSTERDOWN (shard, proxy, spread)\n");
+	{
+		static const char unav[] = "owner unavailable (node 2)";
+		const char *av[] = { "MGET", "a", "b", "c" };
+		perfd_t *q = mk();
+		int sv[2] = { -1, -1 };
+		unsigned char wire[512];
+		struct pc_tw t;
+		size_t w;
+
+		CHK(q && socketpair(AF_UNIX, SOCK_STREAM, 0, sv) == 0, "E1 a link");
+		q->fd = sv[0];
+		/* b's node was silent: the daemon's plain miss, no "unanswered" */
+		pc_tw_init(&t, NULL, 0);
+		pc_tw_map(&t);
+		pc_tw_key(&t, "values");
+		pc_tw_arr(&t);
+		pc_tw_map(&t);
+		pc_tw_key(&t, "found");
+		pc_tw_bool(&t, 1);
+		pc_tw_key(&t, "value");
+		pc_tw_bulk(&t, "va", 2);
+		pc_tw_end(&t);
+		pc_tw_map(&t);
+		pc_tw_key(&t, "found");
+		pc_tw_bool(&t, 0);
+		pc_tw_end(&t);
+		pc_tw_map(&t);
+		pc_tw_key(&t, "found");
+		pc_tw_bool(&t, 1);
+		pc_tw_key(&t, "value");
+		pc_tw_bulk(&t, "vc", 2);
+		pc_tw_end(&t);
+		pc_tw_end(&t);
+		pc_tw_end(&t);
+		w = frame(wire, 0, q->next_id + 1, t.b, t.n);
+		pc_tw_free(&t);
+		CHK(write(sv[1], wire, w) == (ssize_t)w, "E2 the values written");
+		r = perfd_exec(q, "c", 4, av, NULL);
+		CHK(r && r->type == PERFD_REPLY_ARRAY && r->elements == 3 &&
+			r->element[0]->type == PERFD_REPLY_STRING && !strcmp(r->element[0]->str, "va") &&
+			r->element[1]->type == PERFD_REPLY_NIL &&
+			r->element[2]->type == PERFD_REPLY_STRING && !strcmp(r->element[2]->str, "vc"),
+			"E3 eager/store: the answered values and a nil, not TRYAGAIN (%s)",
+			r ? (r->type == PERFD_REPLY_ERROR ? r->str : "an array") : perfd_error(q));
+		perfd_reply_free(r);
+		w = frame(wire, BIN_F_ERR, q->next_id + 1, unav, sizeof unav - 1);
+		CHK(write(sv[1], wire, w) == (ssize_t)w, "E4 the error frame written");
+		r = perfd_exec(q, "c", 4, av, NULL);
+		CHK(r && r->type == PERFD_REPLY_ERROR &&
+			!strcmp(r->str, "CLUSTERDOWN Hash slot not served (owner node 2 unavailable)") &&
+			perfd_error_kind(q) == PERFD_E_UNAVAILABLE,
+			"E5 shard: the whole MGET is the silent owner's CLUSTERDOWN (%s)",
+			r ? r->str : perfd_error(q));
+		perfd_reply_free(r);
+		close(sv[1]);
+		perfd_free(q);
 	}
 	perfd_free(p);
 	printf("perfdexectest: %s\n", fails ? "FAILED" : "all passed");

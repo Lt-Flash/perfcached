@@ -254,6 +254,62 @@ int pc_cluster_peers_known(void)
 	return 0;
 }
 
+void pc_cluster_peer_silence(int node, unsigned long long *unanswered,
+		long long *until_wall_ms, long long *unavail_for_ms, const char **why)
+{
+	(void)node;
+	*unanswered = 0;
+	*until_wall_ms = 0;
+	*unavail_for_ms = 0;
+	*why = "";
+}
+
+void pc_cluster_set_peer_suspect_ms(int ms)
+{
+	(void)ms;
+}
+
+void pc_cluster_set_degraded(int enter_pct, int leave_pct, int timeout_ms)
+{
+	(void)enter_pct;
+	(void)leave_pct;
+	(void)timeout_ms;
+}
+
+void pc_cluster_peer_loss(int node, struct pc_cl_loss_peer *out)
+{
+	(void)node;
+	memset(out, 0, sizeof *out);
+	out->beats_pct = out->answers_pct = -1;
+}
+
+void pc_cluster_degraded(struct pc_cl_degraded *out)
+{
+	memset(out, 0, sizeof *out);
+}
+
+int pc_cluster_member_degraded(int node)
+{
+	(void)node;
+	return 0;
+}
+
+int pc_cluster_degraded_alert(int which, char *t, size_t n)
+{
+	(void)which;
+	if (n)
+		t[0] = 0;
+	return 0;
+}
+
+int pc_cluster_peers_silent(int *nodes, int max, long long hold_ms)
+{
+	(void)nodes;
+	(void)max;
+	(void)hold_ms;
+	return 0;
+}
+
 int pc_cluster_pend_cap(void)
 {
 	return 0;
@@ -467,6 +523,23 @@ void pc_cluster_set_resync_after(int s)
 void pc_cluster_set_acks(int on)
 {
 	(void)on;
+}
+
+void pc_cluster_set_peer_unavailable_ms(int ms)
+{
+	(void)ms;
+}
+
+int pc_cluster_last_unavail(void)
+{
+	return 0;
+}
+
+uint32_t pc_unavail_begin(int kind, int node)
+{
+	(void)kind;
+	(void)node;
+	return 0;
 }
 
 void pc_cluster_set_data_multicast(int on)
@@ -789,6 +862,13 @@ int pc_spread_in_set(unsigned slot, int node_id, int k)
 }
 
 int pc_spread_pick_peer(unsigned slot, int k)
+{
+	(void)slot;
+	(void)k;
+	return 0;
+}
+
+int pc_spread_pick_unavail(unsigned slot, int k)
 {
 	(void)slot;
 	(void)k;

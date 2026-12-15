@@ -289,7 +289,52 @@ int main(void)
 	C.map.backup_id = 2;
 	handle_handover(m, sizeof m, &master);
 	CHK(C.role == PC_ROLE_MEMBER, "not this node's standby map: ignored");
+	/* S537: a lossy master's broadcast of the map naming this standby is lost, its sync got
+	 * through - the acked map counts, unless a later broadcast at that term names another */
+	C.held_term = 77;
+	C.held_seq = 5;
+	C.held_map.backup_id = 4;
+	C.map.seq = 6;
+	handle_handover(m, sizeof m, &master);
+	CHK(C.role == PC_ROLE_MEMBER, "a later broadcast names another standby: ignored");
+	C.map.seq = 4;
+	handle_handover(m, sizeof m, &master);
+	CHK(C.role == PC_ROLE_MASTER && C.master_id == 4, "the broadcast it holds is older, the sync "
+		"it acked names it: it takes mastership");
+	C.role = PC_ROLE_MEMBER;
+	C.master_id = 5;
+	C.master_addr = master;
+	C.held_map.backup_id = 0;
+	C.map.seq = 0;
 	C.map.backup_id = 4;
+	/* S537: the first M_HANDOVER often arrives before the next term is on disk; the master's
+	 * re-sends ride a lossy link and none may follow before its 20 s give-up */
+	claim_ready = 0;
+	handle_handover(m, sizeof m, &master);
+	CHK(C.role == PC_ROLE_MEMBER, "the next term not on disk yet: not master at once");
+	handover_taken_tick(now + 500);
+	CHK(C.role == PC_ROLE_MEMBER, "still not on disk: still waiting");
+	claim_ready = 1;
+	C.map.term = 78;
+	handover_taken_tick(now + 1000);
+	CHK(C.role == PC_ROLE_MEMBER, "a newer map meanwhile: the handover it took is dropped");
+	C.map.term = 77;
+	handover_taken_tick(now + 1500);
+	CHK(C.role == PC_ROLE_MEMBER, "and stays dropped when the term comes back");
+	claim_ready = 0;
+	handle_handover(m, sizeof m, &master);
+	claim_ready = 1;
+	handover_taken_tick(now + 20001);
+	CHK(C.role == PC_ROLE_MEMBER, "past the master's 20 s give-up: not taken");
+	claim_ready = 0;
+	handle_handover(m, sizeof m, &master);
+	claim_ready = 1;
+	handover_taken_tick(now + 1000);
+	CHK(C.role == PC_ROLE_MASTER && C.master_id == 4, "the term on disk a tick later: it takes "
+		"the handover it was told, with no second M_HANDOVER");
+	C.role = PC_ROLE_MEMBER;
+	C.master_id = 5;
+	C.master_addr = master;
 	handle_handover(m, sizeof m, &master);
 	CHK(C.role == PC_ROLE_MASTER && C.master_id == 4, "the standby named, the term current: "
 		"it takes mastership");

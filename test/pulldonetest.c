@@ -1,7 +1,7 @@
 /* pulldonetest.c - completions on the worker that parked (pulldone.c): a read-through fetch's done
  * releasing a held connection or re-dispatching a parked frame under its verdict and mark, a found
  * pull kept per mode (shard nothing, store a passive copy, proxy the holder's name), and the RESP
- * replies of crafted completions (found, miss, busy, the owner's upstream error, wrong type, the
+ * replies of crafted completions (found, miss, a silent node per mode, the owner's upstream error, wrong type, the
  * reshard retry, the forwards and the probe's resume) with the park released after.  uphold.o and
  * the ptree/JSON writers are real; the rest is stubbed. */
 #include <stdarg.h>
@@ -179,6 +179,16 @@ uint32_t pc_pull_begin(const char *col, size_t collen, const char *key, size_t k
 	(void)col; (void)collen; (void)key; (void)klen;
 	return (uint32_t)pull_req;
 }
+/* S536: spread's retry at the next holder */
+static int pick_node, pull_at_req, pull_at_node;
+int pc_spread_pick_peer(unsigned slot, int k) { (void)slot; (void)k; return pick_node; }
+uint32_t pc_pull_begin_at(const char *col, size_t collen, const char *key, size_t klen,
+		int holder_node)
+{
+	(void)col; (void)collen; (void)key; (void)klen;
+	pull_at_node = holder_node;
+	return (uint32_t)pull_at_req;
+}
 uint32_t pc_probe_fwd_begin(int op, const char *col, size_t collen, const char *key,
 		size_t klen, const char *val, size_t vlen, unsigned int ttl_rel, long long by)
 {
@@ -246,6 +256,7 @@ int pc_mget_pull_done(const struct pc_pull_done *d, struct pc_mget **done)
 void *pc_mget_conn(const struct pc_mget *m) { (void)m; return NULL; }
 int pc_mget_door(const struct pc_mget *m) { (void)m; return 0; }
 const char *pc_mget_id(const struct pc_mget *m) { (void)m; return "\0\0\0\0\0\0\0\0"; }
+int pc_mget_unavail(const struct pc_mget *m, int *node) { (void)m; *node = 0; return 0; }
 void pc_mget_free(struct pc_mget *m) { (void)m; }
 void pc_mget_resp(const struct pc_mget *m, struct pc_jw *w) { (void)m; (void)w; }
 void pc_mget_tree(const struct pc_mget *m, struct pc_tw *w) { (void)m; (void)w; }
@@ -272,12 +283,19 @@ static struct parked *park(unsigned int req)
 	return pk;
 }
 
+/* S536: the next completion's node not heard from, and how (unasked: never sent; unconfirmed:
+ * a no from everyone asked, one node skipped) */
+static int unav_n, unasked_n, unconf_n;
+
 static void done_n(unsigned int req, int kind, int found, int ok, int timedout, const char *val,
 		long long newval, int jop, int count)
 {
 	struct pc_pull_done d;
 
 	memset(&d, 0, sizeof d);
+	d.unavail_node = unav_n;
+	d.unasked = (unsigned char)unasked_n;
+	d.unconfirmed = (unsigned char)unconf_n;
 	d.req = req;
 	d.kind = kind;
 	d.found = found;
@@ -449,9 +467,73 @@ int main(void)
 	CHK(!strcmp(outb, "$-1\r\n") && neg_sets == 1 && neg_ms == 250 && loc_clears == 1 && released(),
 		"D: a miss - nil, the fleet's no remembered 250 ms");
 	park(23);
+	unav_n = 6;
 	done(23, PC_DONE_PULL, 0, 0, 1, NULL, 0, 0);
-	CHK(!strcmp(outb, "-TRYAGAIN cluster busy, retry\r\n") && neg_sets == 1,
-		"D: nobody answered in time - TRYAGAIN, nothing remembered");
+	CHK(!strcmp(outb, "$-1\r\n") && neg_sets == 1 && loc_clears == 1,
+		"D: S536 store, node 6 silent at the deadline - a miss (never TRYAGAIN), nothing remembered");
+	park(123);
+	unav_n = 0;
+	unconf_n = 1;
+	done(123, PC_DONE_PULL, 0, 0, 0, NULL, 0, 0);
+	CHK(!strcmp(outb, "$-1\r\n") && neg_sets == 1 && loc_clears == 1,
+		"D: S536 store, every node asked said no but one was skipped for its mark - a miss, not "
+		"cached");
+	unconf_n = 0;
+	shard_on = 1;
+	park(124);
+	unav_n = 6;
+	done(124, PC_DONE_PULL, 0, 0, 1, NULL, 0, 0);
+	CHK(!strcmp(outb, "-CLUSTERDOWN Hash slot not served (owner node 6 unavailable)\r\n") &&
+		neg_sets == 1 && released(), "D: S536 shard, the owner silent - CLUSTERDOWN naming it, "
+		"nothing cached");
+	park(125);
+	unasked_n = 1;
+	done(125, PC_DONE_PULL, 0, 0, 1, NULL, 0, 0);
+	CHK(!strcmp(outb, "-CLUSTERDOWN Hash slot not served (owner node 6 unavailable)\r\n"),
+		"D: S536 shard, the owner marked - the same at once (never sent)");
+	unasked_n = 0;
+	shard_on = 0;
+	proxy_on = 1;
+	park(126);
+	unconf_n = 1;
+	unav_n = 8;
+	done(126, PC_DONE_PULL, 0, 0, 0, NULL, 0, 0);
+	CHK(!strcmp(outb, "-CLUSTERDOWN Hash slot not served (owner node 8 unavailable)\r\n") &&
+		neg_sets == 1 && loc_clears == 1,
+		"D: S536 proxy, a broadcast with node 8 skipped - the holder may be it: CLUSTERDOWN");
+	unconf_n = 0;
+	proxy_on = 0;
+	replicas = 2;
+	pick_node = 9;
+	pull_at_req = 127;
+	park(126);
+	unav_n = 3;
+	done(126, PC_DONE_PULL, 0, 0, 1, NULL, 0, 0);
+	CHK(tab[1].req == 127 && tab[1].retried && tab[1].target == 9 && pull_at_node == 9 && !outb[0],
+		"D: S536 spread, holder 3 silent - the next holder (9) asked once, no reply yet");
+	unav_n = 9;
+	done(127, PC_DONE_PULL, 0, 0, 1, NULL, 0, 0);
+	CHK(!strcmp(outb, "-CLUSTERDOWN Hash slot not served (owner node 9 unavailable)\r\n") &&
+		released(), "D: S536 spread, ...it is silent too - CLUSTERDOWN");
+	pick_node = 3;
+	park(128);
+	unav_n = 3;
+	done(128, PC_DONE_PULL, 0, 0, 1, NULL, 0, 0);
+	CHK(!strcmp(outb, "-CLUSTERDOWN Hash slot not served (owner node 3 unavailable)\r\n"),
+		"D: S536 spread, no other holder to ask - CLUSTERDOWN at once");
+	replicas = pick_node = pull_at_req = 0;
+	park(129);
+	unav_n = 4;
+	unasked_n = 1;
+	done(129, PC_DONE_FWD_SET, 0, 0, 1, NULL, 0, 0);
+	CHK(!strcmp(outb, "-CLUSTERDOWN Hash slot not served (owner node 4 unavailable)\r\n"),
+		"D: S536 a SET whose owner is marked - never sent: CLUSTERDOWN, not 'holder timed out'");
+	park(130);
+	unconf_n = 1;
+	done(130, PC_DONE_SET_RESUME, 0, 0, 1, NULL, 0, 2);
+	CHK(!strcmp(outb, "-ERR cluster busy\r\n"),
+		"D: S536 rule 4 - an INCR's probe that skipped a node still refuses as busy");
+	unav_n = unasked_n = unconf_n = 0;
 	uplost = "upstream: the read-through fetch failed";
 	park(24);
 	done(24, PC_DONE_PULL, 0, 0, 1, NULL, 0, 0);
@@ -550,7 +632,20 @@ int main(void)
 		CHK(pay_is(zero, 1) && neg_sets == n0 + 1, "F: a miss - [0], remembered");
 		parkf(43, PARK_BIN);
 		done(43, PC_DONE_PULL, 0, 0, 1, NULL, 0, 0);
-		CHK(err_is("cluster busy") && neg_sets == n0 + 1, "F: nobody answered in time - an error frame, busy");
+		CHK(pay_is(zero, 1) && neg_sets == n0 + 1,
+			"F: S536 store, nobody answered in time - [0], a miss not remembered (never busy)");
+		shard_on = 1;
+		unav_n = 6;
+		parkf(143, PARK_BIN);
+		done(143, PC_DONE_PULL, 0, 0, 1, NULL, 0, 0);
+		CHK(err_is("owner unavailable (node 6)") && neg_sets == n0 + 1,
+			"F: S536 shard, the owner silent - the error frame 'owner unavailable (node 6)'");
+		shard_on = 0;
+		unasked_n = 1;
+		parkf(144, PARK_BIN);
+		done(144, PC_DONE_FWD_ADD, 0, 0, 1, NULL, 0, 0);
+		CHK(err_is("owner unavailable (node 6)"), "F: S536 an add to a marked owner - the same");
+		unasked_n = unav_n = 0;
 		uplost = "up failed";
 		parkf(44, PARK_BIN);
 		done(44, PC_DONE_PULL, 0, 0, 1, NULL, 0, 0);
@@ -583,8 +678,11 @@ int main(void)
 		done(52, PC_DONE_JSON, 0, 2, 1, NULL, 0, PC_JOP_RLHIT);
 		CHK(err_is("holder timed out"), "F: ...timed out, a write - not busy: holder timed out");
 		parkf(53, PARK_BIN);
+		unav_n = 4;
 		done(53, PC_DONE_JSON, 0, 2, 1, NULL, 0, PC_JOP_GET);
-		CHK(err_is("cluster busy"), "F: a document read timed out - busy");
+		CHK(err_is("owner unavailable (node 4)"),
+			"F: S536 a document read its owner did not answer - owner unavailable, never busy");
+		unav_n = 0;
 		parkf(54, PARK_BIN);
 		done(54, PC_DONE_FWD_ADD, 0, 1, 0, NULL, 42, 0);
 		CHK(pay_is(v42, sizeof v42), "F: a forwarded add - [value i64 42]");
@@ -747,8 +845,10 @@ int main(void)
 		done(96, PC_DONE_JSON, 0, 1, 0, NULL, 0, PC_JOP_GET);
 		CHK(!strcmp(tree(), "{\"found\":false}"), "G: ...of nothing - %s", tree());
 		parkf(97, PARK_CMD);
+		unav_n = 4;
 		done(97, PC_DONE_JSON, 0, 2, 1, NULL, 0, PC_JOP_GET);
-		CHK(err_is("cluster busy"), "G: ...timed out - a busy error frame");
+		CHK(err_is("owner unavailable (node 4)"), "G: S536 ...timed out - owner unavailable");
+		unav_n = 0;
 		parkf(98, PARK_CMD);
 		done(98, PC_DONE_PULL, 1, 0, 0, "hi", 0, 0);
 		CHK(!strcmp(tree(), "{\"found\":true,\"source\":\"cluster\",\"value\":\"hi\",\"ttl\":30}"),
@@ -758,7 +858,15 @@ int main(void)
 		CHK(!strcmp(tree(), "{\"found\":false}"), "G: a get missed - %s", tree());
 		parkf(101, PARK_CMD);
 		done(101, PC_DONE_PULL, 0, 0, 1, NULL, 0, 0);
-		CHK(err_is("cluster busy"), "G: ...nobody answered in time - a busy error frame");
+		CHK(!strcmp(tree(), "{\"found\":false}"),
+			"G: S536 store, nobody answered in time - found false, never busy");
+		proxy_on = 1;
+		unav_n = 2;
+		parkf(105, PARK_CMD);
+		done(105, PC_DONE_PULL, 0, 0, 1, NULL, 0, 0);
+		CHK(err_is("owner unavailable (node 2)"),
+			"G: S536 proxy, the holder silent - the error frame owner unavailable");
+		proxy_on = unav_n = 0;
 		uplost = "up failed";
 		parkf(102, PARK_CMD);
 		done(102, PC_DONE_PULL, 0, 0, 1, NULL, 0, 0);

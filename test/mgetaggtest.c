@@ -59,6 +59,25 @@ void pc_neg_set(const char *col, size_t collen, const char *key, size_t klen,
 		int ms)
 { (void)col; (void)collen; (void)key; (void)klen; (void)ms; neg_sets++; }
 int pc_cluster_neg_ms(void) { return 2000; }
+/* S536: spread's K, its next holder, a unicast pull to it, an owner's lost upstream fetch */
+static int replicas, pick_next, at_begins, at_node, up_lost;
+int pc_cluster_replicas(void) { return replicas; }
+int pc_spread_pick_peer(unsigned slot, int k) { (void)slot; (void)k; return pick_next; }
+uint32_t pc_pull_begin_at(const char *col, size_t collen, const char *key,
+		size_t klen, int holder_node)
+{
+	(void)col; (void)collen; (void)key; (void)klen;
+	at_begins++;
+	at_node = holder_node;
+	targets[next_req & 0xffff] = holder_node;
+	return next_req++;
+}
+const char *pc_upstream_pull_lost(const char *col, size_t collen,
+		const char *key, size_t klen)
+{
+	(void)col; (void)collen; (void)key; (void)klen;
+	return up_lost ? "the upstream fetch failed" : NULL;
+}
 
 /* ---- helpers ------------------------------------------------------------ */
 static char conn_a, conn_b;
@@ -108,6 +127,26 @@ static struct pc_mget *answer(uint32_t req, const char *val, int timedout,
 	*taken = pc_mget_pull_done(&d, &done);
 	if (val)
 		memset(vb, 'X', sizeof vb);   /* the mget must have copied it */
+	return done;
+}
+
+/* S536: an answer no READY node gave - @timedout (node @node silent at the deadline), @unasked
+ * (it was not asked: marked or not serving, completed at once, timedout too), or @unconfirmed
+ * (every node asked said no, @node skipped for its mark) */
+static struct pc_mget *silent(uint32_t req, int timedout, int unasked, int unconfirmed, int node,
+		int *taken)
+{
+	struct pc_pull_done d;
+	struct pc_mget *done = NULL;
+
+	memset(&d, 0, sizeof d);
+	d.req = req;
+	d.kind = PC_DONE_PULL;
+	d.timedout = (unsigned char)(timedout || unasked);
+	d.unasked = (unsigned char)unasked;
+	d.unconfirmed = (unsigned char)unconfirmed;
+	d.unavail_node = node;
+	*taken = pc_mget_pull_done(&d, &done);
 	return done;
 }
 
@@ -168,7 +207,8 @@ int main(void)
 		"A2: expired by one tick or two - ttl 0: %s", tree_json(m));
 	pc_mget_free(m);
 
-	/* B: lookups - the last answer hands the mget back; a timed-out key is -TRYAGAIN */
+	/* B: lookups - the last answer hands the mget back; under store a timed-out key is a miss
+	 * nobody confirmed (S536): nil beside the values, never cached */
 	m = pc_mget_new("c", 1, 4);
 	pc_mget_hit(m, 0, dupz("here"), 4, 0);
 	r1 = wait_key(m, 1, "k1");
@@ -183,21 +223,25 @@ int main(void)
 	CHK(taken && !done && pc_mget_waiting(m) == 2 && keeps == 1,
 		"B: the first answer taken (and kept as its mode keeps it), the "
 		"mget still waiting");
+	neg_sets = loc_clears = 0;
 	done = answer(r1, NULL, 1, 0, &taken);
-	CHK(taken && !done, "B: a timeout taken");
+	CHK(taken && !done && !neg_sets && !loc_clears,
+		"B: a timeout taken - no negative entry, no holder forgotten");
 	done = answer(r3, "remote3", 0, 0, &taken);
 	CHK(taken && done == m && pc_mget_waiting(m) == 0,
 		"B: the last answer hands the mget back");
 	CHK(!strcmp(tree_json(m), "{\"values\":[{\"found\":true,\"value\":"
-		"\"here\",\"ttl\":-1},{\"found\":false,\"unanswered\":true},"
+		"\"here\",\"ttl\":-1},{\"found\":false},"
 		"{\"found\":true,\"value\":\"remote2\",\"ttl\":30},{\"found\":true,"
 		"\"value\":\"remote3\",\"ttl\":30}]}"),
-		"B: the values copied, the ttl carried, the timeout unanswered: %s",
+		"B: the values copied, the ttl carried, the timeout a plain miss: %s",
 		tree_json(m));
-	CHK(!strcmp(resp(m), "-TRYAGAIN mget: 1 key(s) not answered\r\n"),
-		"B: RESP all or nothing: %s", jbuf);
+	CHK(!strcmp(resp(m), "*4\r\n$4\r\nhere\r\n$-1\r\n$7\r\nremote2\r\n"
+		"$7\r\nremote3\r\n"), "B: RESP: the answered values and a nil, not -TRYAGAIN: %s",
+		jbuf);
+	CHK(!pc_mget_unavail(m, &i), "B: store: no silent owner fails it");
 	pc_mget_stats(0, &f, &u, &r);
-	CHK(f == 1 && u == 1 && r == 0, "B: counted - 1 fanned out, 1 unanswered");
+	CHK(f == 1 && u == 1 && r == 0, "B: counted - 1 fanned out, 1 with a key unanswered");
 	pc_mget_free(m);
 
 	/* C: a found document under redis_types = strict answers as absent */
@@ -230,9 +274,8 @@ int main(void)
 	r1 = wait_key(m, 1, "slow");
 	pc_mget_attach(m, &conn_a, PC_MGET_DOOR_RESP, NULL);
 	done = answer(r1, NULL, 1, 0, &taken);
-	CHK(done == m && !strcmp(resp(m),
-		"-TRYAGAIN exists: 1 key(s) not answered\r\n"),
-		"I: a key not answered: -TRYAGAIN, never counted absent (%s)", jbuf);
+	CHK(done == m && !strcmp(resp(m), ":1\r\n"),
+		"I: store, a key not answered: not counted, no -TRYAGAIN (%s)", jbuf);
 	pc_mget_free(m);
 	strict = 0;
 
@@ -300,8 +343,8 @@ int main(void)
 	CHK(taken && !done, "F: the newer found its key");
 	done = answer(r1, NULL, 1, 0, &taken);
 	CHK(taken && done == m && !strcmp(resp(m),
-		"-TRYAGAIN mget: 1 key(s) not answered\r\n"),
-		"F: the older (expired) found its own");
+		"*2\r\n$-1\r\n$6\r\nsecond\r\n"),
+		"F: the older (expired) found its own (%s)", jbuf);
 	pc_mget_free(m);
 	done = answer(PEND_TAG | (7u << 16) | 3, "x", 0, 0, &taken);
 	CHK(!taken && !done, "F: an answer nobody waits on: not taken");
@@ -315,6 +358,141 @@ int main(void)
 	CHK(cancels == 1 && cancelled[0] == r1, "F: its own close cancels its pull");
 	done = answer(r1, "late", 0, 0, &taken);
 	CHK(!taken, "F: and the late answer is not taken");
+
+	/* J: S536 eager and store - a key no READY node answered is nil, the rest come back, and
+	 * nothing is remembered: the next mget asks again and reads the key once its node answers */
+	m = pc_mget_new("c", 1, 4);
+	r1 = wait_key(m, 0, "late");
+	r2 = wait_key(m, 1, "marked");
+	r3 = wait_key(m, 2, "skipped");
+	pc_mget_hit(m, 3, dupz("mine"), 4, 0);
+	pc_mget_attach(m, &conn_a, PC_MGET_DOOR_RESP, NULL);
+	neg_sets = loc_clears = begins = at_begins = 0;
+	done = silent(r1, 1, 0, 0, 3, &taken);
+	CHK(taken && !done, "J: store, node 3 silent at the deadline: taken, the mget waits on");
+	done = silent(r2, 0, 1, 0, 3, &taken);
+	CHK(taken && !done, "J: node 3 marked, not asked (completed at once): taken");
+	done = silent(r3, 0, 0, 1, 3, &taken);
+	CHK(taken && done == m && !strcmp(resp(m), "*4\r\n$-1\r\n$-1\r\n$-1\r\n$4\r\nmine\r\n") &&
+		!pc_mget_unavail(m, &i),
+		"J: every other node said no, node 3 skipped: three nils beside the value (%s)", jbuf);
+	CHK(!neg_sets && !loc_clears && !begins && !at_begins,
+		"J: none of the three cached as absent, no holder forgotten, nobody asked again");
+	pc_mget_free(m);
+	m = pc_mget_new("c", 1, 1);
+	r1 = wait_key(m, 0, "late");
+	pc_mget_attach(m, &conn_a, PC_MGET_DOOR_RESP, NULL);
+	done = answer(r1, "back", 0, 0, &taken);
+	CHK(done == m && !strcmp(resp(m), "*1\r\n$4\r\nback\r\n"),
+		"J: the next mget of the key, its node answering again: the value (%s)", jbuf);
+	pc_mget_free(m);
+	up_lost = 1;
+	m = pc_mget_new("c", 1, 1);
+	r1 = wait_key(m, 0, "through");
+	pc_mget_attach(m, &conn_a, PC_MGET_DOOR_RESP, NULL);
+	done = answer(r1, NULL, 1, 0, &taken);
+	CHK(done == m && !strcmp(resp(m), "-TRYAGAIN mget: 1 key(s) not answered\r\n"),
+		"J: a key whose owner's upstream fetch was lost: still -TRYAGAIN, not a miss (%s)",
+		jbuf);
+	pc_mget_free(m);
+	up_lost = 0;
+
+	/* K: S536 shard - a key only its silent owner can hold fails the WHOLE mget with the single
+	 * GET's error, at once: no waiting on the other lookups, which are dropped */
+	shard = 1;
+	m = pc_mget_new("c", 1, 3);
+	targets[next_req & 0xffff] = 5;
+	r1 = wait_key(m, 0, "on5");
+	targets[next_req & 0xffff] = 6;
+	r2 = wait_key(m, 1, "on6");
+	pc_mget_hit(m, 2, dupz("mine"), 4, 0);
+	pc_mget_attach(m, &conn_a, PC_MGET_DOOR_RESP, NULL);
+	neg_sets = cancels = 0;
+	done = answer(r1, NULL, 1, 0, &taken);
+	CHK(taken && done == m && pc_mget_waiting(m) == 1,
+		"K: shard, owner 5 silent at the deadline: the mget handed back with a lookup still out");
+	CHK(!strcmp(resp(m), "-CLUSTERDOWN Hash slot not served (owner node 5 unavailable)\r\n") &&
+		pc_mget_unavail(m, &i) == 1 && i == 5 && !neg_sets,
+		"K: RESP -CLUSTERDOWN naming node 5; the CMD door's error names it too; nothing cached "
+		"(%s)", jbuf);
+	pc_mget_free(m);
+	CHK(cancels == 1 && cancelled[0] == r2, "K: the lookup still out is cancelled with it");
+	done = answer(r2, "late", 0, 0, &taken);
+	CHK(!taken, "K: and its late answer is not taken");
+	m = pc_mget_new("c", 1, 2);
+	r1 = wait_key(m, 0, "ok");
+	r2 = wait_key(m, 1, "marked");
+	pc_mget_attach(m, &conn_a, PC_MGET_DOOR_RESP, NULL);
+	done = silent(r2, 0, 1, 0, 9, &taken);
+	CHK(done == m && pc_mget_unavail(m, &i) == 1 && i == 9 &&
+		!strcmp(resp(m), "-CLUSTERDOWN Hash slot not served (owner node 9 unavailable)\r\n"),
+		"K: owner 9 already marked (not asked, completed at once): the mget fails at once, "
+		"before the other key answers (%s)", jbuf);
+	pc_mget_free(m);
+	m = pc_mget_new("c", 1, 2);
+	pc_mget_set_count(m);
+	targets[next_req & 0xffff] = 4;
+	r1 = wait_key(m, 0, "on4");
+	pc_mget_hit(m, 1, NULL, 0, 0);
+	pc_mget_attach(m, &conn_a, PC_MGET_DOOR_RESP, NULL);
+	done = answer(r1, NULL, 1, 0, &taken);
+	CHK(done == m && !strcmp(resp(m),
+		"-CLUSTERDOWN Hash slot not served (owner node 4 unavailable)\r\n"),
+		"K: a multi-key EXISTS the same (%s)", jbuf);
+	pc_mget_free(m);
+	shard = 0;
+
+	/* L: proxy - the holder the locator named is the only one: the same */
+	proxy = 1;
+	m = pc_mget_new("c", 1, 1);
+	targets[next_req & 0xffff] = 7;
+	r1 = wait_key(m, 0, "p7");
+	pc_mget_attach(m, &conn_a, PC_MGET_DOOR_RESP, NULL);
+	begins = loc_clears = 0;
+	done = answer(r1, NULL, 1, 0, &taken);
+	CHK(done == m && !begins && !loc_clears && !strcmp(resp(m),
+		"-CLUSTERDOWN Hash slot not served (owner node 7 unavailable)\r\n"),
+		"L: proxy, holder 7 silent: unavailable, nobody else asked, the holder kept (%s)", jbuf);
+	pc_mget_free(m);
+	proxy = 0;
+
+	/* M: spread K=2 - a silent holder is not all of them: the other is asked, and one confirmed
+	 * absence is a miss; only when both are silent does the mget fail */
+	replicas = 2;
+	m = pc_mget_new("c", 1, 1);
+	targets[next_req & 0xffff] = 3;
+	r1 = wait_key(m, 0, "sp");
+	pc_mget_attach(m, &conn_a, PC_MGET_DOOR_RESP, NULL);
+	at_begins = 0;
+	pick_next = 4;
+	done = silent(r1, 1, 0, 0, 3, &taken);
+	CHK(taken && !done && at_begins == 1 && at_node == 4 && pc_mget_waiting(m) == 1,
+		"M: spread, holder 3 silent: holder 4 asked, the mget waits on it");
+	done = answer(next_req - 1, NULL, 0, 0, &taken);
+	CHK(done == m && !strcmp(resp(m), "*1\r\n$-1\r\n"),
+		"M: holder 4 says no: a miss (%s)", jbuf);
+	pc_mget_free(m);
+	m = pc_mget_new("c", 1, 1);
+	targets[next_req & 0xffff] = 3;
+	r1 = wait_key(m, 0, "sp");
+	pc_mget_attach(m, &conn_a, PC_MGET_DOOR_RESP, NULL);
+	at_begins = 0;
+	done = silent(r1, 1, 0, 0, 3, &taken);
+	done = silent(next_req - 1, 1, 0, 0, 4, &taken);
+	CHK(done == m && at_begins == 1 && !strcmp(resp(m),
+		"-CLUSTERDOWN Hash slot not served (owner node 4 unavailable)\r\n"),
+		"M: both holders silent: unavailable, naming the last asked; K - 1 retries only (%s)",
+		jbuf);
+	pc_mget_free(m);
+	m = pc_mget_new("c", 1, 1);
+	r1 = wait_key(m, 0, "sp");
+	pc_mget_attach(m, &conn_a, PC_MGET_DOOR_RESP, NULL);
+	at_begins = 0;
+	done = silent(r1, 0, 1, 0, 3, &taken);
+	CHK(done == m && !at_begins && pc_mget_unavail(m, &i) == 1 && i == 3,
+		"M: no holder may be asked (3 marked, completed at once): unavailable at once, no retry");
+	pc_mget_free(m);
+	replicas = pick_next = 0;
 
 	/* G: the guard - the 1,001st lookup refused, and one leaving under a quarter of it free */
 	m = pc_mget_new("c", 1, PC_MGET_MAX_REMOTE + 1);

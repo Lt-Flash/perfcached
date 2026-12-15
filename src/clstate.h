@@ -239,6 +239,7 @@ void cl_place_hrw_hit(void);
 void cl_st_fwd_no_route(void);         /* atomic, as at its call site */
 void cl_st_fwd_send_fail(void);        /* atomic */
 void cl_st_pull_sent(unsigned long long n);  /* atomic */
+void cl_st_unavail_fast(void);                /* atomic: S536's fail-fast */
 void cl_st_fwd_send_errno(int e);      /* a STORED value, not a tally */
 void cl_st_epoch_commits(void);        /* plain ++ */
 void cl_px_fwd_sent(void);             /* plain ++ */
@@ -359,6 +360,10 @@ void send_alive(void);
 #define MIG_RETX       2
 #define MIG_RETX_MS    1500
 #define MIG_GATHER_CAP 56000       /* gathered group payload cap */
+/* the pending table's timeouts, every PEND_SWEEP_MS while a request waits (the loop's poll is
+ * capped to it, and the migration's ack window sweeps as often), so a pull gives up close to
+ * pull_timeout_ms; skipped while nothing waits */
+#define PEND_SWEEP_MS  25
 /* the write-path push's per-peer group - flushed when this full,
  * when this old at the next append, or by the cluster loop's timer */
 #define REPL_GROUP_FLUSH_BYTES 48000

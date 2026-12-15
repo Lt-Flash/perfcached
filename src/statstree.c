@@ -1662,12 +1662,50 @@ void pc_members_tree(struct pc_tw *out)
 			pc_tw_i64(out, mem[i].gone_silent_s);
 		}
 		pc_tw_key(out, "state");
-		/* a member that has LEFT is not answering: "gone", not a lifecycle word */
+		/* a member that has LEFT is not answering: "gone", not a lifecycle word; a READY one the
+		 * fleet's verdict finds DEGRADED (S537) says so - routable, preferred last - so a client
+		 * that missed the "state degraded" push converges on its next members refresh.  S536's
+		 * unavailable stays its own field, never this word */
 		pc_tw_str(out, mem[i].gone_s >= 0 ? "gone"
-			: pc_node_state_name(mem[i].state));
+			: mem[i].state == PC_NST_READY && pc_cluster_member_degraded(mem[i].node)
+			? "degraded" : pc_node_state_name(mem[i].state));
+		/* S537: the verdict, this node's own figures for it (-1 = too few samples, or this
+		 * node itself) and the worst loss any member reports for it */
+		if (mem[i].gone_s < 0) {
+			struct pc_cl_loss_peer lp;
+
+			pc_cluster_peer_loss(mem[i].is_self ? 0 : mem[i].node, &lp);
+			pc_tw_key(out, "degraded");
+			pc_tw_bool(out, pc_cluster_member_degraded(mem[i].node));
+			pc_tw_key(out, "beats_lost_pct");
+			pc_tw_i64(out, lp.beats_pct);
+			pc_tw_key(out, "answers_lost_pct");
+			pc_tw_i64(out, lp.answers_pct);
+			if (mem[i].is_self) {
+				struct pc_cl_degraded dg;
+
+				pc_cluster_degraded(&dg);
+				lp.worst_pct = dg.self_worst_pct;
+			}
+			pc_tw_key(out, "loss_reported_pct");
+			pc_tw_i64(out, lp.worst_pct);
+		}
 		/* and WHY, when there is a reason to give */
 		pc_tw_key(out, "reason");
 		pc_tw_str(out, pc_node_reason_text(mem[i].reason));
+		/* S536: this node does not ask it now - its heartbeats stopped or it left a request
+		 * unanswered - for how long (ms, 0 = it is asked) and why */
+		if (!mem[i].is_self && mem[i].gone_s < 0) {
+			unsigned long long pu;
+			long long until, ufor;
+			const char *why;
+
+			pc_cluster_peer_silence(mem[i].node, &pu, &until, &ufor, &why);
+			pc_tw_key(out, "unavailable_ms");
+			pc_tw_i64(out, ufor);
+			pc_tw_key(out, "unavailable_why");
+			pc_tw_str(out, why);
+		}
 		/* a reconcile open on it, and its only live witness (0 none - it waits for
 		 * its own restart; 65535 two or more; -1 the member does not say) */
 		pc_tw_key(out, "reconciling");

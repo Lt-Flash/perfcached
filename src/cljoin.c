@@ -361,6 +361,10 @@ void handle_join_req(const unsigned char *pt, size_t n,
 			id = alloc_node_id(proposed);
 		if (!id)
 			return;
+		/* a node joining serves nothing yet (S536): its slot may still say READY from before
+		 * a crash or a goodbye, and published so it was asked while it started - askable
+		 * again only on its own heartbeat saying READY */
+		p->nstate = PC_NST_STARTING;
 		peer_publish(p, id, p->free_mb, 0, 0, pd_noident, 0, 0, PC_START_UNKNOWN);
 		send_assign(from, tok, id);
 		return;

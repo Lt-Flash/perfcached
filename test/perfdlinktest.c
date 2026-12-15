@@ -1,7 +1,8 @@
 /* SPDX-License-Identifier: GPL-2.0-or-later */
 /* perfdlinktest.c - libperfd's per-connection state, from inside (perfd.c compiled in): what a
  * replaced link leaves behind, what an async handle keeps, what one frame may carry, what a
- * refused async handshake says, a node's refusal before the handshake. */
+ * refused async handshake says, a node's refusal before the handshake, a silent owner's mark, a
+ * degraded member's place (S537). */
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -238,6 +239,127 @@ static void members_tree(struct pc_tw *w, int nfill, const int *nodes, int nn, c
 	}
 	pc_tw_end(w);
 	pc_tw_end(w);
+}
+
+/* S536: a stub node on the far end of a link - reads one request frame, answers it with @body
+ * (@flags: BIN_F_ERR for an error frame), and says it saw one */
+struct stub {
+	int fd, flags, got;
+	const char *body;
+	size_t n;
+};
+
+static int read_all(int fd, unsigned char *b, size_t n)
+{
+	while (n) {
+		ssize_t r = read(fd, b, n);
+
+		if (r <= 0)
+			return -1;
+		b += r;
+		n -= (size_t)r;
+	}
+	return 0;
+}
+
+static void *stub_answer(void *arg)
+{
+	struct stub *s = arg;
+	unsigned char h[BIN_HDR], b[4096], out[512];
+	unsigned int pl;
+	size_t w;
+
+	if (read_all(s->fd, h, BIN_HDR) != 0)
+		return NULL;
+	pl = rle32((const char *)h + 4);
+	if (pl > sizeof b || read_all(s->fd, b, pl) != 0)
+		return NULL;
+	s->got = 1;
+	w = frame(out, BIN_RSP, rle64((const char *)h + 8), s->body, s->n);
+	out[3] = (unsigned char)s->flags;
+	if (write(s->fd, out, w) != (ssize_t)w)
+		s->got = -1;
+	return NULL;
+}
+
+/* nothing waiting at @fd: a call that was refused sent no byte */
+static int quiet(int fd)
+{
+	char c;
+
+	return recv(fd, &c, 1, MSG_DONTWAIT | MSG_PEEK) == -1 && (errno == EAGAIN || errno == EWOULDBLOCK);
+}
+
+/* a routing shard handle on node 1 of three (10.9.0.1-3, client ports 7001-7003) */
+static void shard3(perfd_t *p)
+{
+	int i;
+
+	p->route_ok = 1;
+	p->route_strict = 1;
+	p->route_k = 1;
+	p->route_cport = 7000;
+	p->nmem = 3;
+	for (i = 0; i < 3; i++) {
+		snprintf(p->mem[i].addr, sizeof p->mem[i].addr, "10.9.0.%d", i + 1);
+		p->mem[i].port = 7001 + i;
+		p->mem[i].node = i + 1;
+		p->mem[i].ready = 1;
+	}
+	p->active_node = 1;
+}
+
+/* a key whose owner is node @node, into @k */
+static int key_of(perfd_t *p, int node, char *k, size_t cap)
+{
+	int i, o;
+
+	for (i = 0; i < 1000; i++) {
+		snprintf(k, cap, "k%d", i);
+		o = route_rank_nth(p, "c", k, 0);
+		if (o >= 0 && p->mem[o].node == node)
+			return 0;
+	}
+	return -1;
+}
+
+/* a membership push as a NOTIFY frame on the wire, into @b */
+static size_t push_frame(unsigned char *b, size_t cap, const char *ev, const char *addr, int port,
+		int node, const char *st)
+{
+	struct pc_tw w;
+	size_t n = 0;
+
+	pc_tw_init(&w, NULL, 0);
+	pc_tw_map(&w);
+	pc_tw_key(&w, "notify");
+	pc_tw_str(&w, "membership");
+	pc_tw_key(&w, "event");
+	pc_tw_str(&w, ev);
+	pc_tw_key(&w, "addr");
+	pc_tw_str(&w, addr);
+	pc_tw_key(&w, "port");
+	pc_tw_i64(&w, port);
+	pc_tw_key(&w, "node");
+	pc_tw_i64(&w, node);
+	pc_tw_key(&w, "members");
+	pc_tw_i64(&w, 3);
+	pc_tw_key(&w, "state");
+	pc_tw_str(&w, st);
+	pc_tw_end(&w);
+	if (pc_tw_done(&w) == 0 && BIN_HDR + w.n <= cap)
+		n = frame(b, BIN_NOTIFY, 0, w.b, w.n);
+	pc_tw_free(&w);
+	return n;
+}
+
+static void cb_err(char *result, size_t len, const char *errmsg, void *ctx)
+{
+	char *e = ctx;
+
+	(void)len;
+	free(result);
+	snprintf(e, 128, "%s", errmsg ? errmsg : "");
 }
 
 /* a failed connect's reason, written from another thread */
@@ -2015,6 +2137,482 @@ int main(void)
 		p->disp = 0;
 		close(sv[1]);
 		perfd_free(p);
+	}
+
+	printf("--- AT. S536: a silent owner - marked from its reply, failed at once with nothing sent, "
+		"cleared by READY or by time; a dead link marks too\n");
+	{
+		static const char miss[1] = { 0 };
+		static const char unav[] = "owner unavailable (node 2)";
+		perfd_t *p = mk(), *t = mk();
+		int sv[2] = { -1, -1 }, tv2[2] = { -1, -1 }, rc;
+		char k2[16], k2b[16], k1[16], k3[16], why[64];
+		struct stub st;
+		int i;
+		pthread_t th;
+		unsigned char wire[512];
+		size_t w;
+		struct timeval tmo = { 0, 300000 };
+		long long nv = 0;
+
+		CHK(p && t && socketpair(AF_UNIX, SOCK_STREAM, 0, sv) == 0, "AT1 a link");
+		/* a call the old code sends would otherwise wait for ever on a stub that is not there */
+		setsockopt(sv[0], SOL_SOCKET, SO_RCVTIMEO, &tmo, sizeof tmo);
+		p->fd = sv[0];
+		shard3(p);
+		k2b[0] = 0;
+		for (i = 0; i < 1000 && !k2b[0]; i++) {    /* a second key of node 2's */
+			int o;
+
+			snprintf(k2b, sizeof k2b, "q%d", i);
+			o = route_rank_nth(p, "c", k2b, 0);
+			if (o < 0 || p->mem[o].node != 2)
+				k2b[0] = 0;
+		}
+		CHK(key_of(p, 2, k2, sizeof k2) == 0 && k2b[0] && key_of(p, 1, k1, sizeof k1) == 0 &&
+			key_of(p, 3, k3, sizeof k3) == 0,
+			"AT2 two keys node 2 owns (%s, %s), one of node 1's (%s), one of node 3's (%s)",
+			k2, k2b, k1, k3);
+
+		memset(&st, 0, sizeof st);
+		st.fd = sv[1];
+		st.flags = BIN_F_ERR;
+		st.body = unav;
+		st.n = sizeof unav - 1;
+		pthread_create(&th, NULL, stub_answer, &st);
+		rc = perfd_get(p, "c", k2, NULL, NULL, NULL);
+		pthread_join(th, NULL);
+		CHK(rc == -1 && perfd_error_kind(p) == PERFD_E_UNAVAILABLE && st.got == 1,
+			"AT3 the daemon's \"owner unavailable (node 2)\" is PERFD_E_UNAVAILABLE (%d: %s)",
+			perfd_error_kind(p), perfd_error(p));
+		CHK(!strcmp(perfd_member_state(p, 1, why, sizeof why), "unavailable") &&
+			strstr(why, "ms left"),
+			"AT4 and marks node 2: perfd_member_state says unavailable (%s, %s)",
+			perfd_member_state(p, 1, NULL, 0), why);
+
+		rc = perfd_get(p, "c", k2, NULL, NULL, NULL);
+		CHK(rc == -1 && perfd_error_kind(p) == PERFD_E_UNAVAILABLE && quiet(sv[1]) &&
+			p->unav_fast == 1 && strstr(perfd_error(p), "owner unavailable (node 2)"),
+			"AT5 the next call on node 2's key fails at once, nothing sent (%d, %llu: %s)",
+			perfd_error_kind(p), p->unav_fast, perfd_error(p));
+		rc = perfd_get(p, "c", k2b, NULL, NULL, NULL);
+		CHK(rc == -1 && perfd_error_kind(p) == PERFD_E_UNAVAILABLE && quiet(sv[1]) &&
+			p->unav_fast == 2,
+			"AT5a and so does another key node 2 owns: two keys of the silent node, ONE request "
+			"sent (%d: %s)", perfd_error_kind(p), perfd_error(p));
+		{
+			/* S536, 12-12 ("mget per mode"): an mget holding one of the marked node's keys fails
+			 * whole, at once, nothing sent - as a get of that key does */
+			const char *mk2[2] = { k1, k2 };
+			void *mv[2] = { (void *)1, (void *)1 };
+			size_t ml[2] = { 9, 9 };
+			int mst[2] = { -1, -1 };
+
+			rc = perfd_mget(p, "c", mk2, 2, mv, ml);
+			CHK(rc == -1 && perfd_error_kind(p) == PERFD_E_UNAVAILABLE && quiet(sv[1]) &&
+				p->unav_fast == 3 && strstr(perfd_error(p), "owner unavailable (node 2)") &&
+				!mv[0] && !mv[1],
+				"AT5b an mget of node 1's and node 2's keys fails at once, PERFD_E_UNAVAILABLE "
+				"naming node 2, nothing sent (%d, %llu: %s)", perfd_error_kind(p), p->unav_fast,
+				perfd_error(p));
+			rc = perfd_mget_ex(p, "c", mk2, 2, mv, ml, mst);
+			CHK(rc == -1 && perfd_error_kind(p) == PERFD_E_UNAVAILABLE && quiet(sv[1]) &&
+				p->unav_fast == 4,
+				"AT5c perfd_mget_ex the same - no per-key status for a silent owner (%d: %s)",
+				perfd_error_kind(p), perfd_error(p));
+		}
+
+		memset(&st, 0, sizeof st);
+		st.fd = sv[1];
+		st.body = miss;
+		st.n = 1;
+		pthread_create(&th, NULL, stub_answer, &st);
+		rc = perfd_get(p, "c", k1, NULL, NULL, NULL);
+		pthread_join(th, NULL);
+		CHK(rc == 0 && st.got == 1, "AT6 a key another node owns still goes out (%d: %s)", rc,
+			perfd_error(p));
+
+		/* node 2's READY arrives on the link: read before the call is refused, so it goes out */
+		w = push_frame(wire, sizeof wire, "state", "10.9.0.2", 7002, 2, "ready");
+		CHK(w && write(sv[1], wire, w) == (ssize_t)w, "AT7 a state push: node 2 is ready");
+		memset(&st, 0, sizeof st);
+		st.fd = sv[1];
+		st.body = miss;
+		st.n = 1;
+		pthread_create(&th, NULL, stub_answer, &st);
+		rc = perfd_get(p, "c", k2, NULL, NULL, NULL);
+		pthread_join(th, NULL);
+		CHK(rc == 0 && st.got == 1 && strcmp(perfd_member_state(p, 1, NULL, 0), "unavailable"),
+			"AT8 READY ends the mark at once: the next call on node 2's key reaches it (%d: %s)",
+			rc, perfd_error(p));
+
+		/* the mark runs out by itself */
+		p->unav_ms = 40;
+		memset(&st, 0, sizeof st);
+		st.fd = sv[1];
+		st.flags = BIN_F_ERR;
+		st.body = unav;
+		st.n = sizeof unav - 1;
+		pthread_create(&th, NULL, stub_answer, &st);
+		(void)perfd_get(p, "c", k2, NULL, NULL, NULL);
+		pthread_join(th, NULL);
+		CHK(!strcmp(perfd_member_state(p, 1, NULL, 0), "unavailable"), "AT9 marked again");
+		usleep(60000);
+		memset(&st, 0, sizeof st);
+		st.fd = sv[1];
+		st.body = miss;
+		st.n = 1;
+		pthread_create(&th, NULL, stub_answer, &st);
+		rc = perfd_get(p, "c", k2, NULL, NULL, NULL);
+		pthread_join(th, NULL);
+		CHK(rc == 0 && st.got == 1, "AT10 past its time the call goes out again (%d: %s)", rc,
+			perfd_error(p));
+		{
+			/* the daemon fails a whole mget "owner unavailable (node 2)": marked as a get's */
+			const char *mk1[1] = { k1 };
+			void *mv[1] = { NULL };
+			size_t ml[1] = { 0 };
+
+			memset(&st, 0, sizeof st);
+			st.fd = sv[1];
+			st.flags = BIN_F_ERR;
+			st.body = unav;
+			st.n = sizeof unav - 1;
+			pthread_create(&th, NULL, stub_answer, &st);
+			rc = perfd_mget(p, "c", mk1, 1, mv, ml);
+			pthread_join(th, NULL);
+			CHK(rc == -1 && st.got == 1 && perfd_error_kind(p) == PERFD_E_UNAVAILABLE &&
+				!strcmp(perfd_member_state(p, 1, NULL, 0), "unavailable"),
+				"AT10a an mget the daemon fails \"owner unavailable (node 2)\" is "
+				"PERFD_E_UNAVAILABLE and marks node 2 (%d %s: %s)", perfd_error_kind(p),
+				perfd_member_state(p, 1, NULL, 0), perfd_error(p));
+			usleep(60000);                 /* AT12 marks node 2 afresh */
+		}
+
+		/* a routed call whose link to node 2 dies under it, and that is not carried elsewhere */
+		p->unav_ms = 2000;
+		CHK(socketpair(AF_UNIX, SOCK_STREAM, 0, tv2) == 0, "AT11 a standby on node 2, its node gone");
+		close(tv2[1]);
+		t->fd = tv2[0];
+		t->is_child = 1;
+		t->active_node = 2;
+		t->last_reply_ms = now_ms_lib();       /* not looked at first: the call finds it dead */
+		p->spare[0] = t;
+		p->nspare = 1;
+		rc = perfd_add(p, "c", k2, 1, 0, &nv);
+		CHK(rc == -1 && perfd_error_kind(p) == PERFD_E_TRANSPORT && p->nspare == 0 &&
+			!strcmp(perfd_member_state(p, 1, NULL, 0), "unavailable"),
+			"AT12 an add whose link to node 2 died (not replayed) marks node 2 (%d %s: %s)",
+			perfd_error_kind(p), perfd_member_state(p, 1, NULL, 0), perfd_error(p));
+		rc = perfd_get(p, "c", k2, NULL, NULL, NULL);
+		CHK(rc == -1 && perfd_error_kind(p) == PERFD_E_UNAVAILABLE && quiet(sv[1]),
+			"AT13 so a read of its key fails at once, nothing sent (%d: %s)",
+			perfd_error_kind(p), perfd_error(p));
+		/* a joined for it ends the mark too */
+		push_member(p, "joined", "10.9.0.2", 7002, 2, "ready");
+		CHK(strcmp(perfd_member_state(p, 1, NULL, 0), "unavailable") != 0,
+			"AT14 a joined for node 2 ends its mark (%s)", perfd_member_state(p, 1, NULL, 0));
+
+		/* rule 7: the fleet pushes "state unavailable" for node 3 - marked until it says ready,
+		 * not for the 2 s */
+		p->unav_ms = 40;
+		push_member(p, "state", "10.9.0.3", 7003, 3, "unavailable");
+		rc = perfd_get(p, "c", k3, NULL, NULL, NULL);
+		CHK(rc == -1 && perfd_error_kind(p) == PERFD_E_UNAVAILABLE && quiet(sv[1]) &&
+			!strcmp(perfd_member_state(p, 2, why, sizeof why), "unavailable") &&
+			strstr(why, "fleet"),
+			"AT15 a pushed \"state unavailable\" fails node 3's key at once, nothing sent (%s: %s)",
+			why, perfd_error(p));
+		usleep(60000);
+		rc = perfd_get(p, "c", k3, NULL, NULL, NULL);
+		CHK(rc == -1 && perfd_error_kind(p) == PERFD_E_UNAVAILABLE && quiet(sv[1]),
+			"AT16 and still past the time a mark of the handle's own would last (%d: %s)",
+			perfd_error_kind(p), perfd_error(p));
+		push_member(p, "state", "10.9.0.3", 7003, 3, "ready");
+		memset(&st, 0, sizeof st);
+		st.fd = sv[1];
+		st.body = miss;
+		st.n = 1;
+		pthread_create(&th, NULL, stub_answer, &st);
+		rc = perfd_get(p, "c", k3, NULL, NULL, NULL);
+		pthread_join(th, NULL);
+		CHK(rc == 0 && st.got == 1, "AT17 its \"state ready\" ends it: the call reaches node 3 (%d: %s)",
+			rc, perfd_error(p));
+		close(sv[1]);
+		perfd_free(p);
+	}
+
+	printf("--- AU. S536: never a member not ready, nor one marked silent - a hint, a fresh joined\n");
+	{
+		perfd_t *p = mk(), *t = mk();
+		unsigned long long h;
+		char k3[16];
+		int o;
+
+		shard3(p);
+		p->route_ok = 0;                       /* proxy: no map, the holder table */
+		p->hints = calloc(HINT_SLOTS, sizeof *p->hints);
+		p->route_hints = p->hints != NULL;
+		t->is_child = 1;
+		t->active_node = 3;
+		p->spare[0] = t;
+		p->nspare = 1;
+		snprintf(k3, sizeof k3, "hk");
+		h = hint_hash("c", k3);
+		hint_put(p, h, 3, 0);
+		CHK(p->route_hints && route_pick(p, "c", k3) == t, "AU1 a hint to node 3 goes to its standby");
+		push_member(p, "state", "10.9.0.3", 7003, 3, "recovering");
+		hint_put(p, h, 3, 0);
+		CHK(route_pick(p, "c", k3) == p,
+			"AU2 not once node 3 recovers: the hint is dropped, the call goes the default way");
+		push_member(p, "state", "10.9.0.3", 7003, 3, "ready");
+		hint_put(p, h, 3, 0);
+		unav_mark(p, 3);
+		CHK(route_pick(p, "c", k3) == p, "AU3 nor while node 3 is marked silent");
+		perfd_free(p);
+
+		/* a member admitted while it still recovers is learned and never routed to; a joined ends a
+		 * mark but leaves it out by its state */
+		p = mk();
+		shard3(p);
+		unav_mark(p, 3);
+		push_member(p, "joined", "10.9.0.3", 7003, 3, "recovering");
+		CHK(!strcmp(perfd_member_state(p, 2, NULL, 0), "not-ready"),
+			"AU4 a joined still recovering: no mark, not ready (%s)",
+			perfd_member_state(p, 2, NULL, 0));
+		for (o = 0; o < 200; o++) {
+			char k[16];
+			int r;
+
+			snprintf(k, sizeof k, "z%d", o);
+			r = route_rank_nth(p, "c", k, 0);
+			if (r >= 0 && p->mem[r].node == 3)
+				break;
+		}
+		CHK(o == 200, "AU5 and no key of 200 is routed to it");
+		perfd_free(p);
+	}
+
+	printf("--- AV. S536: the event-loop handle and the async pool keep the same mark\n");
+	{
+		static const char unav[] = "owner unavailable (node 2)";
+		perfd_t *p = mk();
+		perfd_apool *pool = calloc(1, sizeof *pool);
+		struct pd_aslot sl;
+		int sv[2] = { -1, -1 }, rc, fired = 0, port = 0;
+		char k2[16], err[128] = "", host[46];
+		unsigned char wire[512];
+		size_t w;
+
+		CHK(p && pool && socketpair(AF_UNIX, SOCK_STREAM, 0, sv) == 0, "AV1 an event-loop handle");
+		fcntl(sv[0], F_SETFL, O_NONBLOCK);
+		p->fd = sv[0];
+		p->async = 1;
+		p->st = PERFD_ST_READY;
+		p->hs_stage = PD_HS_DONE;
+		shard3(p);
+		key_of(p, 2, k2, sizeof k2);
+		rc = perfd_submit_kv(p, PERFD_V_GET, "c", k2, NULL, 0, 0, 0, cb_err, err);
+		w = frame(wire, BIN_RSP, p->next_id, unav, sizeof unav - 1);
+		wire[3] = BIN_F_ERR;
+		CHK(rc == 0 && perfd_push(p) == 0 && write(sv[1], wire, w) == (ssize_t)w &&
+			perfd_read_ready(p) == 0 && strstr(err, "owner unavailable"),
+			"AV2 a get answered \"owner unavailable (node 2)\" (%s)", err);
+		while (!quiet(sv[1])) {                /* the request */
+			char c;
+
+			if (read(sv[1], &c, 1) != 1)
+				break;
+		}
+		CHK(!strcmp(perfd_member_state(p, 1, NULL, 0), "unavailable"), "AV3 marks node 2 on the handle");
+		rc = perfd_submit_kv(p, PERFD_V_GET, "c", k2, NULL, 0, 0, 0, cb_count, &fired);
+		CHK(rc == -1 && perfd_error_kind(p) == PERFD_E_UNAVAILABLE && perfd_inflight(p) == 0 &&
+			perfd_push(p) == 0 && quiet(sv[1]) && !fired,
+			"AV4 a submit of its key is -1 PERFD_E_UNAVAILABLE: nothing queued, no callback (%s)",
+			perfd_error(p));
+		w = push_frame(wire, sizeof wire, "state", "10.9.0.2", 7002, 2, "draining");
+		CHK(w && write(sv[1], wire, w) == (ssize_t)w && perfd_read_ready(p) == 0 &&
+			!p->mem[1].ready && p->mem[1].draining,
+			"AV5a a draining push does not make it routable (S536: only READY is asked)");
+		w = push_frame(wire, sizeof wire, "state", "10.9.0.2", 7002, 2, "ready");
+		CHK(w && write(sv[1], wire, w) == (ssize_t)w && perfd_read_ready(p) == 0 &&
+			perfd_submit_kv(p, PERFD_V_GET, "c", k2, NULL, 0, 0, 0, cb_count, &fired) == 0,
+			"AV5 its ready push ends the mark: the submit is queued");
+		(void)perfd_push(p);                   /* out, so the pool's look below sends nothing */
+
+		/* the pool: the router keeps the marks a get finds */
+		pool->pid = getpid();
+		pool->route = 1;
+		pool->max = 2;
+		pool->slot = calloc(2, sizeof *pool->slot);
+		snprintf(pool->col, sizeof pool->col, "c");
+		p->learned_async = 1;                  /* no members request: this list is the router's */
+		p->async_learn_ms = now_ms_lib() + 600000;
+		pool->router = p;
+		memset(&sl, 0, sizeof sl);
+		sl.pool = pool;
+		apool_unav(&sl, unav);
+		CHK(!strcmp(perfd_member_state(p, 1, NULL, 0), "unavailable"),
+			"AV6 a pool get answered \"owner unavailable (node 2)\" marks it on the router");
+		while (!quiet(sv[1])) {
+			char c;
+
+			if (read(sv[1], &c, 1) != 1)
+				break;
+		}
+		rc = perfd_apool_get(pool, k2, cb_count, &fired);
+		CHK(rc == -1 && perfd_error_kind(NULL) == PERFD_E_UNAVAILABLE && pool->n == 0 &&
+			pool->st.dials == 0 && quiet(sv[1]),
+			"AV7 so a get of its key fails at once: no handle, no dial, nothing sent (%d: %s)",
+			perfd_error_kind(NULL), perfd_error(NULL));
+		/* a slot pinned to node 3 whose link died under its get */
+		sl.pd = mk();
+		snprintf(sl.host, sizeof sl.host, "10.9.0.3");
+		sl.port = 7003;
+		errk(sl.pd, PERFD_E_TRANSPORT, "connection closed");
+		apool_unav(&sl, "connection closed");
+		CHK(!strcmp(perfd_member_state(p, 2, NULL, 0), "unavailable"),
+			"AV8 a pool handle on node 3 that died under its get marks node 3");
+		perfd_free(sl.pd);
+		push_member(p, "state", "10.9.0.2", 7002, 2, "ready");
+		CHK(apool_owner(pool, k2, host, &port) == 0 && !strcmp(host, "10.9.0.2") && port == 7002,
+			"AV9 node 2's READY on the router: its keys go to it again (%s:%d)", host, port);
+		close(sv[1]);
+		perfd_apool_free(pool);
+	}
+
+	printf("--- AW. S537: a degraded member - still routed to for its own keys, the last choice "
+		"wherever there is another, said by perfd_member_state, cleared by its ready push\n");
+	{
+		perfd_t *p = mk(), *t2 = mk(), *t3 = mk(), *q = mk(), *r = mk();
+		char k2[16], ks[16], why[96], was[16] = "";
+		struct pc_tw w;
+		int i, o, node = 0, nodes[3] = { 1, 2, 3 }, lfd[3], lport[3];
+		long long now = now_ms_lib();
+
+		shard3(p);
+		t2->is_child = t3->is_child = 1;
+		t2->active_node = 2;
+		t3->active_node = 3;
+		p->spare[0] = t2;
+		p->spare[1] = t3;
+		p->nspare = 2;
+		i = key_of(p, 2, k2, sizeof k2);
+		push_member(p, "state", "10.9.0.2", 7002, 2, "degraded");
+		o = route_rank_nth(p, "c", k2, 0);
+		CHK(i == 0 && p->mem[1].ready && p->mem[1].degraded && !unav_live(&p->mem[1]) && o == 1 &&
+			route_pick(p, "c", k2) == t2 && unav_holder(p, "c", k2, &node) == 1,
+			"AW1 a \"state degraded\" push leaves node 2 ready and unmarked: its own shard key "
+			"still ranks to it, goes to its standby, and the async pool's owner is still node 2 "
+			"(ready %d, rank %d)", p->mem[1].ready, o);
+		snprintf(was, sizeof was, "%s", perfd_member_state(p, 1, why, sizeof why));
+		unav_mark(p, 2);
+		o = !strcmp(perfd_member_state(p, 1, NULL, 0), "unavailable");
+		unav_clear(p, &p->mem[1]);
+		CHK(!strcmp(was, "degraded") && strstr(why, "lossy") && o &&
+			!strcmp(perfd_member_state(p, 1, NULL, 0), "degraded"),
+			"AW2 perfd_member_state says degraded (%s: %s); a mark of silence wins over it, "
+			"and when it ends degraded again", was, why);
+
+		/* spread, K = 2: a key node 2 ranks first for and node 3 second */
+		p->route_k = 2;
+		ks[0] = 0;
+		for (i = 0; i < 4000 && !ks[0]; i++) {
+			int a, b;
+
+			snprintf(ks, sizeof ks, "s%d", i);
+			a = route_rank_nth(p, "c", ks, 0);
+			b = route_rank_nth(p, "c", ks, 1);
+			if (a != 1 || b != 2)
+				ks[0] = 0;
+		}
+		CHK(ks[0] && route_pick(p, "c", ks) == t3 && unav_holder(p, "c", ks, &node) == 2,
+			"AW3 spread: of a key's holders, degraded node 2 first by the map (%s), the call "
+			"and the async pool's dial go to its co-holder node 3", ks);
+		p->nspare = 1;                         /* node 3's standby out of reach */
+		CHK(ks[0] && route_pick(p, "c", ks) == t2,
+			"AW4 with no other holder connected, the degraded one still takes it, not the forward");
+		p->nspare = 2;
+
+		/* failover: the standby the fleet does not find lossy first, the degraded one before a
+		 * member that does not serve */
+		t2->last_reply_ms = now;
+		t3->last_reply_ms = now - 1000;
+		o = pick_spare(p);
+		push_member(p, "state", "10.9.0.3", 7003, 3, "recovering");
+		t2->last_reply_ms = now - 1000;
+		t3->last_reply_ms = now;
+		i = pick_spare(p);
+		CHK(o == 1 && i == 0, "AW5 failover takes node 3's standby over degraded node 2's, though "
+			"node 2's answered last (%d), and node 2's over a node 3 not serving (%d)", o, i);
+		push_member(p, "state", "10.9.0.3", 7003, 3, "ready");
+
+		/* a re-dial: three members on local listeners, node 1 the dead one, node 2 degraded - the
+		 * first link the plaintext dial lands is adopted */
+		for (i = 0; i < 3; i++)
+			lfd[i] = listen_local(&lport[i]);
+		q->nmem = 3;
+		for (i = 0; i < 3; i++) {
+			snprintf(q->mem[i].addr, sizeof q->mem[i].addr, "127.0.0.1");
+			q->mem[i].port = lport[i];
+			q->mem[i].node = i + 1;
+			q->mem[i].ready = 1;
+		}
+		q->active_node = 1;
+		q->o_connect_ms = 300;
+		q->o_io_ms = 100;                      /* the landed link's worker look, unanswered */
+		push_member(q, "state", "127.0.0.1", lport[1], 2, "degraded");
+		CHK(lfd[0] >= 0 && lfd[1] >= 0 && lfd[2] >= 0 && redial_any(q, 0) == 0 &&
+			q->active_node == 3,
+			"AW6 a re-dial goes to node 3, not to degraded node 2 listed before it (node %d)",
+			q->active_node);
+
+		/* a spreading handle on a member that turns degraded moves off it, which stays ready */
+		r->want_spares = -1;
+		r->policy = PERFD_POLICY_ROUND_ROBIN;
+		r->nmem = 2;
+		for (i = 0; i < 2; i++) {
+			snprintf(r->mem[i].addr, sizeof r->mem[i].addr, "10.9.0.%d", i + 1);
+			r->mem[i].port = 7001 + i;
+			r->mem[i].node = i + 1;
+			r->mem[i].ready = 1;
+		}
+		r->active_node = 1;
+		push_member(r, "state", "10.9.0.1", 7001, 1, "degraded");
+		CHK(r->spread_due && r->spread_node == -1 && r->mem[0].ready && r->mem[0].degraded,
+			"AW7 a spreading handle whose member turns degraded is due to move off it, the "
+			"member still ready (due %d, ready %d)", r->spread_due, r->mem[0].ready);
+
+		/* the member list's word, and the conninfo look's */
+		members_tree(&w, 0, nodes, 3, "degraded");
+		perfd_free(r);
+		r = mk();
+		CHK(parse_members(r, w.b, w.n) == 3 && r->mem[1].ready &&
+			r->mem[1].degraded && !strcmp(perfd_member_state(r, 1, NULL, 0), "degraded") &&
+			state_usable("degraded", 8),
+			"AW8 a member listed \"degraded\", or a conninfo saying so, is ready (serving), and "
+			"degraded (%s)", perfd_member_state(r, 1, NULL, 0));
+		pc_tw_free(&w);
+
+		/* its ready push ends it */
+		push_member(p, "state", "10.9.0.2", 7002, 2, "ready");
+		t2->last_reply_ms = now;
+		t3->last_reply_ms = now - 1000;
+		CHK(!strcmp(was, "degraded") && !p->mem[1].degraded &&
+			!strcmp(perfd_member_state(p, 1, NULL, 0), "standby") &&
+			route_pick(p, "c", ks) == t2 && pick_spare(p) == 0,
+			"AW9 \"state ready\" clears degraded: standby again, its spread key and the failover "
+			"go to it first (%s)", perfd_member_state(p, 1, NULL, 0));
+		p->spare[0] = p->spare[1] = NULL;
+		p->nspare = 0;
+		perfd_free(t2);
+		perfd_free(t3);
+		perfd_free(p);
+		perfd_free(q);
+		perfd_free(r);
+		for (i = 0; i < 3; i++)
+			if (lfd[i] >= 0)
+				close(lfd[i]);
 	}
 
 	printf("perfdlinktest: %s\n", fails ? "FAILED" : "all passed");

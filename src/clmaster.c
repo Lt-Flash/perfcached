@@ -320,20 +320,59 @@ void handover_tick(long long now)
 			"standby (term %u)\n", id, C.map.term);
 }
 
+/* a handover taken while become_master() waited for its term on disk: kept until it takes, the
+ * map moves on, or the master's own give-up passes.  Dropping it left the promotion to the next
+ * M_HANDOVER - under S537's loss, often none arrived before the 20 s give-up (degradedtest,
+ * unicast: one heard, the master stayed) */
+static uint32_t taken_term;
+static pc_addr taken_from;
+static long long taken_until_ms;
+
+/* is this node the standby of the master's map at @term?  The broadcast map says so, or the
+ * sync this node acked does: the master hands over once that map is published, but a lossy
+ * master's broadcast of it can be lost while its sync got through (degradedtest, mcast: the
+ * standby held the map naming it and refused every M_HANDOVER on an older broadcast one) - unless
+ * a later broadcast at that term names another */
+static int told_standby(uint32_t term)
+{
+	if (C.map_valid && C.map.term == term && C.map.backup_id == C.node_id)
+		return 1;
+	return C.held_valid && C.held_term == term && C.held_map.backup_id == C.node_id &&
+		!(C.map_valid && C.map.term == term && C.map.seq > C.held_seq);
+}
+
+void handover_taken_tick(long long now)
+{
+	if (!taken_until_ms)
+		return;
+	if (now > taken_until_ms || C.role != PC_ROLE_MEMBER ||
+	    !addr_eq(&taken_from, &C.master_addr) || !told_standby(taken_term)) {
+		taken_until_ms = 0;
+		return;
+	}
+	become_master(0);
+	if (C.role == PC_ROLE_MASTER)
+		taken_until_ms = 0;
+}
+
 void handle_handover(const unsigned char *pt, size_t n,
 		const pc_addr *from)
 {
 	struct pc_rcur c;
+	uint32_t term;
 
 	if (n < M_HANDOVER_LEN || C.role != PC_ROLE_MEMBER ||
-	    !addr_eq(from, &C.master_addr) || !C.map_valid ||
-	    C.map.backup_id != C.node_id)
+	    !addr_eq(from, &C.master_addr))
 		return;
 	pc_rcur_init(&c, pt, n);
 	(void)pc_ru8(&c);
-	if (pc_ru32(&c) != C.map.term)
-		return;                        /* a replay from an older map */
+	term = pc_ru32(&c);
+	if (!told_standby(term))
+		return;                        /* not its standby, or a replay from an older map */
 	LM_NOTICE("cluster: node %d hands mastership to this node, its standby\n",
 		C.master_id);
-	become_master(0);
+	taken_term = term;
+	taken_from = *from;
+	taken_until_ms = cl_now_ms() + HANDOVER_GIVEUP_MS;
+	handover_taken_tick(cl_now_ms());
 }

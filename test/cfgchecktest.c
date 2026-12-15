@@ -56,6 +56,10 @@ static void base(void)
 	cfg.alerts.mem_crit = cfg.alerts.arena_crit = 75;
 	cfg.alerts.link_warn = 80;
 	cfg.alerts.link_crit = 95;
+	/* S537's pair thresholds, as config.c's defaults: the leave share must stay under the enter
+	 * share, and two zeros would fail that rule for every case below */
+	cfg.cl_deg_enter_pct = 10;
+	cfg.cl_deg_leave_pct = 2;
 	cfg.col[0].name = "c";
 	cfg.col[0].buckets_log2 = 16;
 	cfg.n_col = 1;

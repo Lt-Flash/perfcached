@@ -1,11 +1,14 @@
 /* netcutshim.c - an LD_PRELOAD shim cutting a node off from the peers PC_NETCUT_CTL names, both
- * ways, no root; PC_NETCUT_LOG's counts prove the cut fired.  Raw syscalls: no RTLD_NEXT. */
+ * ways, no root; PC_NETCUT_LOG's counts prove the cut fired.  Raw syscalls: no RTLD_NEXT.
+ * "loss <pct>" makes the cut a lossy link instead (S537): that share of the named peers' datagrams
+ * is dropped, each way, spread evenly; TCP passes. */
 #include <arpa/inet.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <netinet/in.h>
 #include <pthread.h>
 #include <stdio.h>
+#include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/socket.h>
@@ -19,7 +22,13 @@ static pthread_mutex_t mx = PTHREAD_MUTEX_INITIALIZER;
 static struct {
 	in_addr_t cut[MAXCUT];
 	int ncut, mcast, eperm, rst, tcp;
+	int loss;                      /* 1..100: drop that share of the cut datagrams, 0 = all */
 } cfg;
+/* the cut datagrams seen, in and out, per named peer (the group last): one count per link, so
+ * each pair loses the share asked - one count across all peers lined the drops up on whichever
+ * peer a node's fixed send order put at the drop slot (degradedtest's "1 in 50" lost 4 of one
+ * pair's 30 beats in unicast, over the 10% that enters DEGRADED) */
+static uint64_t loss_n[2][MAXCUT + 1];
 static long long last_ms = -1000;
 static unsigned long n_out, n_in, n_conn, n_rst;
 
@@ -82,6 +91,14 @@ static void refresh(void)
 
 		if (!strcmp(tok, "cut"))
 			continue;
+		if (!strcmp(tok, "loss")) {
+			char *v = strtok_r(NULL, " \t\r\n", &save);
+
+			cfg.loss = v ? atoi(v) : 0;
+			if (cfg.loss < 0 || cfg.loss > 100)
+				cfg.loss = 0;
+			continue;
+		}
 		if (!strcmp(tok, "mcast"))
 			cfg.mcast = 1;
 		else if (!strcmp(tok, "eperm"))
@@ -100,19 +117,33 @@ static void refresh(void)
 static int is_cut(const struct sockaddr *sa, int out, int *eperm, int dgram)
 {
 	const struct sockaddr_in *in = (const struct sockaddr_in *)sa;
-	int i, hit = 0;
+	int i, hit = 0, link = MAXCUT;
 
 	if (!sa || sa->sa_family != AF_INET)
 		return 0;
 	pthread_mutex_lock(&mx);
 	refresh();
 	for (i = 0; i < cfg.ncut; i++)
-		if (cfg.cut[i] == in->sin_addr.s_addr)
+		if (cfg.cut[i] == in->sin_addr.s_addr) {
 			hit = 1;
+			link = i;
+		}
 	if (out && cfg.mcast && IN_MULTICAST(ntohl(in->sin_addr.s_addr)))
 		hit = 1;
 	if (dgram && cfg.tcp)
 		hit = 0;
+	/* a lossy link: datagrams only, the share asked dropped evenly each way and on each link
+	 * (3 of every 10 at 30, 1 of every 50 at 2) - spread, not random, so a run never meets a
+	 * burst it did not ask for (a silence S536 would read as a dead peer) */
+	if (hit && cfg.loss) {
+		if (!dgram)
+			hit = 0;
+		else {
+			uint64_t c = loss_n[out != 0][link]++;
+
+			hit = (c + 1) * (uint64_t)cfg.loss / 100 > c * (uint64_t)cfg.loss / 100;
+		}
+	}
 	if (eperm)
 		*eperm = cfg.eperm;
 	pthread_mutex_unlock(&mx);
@@ -226,11 +257,16 @@ int connect(int fd, const struct sockaddr *to, socklen_t tolen)
 {
 	struct sockaddr_in *in = (struct sockaddr_in *)to;
 	socklen_t tl = sizeof(int);
-	int type = 0;
+	int type = 0, lossy;
 
+	pthread_mutex_lock(&mx);
+	refresh();
+	lossy = cfg.loss;
+	pthread_mutex_unlock(&mx);
 	/* a UDP connect to the group (the advertise-address probe) is
-	 * not a peer connection: only unicast is refused here */
-	if (to && to->sa_family == AF_INET &&
+	 * not a peer connection: only unicast is refused here; a lossy
+	 * link loses datagrams and refuses no connection */
+	if (to && to->sa_family == AF_INET && !lossy &&
 	    !IN_MULTICAST(ntohl(in->sin_addr.s_addr)) &&
 	    syscall(SYS_getsockopt, fd, SOL_SOCKET, SO_TYPE, &type, &tl) == 0 &&
 	    is_cut(to, 0, NULL, type == SOCK_DGRAM)) {

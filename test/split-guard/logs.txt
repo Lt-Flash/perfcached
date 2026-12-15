@@ -146,6 +146,7 @@
 1	cluster: REFUSING node %d (%s) - it speaks wire epochs %d..%d and the fleet is committed to %d; upgrade it\n
 1	cluster: REFUSING peer %s - its interchange config differs from ours.  It runs mode=%s eager=%d (digest %016llx); we run mode=%s eager=%d placement=%s (digest %016llx).  A cluster is ONE mode over ONE collection set with ONE placement function - members that disagree would lose data silently, so this peer is not joined.  Fix [cluster] mode/collections to match, upgrade the peer if its build places keys differently, or run it on its own multicast group.%s%s\n
 1	cluster: REFUSING peer %s - our full interchange config: mode=%s eager=%d wal=%s replicas=%d placement=%s collections=%s.%s\n
+1	cluster: THIS node is DEGRADED - a majority of its peers lose its packets (reported by %d member(s), worst %d%%); look at its NIC, cable and switch port\n
 1	cluster: UDP to and from %s:%d works again - frames to it go by UDP, the TCP lane is the fallback again\n
 1	cluster: [cluster] cluster_id pins %s but this node's state directory holds cluster %s - it belongs to another cluster.  Refusing to start: delete %s/
 1	cluster: a SECOND cluster is on this network - %s:%d belongs to cluster %s, this node to %s.  Nothing is exchanged with it and the two never merge; if one fleet was meant, a node has another cluster's id in its state directory (or its pin differs)\n
@@ -231,6 +232,7 @@
 1	cluster: no completion queue for worker %d (out of memory?) - its pulls and forwards are answered only by their deadline, counted in pend_cq_dropped\n
 1	cluster: no diff for node %d (%s) - it does not answer digests; it keeps what it recovered\n
 1	cluster: no diff for node %d (%s) - sweep_digests = no; it keeps what it recovered\n
+1	cluster: no healthy standby - every candidate is DEGRADED; node %d, the least lossy, stays the standby\n
 1	cluster: no memory for %d apply rings - applying on the receiver\n
 1	cluster: no node salt could be kept in %s - the identity is not derived this start\n
 1	cluster: no peer served a bootstrap in %d rounds - reporting ready and relying on the push backfill (the keyspace arrives over the next sweeps)\n
@@ -238,7 +240,13 @@
 1	cluster: no ready peer to pull a bootstrap from - reporting ready and relying on the push backfill\n
 1	cluster: no state directory - the cluster id is not persisted, so a restart joins or founds as if new\n
 1	cluster: node %d %s - forgot %lu remembered holder(s): the next read of each asks every member\n
+1	cluster: node %d (%s) answers again after %lld ms\n
+1	cluster: node %d (%s) is DEGRADED - a majority of the fleet loses its packets (reported by %d member(s), worst %d%%)\n
+1	cluster: node %d (%s) is DEGRADED from this node - %d%% of its beats lost, %d%% of the answers late or lost; requests do not wait for it\n
 1	cluster: node %d (%s) is ONLINE - all %d pair(s) with it held both ways, %lld ms%s\n
+1	cluster: node %d (%s) is no longer DEGRADED by the fleet's reports\n
+1	cluster: node %d (%s) is no longer DEGRADED from this node - under %d%% lost for %d s\n
+1	cluster: node %d (%s) is not answering (%s) - requests no longer go to it or wait for it\n
 1	cluster: node %d (%s) left CONNECTING without an ONLINE, now %s - its link check ends%s\n
 1	cluster: node %d (%s) said goodbye - its id is reserved for it for %lld s\n
 1	cluster: node %d (%s) was dropped (refused) - its id is reserved for it for %lld s\n
@@ -368,6 +376,9 @@
 1	cluster: the spread holder set changed - re-placing the keys whose holders moved\n
 1	cluster: the standby (node %d) has not acknowledged a control-state sync in %d ms - passing it over for %d s\n
 1	cluster: the stored identity %s does not match the one derived from this platform - a clone, or a moved image.  Taking the derived one\n
+1	cluster: this master is DEGRADED (its peers lose its packets) but no healthy member can take over - it stays master\n
+1	cluster: this master is DEGRADED for %lld s (a majority of its peers lose its packets) - handing mastership to node %d, a healthy member\n
+1	cluster: this node is no longer DEGRADED\n
 1	cluster: this node's own loop ran %lld ms late - holding purges and elections for %lld ms while its peers' beats catch up\n
 1	cluster: wire epoch %d -> %d committed by node %d\n
 1	cluster: wire epoch %d -> %d committed here (node %d), every live member speaks it; the keepalive carries it\n
@@ -471,6 +482,7 @@
 1	collections file: '%s' breaks the collection-name rule (%s) - kept as it is; rename it\n
 1	collections: %d created at runtime and carried across the restart from %s\n
 1	config: apply_stall_ms = %d - use 0 (off) or 1000 and up\n
+1	config: peer_suspect_ms = %d - use 0 (off) or 1500 and up: a heartbeat comes once a second\n
 1	configuration is invalid - not starting\n
 1	could not start the %s thread: %s - refusing to start\n
 1	eager sweep: %u of %u oversized copy(ies) unconfirmed - the next sweep offers them again\n

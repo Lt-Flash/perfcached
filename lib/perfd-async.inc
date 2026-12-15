@@ -560,11 +560,23 @@ int perfd_submit(perfd_t *p, const char *method, const char *params_json,
 	return rc;
 }
 
+/* S536: a key only marked members can answer (see unav_refused) is refused at the submit, nothing
+ * queued and no callback; the pushes that end a mark are the caller's to read (perfd_read_ready) */
+static int unav_submit_refused(perfd_t *p, const char *col, const char *key)
+{
+	const struct pd_member *m;
+	int node;
+
+	if (!unav_any(p) || unav_holder(p, col, key, &node) != -2 || !(m = member_of(p, node)))
+		return 0;
+	return unav_fail(p, p, m);
+}
+
 int perfd_submit_kv(perfd_t *p, int verb, const char *col, const char *key,
 		const void *val, size_t vlen, long long by, long long ttl,
 		perfd_reply_cb cb, void *ctx)
 {
-	if (submit_ok(p) != 0)
+	if (submit_ok(p) != 0 || unav_submit_refused(p, col, key) != 0)
 		return -1;
 	if (enqueue_bin(p, verb, col, key, val, vlen, by, ttl) != 0)
 		return -1;
@@ -694,6 +706,9 @@ static int perfd_read_ready_in(perfd_t *p)
 			call_fail_all(p, p->err);
 			return -1;
 		}
+		/* S536: a reply naming a silent owner marks it on this handle, as on a blocking one */
+		if (!result && server_kind(ebuf) == PERFD_E_UNAVAILABLE)
+			unav_mark(p, unav_node(ebuf));
 		/* call_fire owns and frees its reply; result points into rbuf */
 		if (result && !(result = dup_reply(p, result, rlen))) {
 			p->poisoned = 1;       /* this reply is lost to its callback */

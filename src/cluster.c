@@ -151,6 +151,7 @@ _Static_assert(CLMEMB_MALIVE_BUF <= sizeof ((struct clwire *)0)->malive,
 #include "clbulkio.h"
 #include "clalive.h"
 #include "clpeerg.h"
+#include "cldegr.h"                  /* S537 */
 #include "clbye.h"
 #include "cljoin.h"
 #include "clmaster.h"
@@ -646,10 +647,6 @@ long long pc_cluster_now_ms(void)
 /* ---- the peer thread ---------------------------------------------------- */
 
 
-/* the pending table's timeouts, every PEND_SWEEP_MS while a request waits (the loop's poll is
- * capped to it), so a pull gives up close to pull_timeout_ms; skipped while nothing waits */
-#define PEND_SWEEP_MS 25
-
 
 /* ---- automatic membership: the peer thread ONLY ------------------------- */
 
@@ -673,7 +670,6 @@ const unsigned char pd_noident[16];
 /* ---- the cluster map (control plane, additive) --------------------------
  * The master builds and broadcasts it; every other node adopts it if the epoch is newer. */
 
-static int pick_backup(void);
 static void clsync_send(const struct pc_clmap *m);
 
 /* master only: two maps at one epoch is the ambiguity the term exists to remove */
@@ -750,34 +746,6 @@ static int clmap_build(struct pc_clmap *m)
 
 /* the standby: preferred first, then the highest (ip,port) - whom the election promotes. Keyed
  * on liveness, not state: a node still recovering its keyspace can hold the small control state */
-static int pick_backup(void)
-{
-	long long now = now_ms();
-	const pc_addr *best_addr = NULL;
-	unsigned int i;
-	int best = 0, best_pref = -1;
-
-	if (C.role != PC_ROLE_MASTER)
-		return 0;
-	for (i = 0; i < (unsigned int)C.pt.n_peers; i++) {
-		struct peer *p = &C.pt.peers[i];
-		int id = __atomic_load_n(&p->node, __ATOMIC_ACQUIRE);
-		int pref = id == __atomic_load_n(&prefer_id, __ATOMIC_RELAXED);
-
-		if (!id || id == C.node_id || !clpeers_usable(p, now) ||
-		    p->nstate == PC_NST_STALLED)   /* the election skips it too */
-			continue;
-		if (id == C.passed_over_id && now < C.passed_over_until_ms)
-			continue;          /* it let a stage time out */
-		if (pref > best_pref || (pref == best_pref &&
-		        (!best || addr_cmp(&p->addr, best_addr) > 0))) {
-			best_pref = pref;
-			best = id;
-			best_addr = &p->addr;
-		}
-	}
-	return best;
-}
 
 void clmap_recheck_usable(void)
 {
@@ -902,7 +870,7 @@ void clmap_stage(void)
 	if (C.sync.state != PC_CLSYNC_IDLE)
 		return;                    /* one in flight already */
 	/* pick FIRST, so the change waits on the ack of the standby this map names */
-	C.backup_id = pick_backup();
+	C.backup_id = cldeg_pick_backup();
 	pc_clsync_set_backup(&C.sync, C.backup_id != 0);
 	if (pc_clsync_stage(&C.sync, &seq) != 0)
 		return;
@@ -1579,7 +1547,7 @@ void pc_cluster_thread(volatile int *stop)
 		int prc;
 
 		prog(PC_PROG_LOOP);
-		cladmit_link_tick(now);        /* every 500 ms while a link check runs */
+		loop_tick(now);                /* link checks; a new state told at once */
 		if (now - last_hb >= 1000) {
 			static int tick;
 
@@ -1596,6 +1564,7 @@ void pc_cluster_thread(volatile int *stop)
 					kill(getpid(), SIGTERM);
 				}
 			}
+			cldeg_tick(now);               /* S537: loss, pair states, the verdict */
 			membership_tick();
 			forget_tick();
 			self_state_tick();

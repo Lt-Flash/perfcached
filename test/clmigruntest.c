@@ -1,11 +1,12 @@
-/* clmigruntest.c - the migration's walk (clmigrun.c) with nothing gathered for the pump: the
- * coldest-first age threshold, the shard cursor per peer slot, the repair copy's filters, the
- * bulk offer, and what "clean" says. */
+/* clmigruntest.c - the migration's walk (clmigrun.c): the coldest-first age threshold, the shard
+ * cursor per peer slot, the repair copy's filters, the bulk offer, what "clean" says, and what
+ * the pump's ack window still does while a target never acks. */
 #include <arpa/inet.h>
 #include <stdarg.h>
 #include <stdlib.h>
 #include <stdio.h>
 #include <string.h>
+#include <unistd.h>
 #include "compat/compat.h"
 #include "compat/dprint.h"
 #include "core/pcache_htable.h"
@@ -33,15 +34,18 @@ static struct rec recs[8];
 static int nrecs, walks_from, walks_plain, removes, offers, accept_offer, offer_kind;
 static unsigned int cursor_in, cursor_out, offer_recs;
 static long long now = 7000000;
+static int clock_step, drains, expires;
 static char hts[3];
 static char big[PC_MAX_FWD_VAL + 100];
 static char walked[64];
 
-long long cl_now_ms(void) { return now; }
+/* the pump's section lets the clock run: each read moves it on, so the window's deadline comes */
+long long cl_now_ms(void) { return now += clock_step; }
 unsigned int compat_ticks(void) { return 10000; }
 void compat_log(int level, const char *tag, const char *fmt, ...) { (void)level; (void)tag; (void)fmt; }
 void beat_pump(void) {}
-int drain_dgrams(void) { return 0; }
+int drain_dgrams(void) { drains++; return 0; }
+void expire_pending(void) { expires++; }
 int drain_lane(void) { return 0; }
 int clane_rx_fd(void) { return -1; }
 int addr_eq(const pc_addr *a, const pc_addr *b) { return !memcmp(a, b, sizeof *a); }
@@ -259,6 +263,41 @@ int main(void)
 	run_migration(to, 1000, 2, 0, NULL, &clean, NULL, 0);
 	CHK(walks_plain == 0 && clean == 0, "a walk that could not run: not clean");
 	self_walk_nomem_until = 0;
+
+	printf("--- F: the ack window while the target never acks\n");
+	{
+		/* the cluster socket quiet, a peer's beat waiting on the multicast socket */
+		int qp[2], mp[2];
+
+		if (pipe(qp) != 0 || pipe(mp) != 0 || write(mp[1], "b", 1) != 1) {
+			CHK(0, "pipes for the sockets");
+			return 1;
+		}
+		C.fd = qp[0];
+		C.mfd = mp[0];
+		set(0, "a", 10, 500, 0, 0);
+		nrecs = 1;
+		reset();
+		drains = expires = 0;
+		{
+			unsigned long long lost0 = C.px.migrate_lost;
+			long long t0 = now;
+
+			clock_step = 50;
+			run_migration(to, 1000000, 2, 0, NULL, &clean, NULL, 0);
+			clock_step = 0;
+			CHK(C.px.migrate_lost == lost0 + 1 && clean == 0 && now - t0 >= 3000,
+				"one record never acked: lost after its re-sends, not clean");
+		}
+		/* a repair window to a frozen node holds the peer thread 5 s: unread, the beats left
+		 * every other holder suspect, and a pull parked meanwhile waited the whole window */
+		CHK(drains > 0, "the multicast socket is read inside the window: the peers' beats "
+			"(%d drains)", drains);
+		CHK(expires > 0, "the pending table's timeouts run inside the window: a pull parked "
+			"meanwhile gives up at its own deadline (%d sweeps)", expires);
+		close(qp[0]); close(qp[1]); close(mp[0]); close(mp[1]);
+		C.fd = C.mfd = -1;
+	}
 
 	printf("clmigruntest: %s\n", fails ? "FAILED" : "all passed");
 	return fails != 0;

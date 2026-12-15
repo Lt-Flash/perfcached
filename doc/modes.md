@@ -450,6 +450,46 @@ With that settled, the choice is about memory, spread and throughput:
 - **`proxy` for the largest keyspace per byte**, when a hop on every
   miss is acceptable.
 
+## A node that does not answer
+
+**A read a node does not answer (0.7.5.8).**  A node serves nothing until it is `ready`:
+while it starts, recovers or proves its links no request goes to it, and none waits for it.
+A read that another node must answer and does not, in time or because it is already known
+silent, is never answered "cluster busy":
+
+- **`eager`, `store`**: a miss - every other node said no or was not asked - and one that is
+  never cached, so the key reads back once that node answers;
+- **`shard`, `proxy`**: the owner, or the holder the locator names, is the only node that can
+  hold the key, so the read fails with "owner unavailable (node N)" - RESP `-CLUSTERDOWN Hash
+  slot not served (owner node N unavailable)` - at once once the node is known silent;
+- **`spread`**: the next of the key's holders is asked; only when none of them answers does
+  the read fail as above.
+
+An `MGET` reads each of its keys the same way: under `eager` and `store` such a key is nil
+beside the others' values; under `shard`, `proxy` and `spread` it fails the whole `MGET` with
+the error above ("Reading many keys at once" below).
+
+A write forwarded to an owner known silent fails the same way, at once and without being sent.
+A conditional write whose probe could not ask every node that may hold the key (`SET NX`, an
+`INCR` of a key not held here, `IFEQ`/`IFNE`) is still refused as retryable: writing on a false
+"absent" would fork the key.  [cluster.md](cluster.md), "A node serves nothing until it is
+ready", says when a node counts as silent and how it is seen.
+
+**A node that loses packets (0.7.5.8).**  A peer whose heartbeats or answers this node loses
+over `degraded_enter_pct` (10%) of the last 30 s is degraded from here and is still asked - only
+the wait changes:
+
+- **`eager`, `store`**: a miss does not wait for it - the healthy nodes decide it, its "yes" is
+  taken if it comes first, and a miss it did not confirm is never cached;
+- **`shard`, `proxy`**: it is the only node that can serve its keys, so it is asked with the
+  shorter `degraded_timeout_ms` (a quarter of `pull_timeout_ms` by default): a lost answer fails
+  fast as "owner unavailable (node N)";
+- **`spread`**: a read prefers the key's healthy holders, and asks the degraded one, with the
+  shorter wait, only when no healthy holder is left.
+
+No key moves on loss alone.  [cluster.md](cluster.md), "A lossy link makes a peer degraded", has
+the measurement, the fleet's verdict and what it does to roles and clients.
+
 ## Reading many keys at once
 
 **Reading many keys at once (0.7.2).**  An `MGET` (or the native `mget`)
@@ -460,13 +500,23 @@ and, where the collection says `pull = 1`, the best holder in `spread`,
 everyone in `store`, and in `eager` only while the node has not settled.
 All of them at once, so the read waits about one `pull_timeout_ms`,
 not one per key.  Before 0.7.2 a key on another node read as a miss.
-- A key whose node does not answer in time is not reported as a miss.
-  The native `mget` gives it `"found": false, "unanswered": true`;
-  RESP has no way to say that per key, so an `MGET` with any such key
-  answers `-TRYAGAIN mget: N key(s) not answered` instead of values,
-  and the client asks again.  In libperfd, `perfd_mget` fails
-  (`PERFD_E_REFUSED`) and `perfd_mget_ex` gives each key its own
-  status: found, absent or unanswered.
+- A key no `ready` node answered (0.7.5.8) is read as a `GET` of it is (see "A node that does
+  not answer" above), by mode:
+  - **`eager`, `store`**: a miss - nil in the `MGET`'s array, `"found": false` in the native
+    `mget` - beside the values of every other key.  It is never cached, so the next `MGET`
+    reads the key once its node answers.
+  - **`shard`, `proxy`, `spread`**: only the silent node can hold the key (under `spread`, when
+    every one of its holders was silent; one holder saying "absent" is a miss), so the WHOLE
+    `MGET` fails with the single key's error, naming that node: `-CLUSTERDOWN Hash slot not
+    served (owner node N unavailable)` on RESP, `owner unavailable (node N)` natively,
+    `PERFD_E_UNAVAILABLE` in libperfd (which marks node N as a `GET` would).  There are no
+    values beside it: the reply has no way to fail one key.
+
+  A node already known not to answer (its heartbeats stopped, or it left a request unanswered)
+  is not asked, so its keys are nil, or the mget fails, at once rather than after the wait.
+  Before 0.7.5.8 such a key failed any mget whole: `-TRYAGAIN mget: N key(s) not answered`,
+  the native `"unanswered": true`, `PERFD_E_REFUSED` (`perfd_mget_ex`: `PERFD_MGET_UNANSWERED`).
+  That answer is left for a key whose owner's fetch from its upstream (`[upstream]`) failed.
 - An mget that would wait on more than 1,000 keys from other nodes is
   refused (`mget needs more than 1000 remote lookups - split it`), and
   so is one that would leave less than a quarter of `max_pending` free
@@ -479,6 +529,7 @@ not one per key.  Before 0.7.2 a key on another node read as a miss.
   one connection therefore goes one at a time; a client that routes,
   or uses several connections, keeps them concurrent.
 - `stats.cluster` counts `mget_fanout` (mgets that asked other nodes),
-  `mget_unanswered` (of those, the ones with a key not answered) and
+  `mget_unanswered` (of those, the ones with a key no `ready` node answered - a nil left
+  unconfirmed, a silent owner, a lost upstream fetch) and
   `mget_refused`; `/metrics` has the same three as
   `perfcached_cluster_mget_*_total`.

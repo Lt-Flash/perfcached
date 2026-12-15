@@ -1133,7 +1133,7 @@ waitfor 5 '[ "$(ust invalidations)" != "'"$i0"'" ]'
 sleep 0.5
 [ "$(wt 'w["echo_refetches"]')" = 0 ] && [ "$(has_rec e:4)" = 0 ] && [ "$(ust fetches)" = "$f4" ] && [ "$(resp GET e:4)" = "'v4'" ] && [ "$(ust fetches)" = $((f4 + 1)) ] &&
 	ok "19. (d) upstream_echo_ms = 0: the echo dropped e:4 and the read fetched it (fetches $f4 -> $((f4 + 1)))" ||
-	bad "19. (d) echo_refetches $(wt 'w["echo_refetches"]'), record $(has_rec e:4), fetches $f4 -> $(ust fetches), GET $(resp GET e:4)"
+	bad "19. (d) echo_refetches $(wt 'w["echo_refetches"]'), record $(has_rec e:4), fetches $f4 -> $(ust fetches), GET $(resp GET e:4), invalidations $i0 -> $(ust invalidations)"
 stop
 unfake
 

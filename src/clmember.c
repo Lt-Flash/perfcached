@@ -41,6 +41,7 @@
 #include "clpeerg.h"
 #include "clrecwalk.h"
 #include "clsweep.h"
+#include "cldegr.h"                  /* S537 */
 #include "clmember.h"
 
 #define fnv1a64 clinit_fnv1a64
@@ -173,8 +174,17 @@ void handle_alive(const unsigned char *pt, size_t n,
 			 * only the other holder: forget them when it turns READY */
 			if (ns == PC_NST_READY && p->nstate != PC_NST_READY)
 				holders_forget(a.node, "is ready");
+			/* its own word that it serves, or a new state: the green light that
+			 * ends the mark an unanswered request left (S536) */
+			if (ns == PC_NST_READY || ns != p->nstate)
+				clpeers_mark_clear(p);
+			/* it stopped serving (draining, healing, failed ...): nothing waits for it */
+			if (clpeers_state_serves(p->nstate) && !clpeers_state_serves(ns))
+				clpend_node_gone(cl_pend(), p->node, cl_now_ms());
 			p->nstate = ns;
 		}
+		/* S537: its beat counted by number, its loss list kept */
+		cldeg_heard(p, &a, cl_now_ms());
 		/* an older build never sets the bit - reads as not */
 		p->reconciling = rx_hdr &&
 			(CLWIRE_HDR_FLAGS(rx_hdr) & CLWIRE_F_RECONCILING) != 0;
@@ -560,6 +570,9 @@ void membership_tick(void)
 	case PC_ROLE_MEMBER:
 		send_alive();
 		boot_tick(now);
+		handover_taken_tick(now);
+		if (C.role != PC_ROLE_MEMBER)
+			break;                 /* it took the handover: a master from the next tick */
 		if (now - C.master_seen_ms < MASTER_DEAD_MS)
 			mprobe_first_ms = 0;          /* heard again */
 		/* never admitted, so no candidate: an admitted member elects the next master, which

@@ -492,6 +492,42 @@ static const struct acat {
 	  "config - and make the configs agree: a collection created or dropped on one side "
 	  "only, or a mode, eager or WAL setting that differs.  A restart of the side holding "
 	  "a stale collection clears it.", NULL },
+	{ "cluster.peer_silent", "a READY peer answers no request", NULL,
+	  "Serves on.  The peer says it is READY on its heartbeat but leaves every pull and "
+	  "forward unanswered.  Each unanswered request marks it for peer_unavailable_ms: "
+	  "eager and store reads do not wait for it (a miss nobody caches), shard, proxy and "
+	  "spread reads and writes of its keys fail at once with \"owner unavailable\".",
+	  "Look at that node: its log, its /stats (stalled, the receive plane's rx_drops and "
+	  "rx_queue), and the network between it and this node - its heartbeats arrive, so a "
+	  "firewall that passes them and not the larger request datagrams, or a saturated "
+	  "cluster thread, are the usual causes.  /stats cluster.peers[].pull_unanswered "
+	  "counts what it left unanswered.", NULL },
+	{ "cluster.peer_degraded", "a member loses packets - DEGRADED", NULL,
+	  "Serves on.  A majority of the fleet loses a share of what this member sends (over "
+	  "degraded_enter_pct of its heartbeats or answers in 30 s): eager and store reads do not "
+	  "wait for it, shard, proxy and spread reads of its keys get degraded_timeout_ms, clients "
+	  "are told \"state degraded\" and prefer other members.  A degraded standby is replaced; a "
+	  "degraded master hands over to a healthy member after 60 s.  No key moves.",
+	  "The alert names who sees whom lose what.  Every peer seeing one node lossy is that node's "
+	  "NIC, cable or switch port; look at its interface counters (ethtool -S, ip -s link) and "
+	  "the switch port.  Draining it (fleet drain) is the operator's call.", NULL },
+	{ "cluster.path_lossy", "one path between two members loses packets", NULL,
+	  "Serves on.  The two members named lose a share of each other's packets while both are "
+	  "clean to the rest: no node is degraded, each of the two stops waiting for the other on "
+	  "eager and store misses.",
+	  "Look at the path between the two hosts - a bond member, a switch uplink, a firewall "
+	  "rule, an MTU mismatch on one route.", NULL },
+	{ "cluster.network_lossy", "the network loses packets everywhere", NULL,
+	  "Serves on.  A majority of the members report loss to the others: the network, not a "
+	  "node, is lossy.  No node is degraded and no role moves (a handover over a lossy "
+	  "network would be the storm to avoid).",
+	  "Look at what the members share: the switch, the hypervisor's virtual network, a "
+	  "saturated uplink (host.link), a cloud network's throttling.", NULL },
+	{ "cluster.no_healthy_standby", "every standby candidate is DEGRADED", NULL,
+	  "Serves on.  The master keeps the least lossy member as its standby; a failover now "
+	  "promotes a member whose packets are being lost.",
+	  "Fix the lossy members (cluster.peer_degraded names them), or add a healthy member.",
+	  NULL },
 	{ "fleet.majority", "fleet below majority", NULL,
 	  "Without a majority the fleet elects no master and changes no map "
 	  "until members return.",
@@ -1580,6 +1616,31 @@ static void check_node(void)
 				(unsigned long long)cs.admission_stuck, w);
 			cond("cluster.admission_stuck", cs.admission_stuck > 0,
 				PC_AL_WARNING, 0, S(30), t);
+		}
+		/* S536: a peer that says READY and answers no pull or forward - its requests skip it
+		 * (eager, store) or fail fast (shard, proxy, spread) while its mark lasts */
+		{
+			int sn[8], ns = pc_cluster_peers_silent(sn, 8, 0), j;
+			size_t o = (size_t)snprintf(t, sizeof t, "%d READY peer(s) leave every "
+				"pull and forward unanswered:", ns);
+
+			for (j = 0; j < ns && o < sizeof t; j++)
+				o += (size_t)snprintf(t + o, sizeof t - o, " node %d", sn[j]);
+			cond("cluster.peer_silent", ns > 0, PC_AL_WARNING, S(30), S(10), t);
+		}
+		/* S537: a lossy link - one node's end (peer_degraded), one path (path_lossy), or the
+		 * whole network (network_lossy); and a master with no healthy standby left */
+		{
+			int on;
+
+			on = pc_cluster_degraded_alert(PC_DEG_AL_PEER, t, sizeof t);
+			cond("cluster.peer_degraded", on, PC_AL_WARNING, 0, S(30), t);
+			on = pc_cluster_degraded_alert(PC_DEG_AL_PATH, t, sizeof t);
+			cond("cluster.path_lossy", on, PC_AL_WARNING, S(10), S(30), t);
+			on = pc_cluster_degraded_alert(PC_DEG_AL_NETWORK, t, sizeof t);
+			cond("cluster.network_lossy", on, PC_AL_WARNING, S(10), S(30), t);
+			on = pc_cluster_degraded_alert(PC_DEG_AL_STANDBY, t, sizeof t);
+			cond("cluster.no_healthy_standby", on, PC_AL_WARNING, S(10), S(30), t);
 		}
 		{
 			struct pc_refused_peer rv[PC_REFUSED_MAX];

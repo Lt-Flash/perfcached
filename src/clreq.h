@@ -28,6 +28,13 @@ void post_done_ex(int worker, uint32_t req, int kind, int found,
 		unsigned long long ver, int timedout);
 void post_done(int worker, uint32_t req, int found,
 		unsigned int ttl_left, const unsigned char *val, int vlen);
+/* S536: a completion whose answer is not the fleet's - node @node did not answer, or was not
+ * asked for its mark (unconfirmed set; @timedout as the case was) */
+void post_done_unconfirmed(int worker, uint32_t req, int kind, int node,
+		int jop, int timedout);
+/* S537: node @node answered a request in time - its answer share counts it (0 = unknown).  The
+ * unanswered ones are counted by the deadline sweep.  Peer thread */
+void cl_answer_heard(int node);
 /* the only release of a parked slot; the clpend lock must be held */
 void pend_release(struct pending *p);
 /* the calling thread's: a parked slot, 0 and cl_fail set when none */

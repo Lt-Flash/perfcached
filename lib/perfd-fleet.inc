@@ -74,6 +74,12 @@ static int state_word(const struct pc_tv *v, int map, char *s, size_t cap)
 	return (int)v->n[k].len;
 }
 
+/* "degraded" (S537): the fleet's verdict finds the member's link lossy - it is READY and serves */
+static int state_degraded(const char *s, int sl)
+{
+	return sl == 8 && !memcmp(s, "degraded", 8);
+}
+
 /* parse a members reply tree into p->mem[] */
 static int parse_members(perfd_t *p, const unsigned char *tree, size_t tn)
 {
@@ -82,8 +88,8 @@ static int parse_members(perfd_t *p, const unsigned char *tree, size_t tn)
 	/* this handle's own dial history of each member, by node id: a re-learn that reorders the
 	 * list must not hand one member another's backoff */
 	struct {
-		int node, backoff_ms;
-		long long retry_ms;
+		int node, backoff_ms, degraded;
+		long long retry_ms, unav_until_ms;
 		char why[sizeof p->mem[0].why];
 	} kept[PERFD_MAX_MEMBERS];
 	int nkept = p->nmem;
@@ -92,6 +98,10 @@ static int parse_members(perfd_t *p, const unsigned char *tree, size_t tn)
 		kept[k].node = p->mem[k].node;
 		kept[k].backoff_ms = p->mem[k].backoff_ms;
 		kept[k].retry_ms = p->mem[k].retry_ms;
+		/* a member list says what the fleet believes, not that a silent node answers again */
+		kept[k].unav_until_ms = p->mem[k].unav_until_ms;
+		/* and a degraded verdict pushed ends with the push that clears it (S537) */
+		kept[k].degraded = p->mem[k].degraded;
 		memcpy(kept[k].why, p->mem[k].why, sizeof kept[k].why);
 	}
 	memset(&v, 0, sizeof v);
@@ -119,7 +129,7 @@ static int parse_members(perfd_t *p, const unsigned char *tree, size_t tn)
 	for (i = 0, m = tm + 1; i < cnt && n < PERFD_MAX_MEMBERS; i++, m = v.n[m].next) {
 		long long port, node, mb;
 		char state[16];
-		int sl, al;
+		int sl, al, silent;
 
 		if (v.n[m].type != 'm')
 			continue;
@@ -140,23 +150,34 @@ static int parse_members(perfd_t *p, const unsigned char *tree, size_t tn)
 			? (int)mb : 0;
 		p->mem[n].total_mb = pc_tv_get_int(&v, m, "total_mb", &mb) == 0
 			? (int)mb : 0;
-		/* "ready" | "recovering" | "starting" | "draining"; DRAINING is usable: being
-		 * emptied, not doubted, it still answers for what it holds */
+		/* "ready" | "recovering" | "starting" | "draining"; only READY is usable (S536): a
+		 * draining member is stopping, its keys handed over or held by the others */
 		sl = state_word(&v, m, state, sizeof state - 1);
 		p->mem[n].ready = state_usable(state, sl);
+		/* "unavailable": a serving member the fleet finds silent (S536) - in the map, and marked
+		 * below until a push says it serves */
+		silent = sl == 11 && !memcmp(state, "unavailable", 11);
+		if (silent)
+			p->mem[n].ready = 1;
 		p->mem[n].draining = sl == 8 && !memcmp(state, "draining", 8);
+		p->mem[n].degraded = state_degraded(state, sl);
 		p->mem[n].down = 0;
 		p->mem[n].returning = 0;
 		p->mem[n].why[0] = 0;
 		p->mem[n].retry_ms = 0;
 		p->mem[n].backoff_ms = 0;
+		p->mem[n].unav_until_ms = 0;
 		for (k = 0; k < nkept; k++)
 			if (kept[k].node == p->mem[n].node) {
 				p->mem[n].backoff_ms = kept[k].backoff_ms;
 				p->mem[n].retry_ms = kept[k].retry_ms;
+				p->mem[n].unav_until_ms = kept[k].unav_until_ms;
+				p->mem[n].degraded |= kept[k].degraded && p->mem[n].ready;
 				memcpy(p->mem[n].why, kept[k].why, sizeof p->mem[n].why);
 				break;
 			}
+		if (silent && !p->is_child && p->unav_ms)
+			p->mem[n].unav_until_ms = UNAV_PUSHED;
 		if (!p->mem[n].port)
 			continue;      /* a node that cannot be dialled */
 		n++;
@@ -177,10 +198,13 @@ static int parse_members(perfd_t *p, const unsigned char *tree, size_t tn)
 			/* `spread` routes too, its holders the ranking's top K (shard is K = 1); a
 			 * library not knowing a mode leaves routing off */
 			int tmd = pc_tv_get(&v, tr, "mode");
-			int mode_ok = pc_tv_streq(&v, tmd, "shard") ||
-				pc_tv_streq(&v, tmd, "spread") ||
-				pc_tv_streq(&v, tmd, "store");
+			int strict = pc_tv_streq(&v, tmd, "shard") ||
+				pc_tv_streq(&v, tmd, "spread");
+			int mode_ok = strict || pc_tv_streq(&v, tmd, "store");
 			int tmap;
+
+			/* store routes a key to one node as its writer, but any node can answer it */
+			p->route_strict = strict;
 
 			p->route_k = pc_tv_get_int(&v, tr, "replicas", &k) == 0
 				? (int)k : 0;
@@ -204,6 +228,11 @@ static int parse_members(perfd_t *p, const unsigned char *tree, size_t tn)
 	}
 	pc_tv_free(&v);
 	p->nmem = n;
+	/* the latest mark among the members kept: one that left took its own with it */
+	p->unav_max = 0;
+	for (k = 0; k < n; k++)
+		if (p->mem[k].unav_until_ms > p->unav_max)
+			p->unav_max = p->mem[k].unav_until_ms;
 	fleet_seen(p);
 	return n;
 }
@@ -232,9 +261,10 @@ static unsigned int pd_rand(perfd_t *p)
 	return x;
 }
 
-/* the @n-th ranked member for @key (0 = the owner), or -1; selection rather than a sort, as n is at
- * most the small copy factor */
-static int route_rank_nth(perfd_t *p, const char *col, const char *key, int n)
+/* the @n-th ranked member for @key (0 = the owner) among those @ok takes, or -1; selection rather
+ * than a sort, as n is at most the small copy factor */
+static int route_rank_by(perfd_t *p, const char *col, const char *key, int n,
+		int (*ok)(const struct pd_member *))
 {
 	unsigned long long kh, best = 0;
 	unsigned short nport;
@@ -255,7 +285,7 @@ static int route_rank_nth(perfd_t *p, const char *col, const char *key, int n)
 			unsigned long long h;
 			struct in_addr ia;
 
-			if (taken[i] || !pd_usable(&p->mem[i]))
+			if (taken[i] || !ok(&p->mem[i]))
 				continue;
 			if (!inet_aton(p->mem[i].addr, &ia))
 				continue;
@@ -270,6 +300,140 @@ static int route_rank_nth(perfd_t *p, const char *col, const char *key, int n)
 		taken[pick] = 1;
 	}
 	return pick;
+}
+
+/* the members this handle can send to: ranked as the routing has always ranked them */
+static int route_rank_nth(perfd_t *p, const char *col, const char *key, int n)
+{
+	return route_rank_by(p, col, key, n, pd_usable);
+}
+
+/* ---- S536: a member marked silent.  A node that left a call unanswered - the daemon says "owner
+ * unavailable (node N)", or this handle's link to N died under a call that then failed - is not
+ * asked again for DEF_UNAV_MS: its keys fail at once, nothing sent.  The fleet's word that N
+ * serves (a state push, a joined) or a dial that reaches it ends the mark sooner. */
+
+static int unav_live(const struct pd_member *m)
+{
+	return m->unav_until_ms && now_ms_lib() < m->unav_until_ms;
+}
+
+/* a live mark is not lengthened: it ends DEF_UNAV_MS after the first silence, and the next
+ * silence after that marks again */
+static void unav_mark(perfd_t *p, int node)
+{
+	struct pd_member *m;
+
+	if (p->is_child || !p->unav_ms || node <= 0 || !(m = member_of(p, node)) || unav_live(m))
+		return;
+	m->unav_until_ms = now_ms_lib() + p->unav_ms;
+	if (m->unav_until_ms > p->unav_max)
+		p->unav_max = m->unav_until_ms;
+}
+
+/* the fleet says the node is silent (S536 rule 7): marked until its next serving state or joined,
+ * not for a fixed time - the daemon tells the end of a silence as it told its start */
+static void unav_hold(perfd_t *p, struct pd_member *m)
+{
+	if (p->is_child || !p->unav_ms || !m)
+		return;
+	m->unav_until_ms = UNAV_PUSHED;
+	p->unav_max = UNAV_PUSHED;
+}
+
+/* the mark ends; the handle's latest end is found again, so that with none left a call looks no
+ * further than unav_max */
+static void unav_clear(perfd_t *p, struct pd_member *m)
+{
+	int i;
+
+	if (!m || !m->unav_until_ms)
+		return;
+	m->unav_until_ms = 0;
+	p->unav_max = 0;
+	for (i = 0; i < p->nmem; i++)
+		if (p->mem[i].unav_until_ms > p->unav_max)
+			p->unav_max = p->mem[i].unav_until_ms;
+}
+
+/* the node an "owner unavailable (node N)" names, or 0 */
+static int unav_node(const char *msg)
+{
+	const char *s = msg ? strstr(msg, UNAV_WORDS) : NULL;
+	char *end;
+	long n;
+
+	if (!s)
+		return 0;
+	s += sizeof UNAV_WORDS - 1;
+	n = strtol(s, &end, 10);
+	return end != s && *end == ')' && n > 0 && n < 1000000 ? (int)n : 0;
+}
+
+/* any mark still live on this handle?  The calls' cheap first look: no clock read while none was
+ * ever set, and none after the last has run out */
+static int unav_any(perfd_t *p)
+{
+	if (!p->unav_max)
+		return 0;
+	if (now_ms_lib() < p->unav_max)
+		return 1;
+	p->unav_max = 0;
+	return 0;
+}
+
+/* a member that the fleet says serves: a key's holders by the map, whatever this handle's own
+ * dials found - the daemon still sends a down member's keys to it */
+static int pd_serving(const struct pd_member *m)
+{
+	return m->ready;
+}
+
+/* where @key may go among its holders by the map (the top route_k ready members): the best one not
+ * marked, its index - one the fleet does not find lossy before one it does (S537); -1 when the
+ * handle does not route the key; -2 when every holder is marked and only they can answer it (shard,
+ * spread), *@node then the first of them.  Store passes a marked holder over too, as any node can
+ * answer there */
+static int unav_holder(perfd_t *p, const char *col, const char *key, int *node)
+{
+	int r, ix, first = -1, lossy = -1;
+
+	*node = 0;
+	if (!p->route_ok || !col || !key)
+		return -1;
+	for (r = 0; r < p->route_k; r++) {
+		ix = route_rank_by(p, col, key, r, pd_serving);
+		if (ix < 0)
+			break;
+		if (!unav_live(&p->mem[ix])) {
+			if (!p->mem[ix].degraded)
+				return ix;
+			if (lossy < 0)
+				lossy = ix;
+			continue;
+		}
+		if (first < 0)
+			first = ix;
+	}
+	if (lossy >= 0)
+		return lossy;
+	if (first < 0)
+		return -1;
+	*node = p->mem[first].node;
+	return p->route_strict ? -2 : -1;
+}
+
+/* a call refused on @m's mark, in the daemon's words, so a caller reads one error either way; on
+ * @p, or perfd_error(NULL) for the async pool's get */
+static int unav_fail(perfd_t *p, perfd_t *counted, const struct pd_member *m)
+{
+	counted->unav_fast++;
+	if (m->unav_until_ms == UNAV_PUSHED)
+		return errk(p, PERFD_E_UNAVAILABLE, UNAV_WORDS "%d) - the fleet says it does not answer, "
+			"so this handle sends it nothing until the fleet says it serves", m->node);
+	return errk(p, PERFD_E_UNAVAILABLE, UNAV_WORDS "%d) - it left a call unanswered, so this "
+		"handle sends it nothing for %lld ms more, or until the fleet says it serves",
+		m->node, m->unav_until_ms - now_ms_lib());
 }
 
 /* the member that should hold @key, or -1 when routing does not apply */
@@ -433,6 +597,7 @@ static void hint_after(perfd_t *p, perfd_t *u, int verb, const char *col,
 static perfd_t *route_pick(perfd_t *p, const char *col, const char *key)
 {
 	int owner, i, r;
+	perfd_t *lossy = NULL, *c;
 
 	if (p->is_child)
 		return p;
@@ -441,7 +606,14 @@ static perfd_t *route_pick(perfd_t *p, const char *col, const char *key)
 	if (p->route_hints && p->hints && col && key) {
 		unsigned long long h = hint_hash(col, key);
 		int hn = hint_lookup(p, h);
+		const struct pd_member *hm = hn ? member_of(p, hn) : NULL;
 
+		/* a holder that is not ready, or is marked silent, is not sent to on a hint (S536):
+		 * the default way, where the daemon answers for it */
+		if (hn && (!hm || !pd_usable(hm) || unav_live(hm))) {
+			hint_drop(p, h);
+			hn = 0;
+		}
 		if (hn) {
 			p->hinted = hn;
 			if (hn == p->active_node)
@@ -456,17 +628,28 @@ static perfd_t *route_pick(perfd_t *p, const char *col, const char *key)
 		}
 	}
 	/* under spread any of the K holders can answer: the best-ranked one already connected
-	 * (shard is K = 1); a second-ranked holder beats forwarding via a node holding nothing */
+	 * (shard is K = 1); a second-ranked holder beats forwarding via a node holding nothing.
+	 * One the fleet finds lossy (S537) is taken only when no other holder is connected: it
+	 * still serves, and under shard it is the only one that can */
 	for (r = 0; r < p->route_k; r++) {
 		owner = route_rank_nth(p, col, key, r);
 		if (owner < 0)
 			break;
+		if (unav_live(&p->mem[owner]))
+			continue;              /* known silent: another holder, or the forward */
+		c = NULL;
 		if (p->mem[owner].node == p->active_node)
-			return p;              /* we ARE a holder */
-		for (i = 0; i < p->nspare; i++)
+			c = p;                 /* we ARE a holder */
+		for (i = 0; !c && i < p->nspare; i++)
 			if (p->spare[i]->active_node == p->mem[owner].node)
-				return p->spare[i];
+				c = p->spare[i];
+		if (c && !p->mem[owner].degraded)
+			return c;
+		if (c && !lossy)
+			lossy = c;
 	}
+	if (lossy)
+		return lossy;
 	/* only a call whose owner was known and not connected paid a forward: a handle that does not
 	 * route, and a keyless call, have no owner to miss */
 	if (r > 0)
@@ -607,6 +790,9 @@ static void member_back(perfd_t *p, struct pd_member *m)
 	m->returning = 0;
 	m->why[0] = 0;
 	m->backoff_ms = 0;
+	/* it answers: no longer known silent - unless the fleet said so, whose word ends it */
+	if (m->unav_until_ms != UNAV_PUSHED)
+		unav_clear(p, m);
 }
 
 /* the handshake is done: a plain blocking link from here on.  Its look at where
@@ -723,26 +909,31 @@ static void dials_run(perfd_t *p, int wait_ms)
  * (spreads with no coordination); @arm: one added gets its share of traffic, not the one left */
 static void warm_spares(perfd_t *p, int arm)
 {
-	int want = p->want_spares, i, tries;
+	int want = p->want_spares, i, tries, pass;
 
 	if (p->is_child || want == 0 || p->nmem < 2)
 		return;
 	if (want < 0 || want > PERFD_MAX_SPARES)
 		want = p->nmem - 1 > PERFD_MAX_SPARES ? PERFD_MAX_SPARES
 			: p->nmem - 1;
-	for (tries = 0; p->nspare + p->ndial < want && tries < p->nmem * 2; tries++) {
-		int idx = (int)((p->rr + (unsigned int)tries) % (unsigned int)p->nmem);
-		struct pd_member *m = &p->mem[idx];
-		int dup = dialling(p, m->node);
+	/* members the fleet finds lossy (S537) after the others: still standbys, for the keys only
+	 * they hold, but the last to take a capped place */
+	for (pass = 0; pass < 2; pass++) {
+		for (tries = 0; p->nspare + p->ndial < want && tries < p->nmem * 2; tries++) {
+			int idx = (int)((p->rr + (unsigned int)tries) % (unsigned int)p->nmem);
+			struct pd_member *m = &p->mem[idx];
+			int dup = dialling(p, m->node);
 
-		if (m->node == p->active_node || !pd_usable(m))
-			continue;
-		for (i = 0; i < p->nspare; i++)
-			if (p->spare[i]->active_node == m->node)
-				dup = 1;
-		if (dup)
-			continue;
-		dial_start(p, m, arm && m->node != p->spread_left);
+			if (m->node == p->active_node || !pd_usable(m) ||
+			        (pass ? !m->degraded : m->degraded))
+				continue;
+			for (i = 0; i < p->nspare; i++)
+				if (p->spare[i]->active_node == m->node)
+					dup = 1;
+			if (dup)
+				continue;
+			dial_start(p, m, arm && m->node != p->spread_left);
+		}
 	}
 }
 
@@ -817,12 +1008,14 @@ static int pick_spare(perfd_t *p)
 	int i, best = -1, pass;
 	long long bt = -1;
 
-	/* a member the fleet says is serving first; any link beats none */
-	for (pass = 0; pass < 2 && best < 0; pass++)
+	/* a member the fleet says is serving and does not find lossy first (S537), then one it
+	 * finds lossy; any link beats none */
+	for (pass = 0; pass < 3 && best < 0; pass++)
 		for (i = 0; i < p->nspare; i++) {
 			const struct pd_member *m = member_of(p, p->spare[i]->active_node);
 
-			if (!pass && m && !pd_usable(m))
+			if (pass < 2 && m && (!pd_usable(m) || unav_live(m) ||
+			        (!pass && m->degraded)))
 				continue;
 			if (p->spare[i]->last_reply_ms > bt) {
 				bt = p->spare[i]->last_reply_ms;
@@ -861,8 +1054,9 @@ static void member_down(perfd_t *p, int node, const char *prefix,
 	fleet_seen(p);
 }
 
-/* a FRESH dial to any learned member, the ones not down first and the dead one last, bounded by
- * REDIAL_CONNECT_MS, adopting the first handshake that completes: 0 = usable again */
+/* a FRESH dial to any learned member, the ones not down first - of those one the fleet does not
+ * find lossy (S537) before one it does - and the dead one last, bounded by REDIAL_CONNECT_MS,
+ * adopting the first handshake that completes: 0 = usable again */
 
 static int redial_any(perfd_t *p, long long until)
 {
@@ -870,14 +1064,16 @@ static int redial_any(perfd_t *p, long long until)
 
 	if (p->is_child || !p->nmem)
 		return -1;
-	for (pass = 0; pass < 2; pass++)
+	for (pass = 0; pass < 3; pass++)
 		for (i = 0; i < p->nmem; i++) {
 			struct pd_member *m = &p->mem[i];
 			perfd_t *c;
 			int cms = p->o_connect_ms > 0 && p->o_connect_ms < REDIAL_CONNECT_MS
 				? p->o_connect_ms : REDIAL_CONNECT_MS;
 
-			if ((pass == 0) != (!m->down && m->node != dead))
+			/* a member known silent (S536) is dialled last, as a down one */
+			if (pass != (m->down || unav_live(m) || m->node == dead ? 2
+			        : m->degraded ? 1 : 0))
 				continue;
 			if (until) {                   /* 0 = no total bound (perfd_redial) */
 				long long left = until - now_ms_lib();

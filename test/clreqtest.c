@@ -5,12 +5,14 @@
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
+#include <arpa/inet.h>
 #include "compat/dprint.h"
 #include "daemon.h"
 #include "cluster.h"
 #include "clfwd.h"
 #include "clloc.h"
 #include "clpend.h"
+#include "clpeers.h"
 #include "clretain.h"
 #include "clstate.h"
 #include "clreq.h"
@@ -24,6 +26,11 @@ struct cl_state cl_C;
 static long long now = 5000000;
 
 long long cl_now_ms(void) { return now; }
+/* clpeerg.c's lookup, over the table this test fills */
+struct peer *peer_by_node(int node)
+{
+	return clpeers_by_id_live(&C.pt, node, now);
+}
 int pc_worker_id(void) { return 2; }
 
 int clock_gettime(clockid_t clk, struct timespec *ts)
@@ -126,6 +133,72 @@ int main(void)
 		d[0].ttl_left == 30 && d[0].vlen == 3 && !memcmp(d[0].val, "val", 3) && !d[0].timedout,
 		"F: post_done: a found pull, its value and TTL, to worker 2");
 	free(d[0].val);
+
+	/* ---- G: S536 - the sweep marks each node a request was sent to and never heard from */
+	memset(&C.pt, 0, sizeof C.pt);
+	C.pt.n_peers = 2;
+	for (i = 0; i < 2; i++) {
+		C.pt.peers[i].addr.in4.sin_family = AF_INET;
+		C.pt.peers[i].addr.in4.sin_addr.s_addr = htonl(0x0a000001u + (unsigned)i);
+		C.pt.peers[i].node = 7 + i;
+		C.pt.peers[i].last_seen_ms = C.pt.peers[i].alive_ms = now;
+		C.pt.peers[i].nstate = PC_NST_READY;
+	}
+	{
+		uint64_t ask[CLPEND_NODE_WORDS];
+		struct clpend_ans_out a;
+		unsigned long long pu;
+		long long until, ufor;
+		const char *why;
+
+		memset(ask, 0, sizeof ask);
+		ask[0] = 1ull << 7 | 1ull << 8;
+		req = pend_alloc(PC_DONE_PULL, 2, 0, &p);
+		clpend_asked(&C.pd, p, req, ask, 0);
+		(void)clpend_answer(&C.pd, req, 0, 8, 0, 0, 0, &a);
+		pc_cluster_set_peer_unavailable_ms(2000);
+		now += 600;
+		C.pt.peers[0].last_seen_ms = C.pt.peers[0].alive_ms = now;
+		C.pt.peers[1].last_seen_ms = C.pt.peers[1].alive_ms = now;
+		expire_pending();
+		n = pc_cluster_drain(2, d, 80);
+		CHK(n == 1 && d[0].timedout && d[0].unavail_node == 7 && C.st.pull_unanswered == 1,
+			"G: node 7 never answered: the timeout names it, counted once");
+		CHK(clpeers_marked(&C.pt.peers[0], now) && !clpeers_askable(&C.pt.peers[0], now) &&
+			clpeers_askable(&C.pt.peers[1], now) && C.pt.peers[0].pull_unanswered == 1,
+			"G: node 7 marked (not asked), node 8 that said no is not");
+		CHK(!clpeers_marked(&C.pt.peers[0], now + 2000), "G: the mark lasts peer_unavailable_ms");
+		pc_cluster_peer_silence(7, &pu, &until, &ufor, &why);
+		CHK(pu == 1 && until == now + 2000 && ufor > 0 && !strcmp(why, "unanswered"),
+			"G: /stats - 1 unanswered, marked until wall %lld, why %s", until, why);
+		pc_cluster_peer_silence(8, &pu, &until, &ufor, &why);
+		CHK(pu == 0 && until == 0 && ufor == 0 && !*why, "G: node 8: nothing");
+		now += 2600;            /* node 8's heartbeats stopped 2.6 s ago: rule 7 */
+		C.pt.peers[0].alive_ms = C.pt.peers[0].last_seen_ms = now;
+		pc_cluster_peer_silence(8, &pu, &until, &ufor, &why);
+		CHK(clpeers_suspect(&C.pt.peers[1], now) && !clpeers_askable(&C.pt.peers[1], now) &&
+			clpeers_live(&C.pt.peers[1], now) && ufor > 0 && !strcmp(why, "silent"),
+			"G: no heartbeat for 2.6 s - not asked (silent) though still live for placement");
+		pc_cluster_set_peer_suspect_ms(0);
+		CHK(clpeers_askable(&C.pt.peers[1], now), "G: peer_suspect_ms 0 - off");
+		pc_cluster_set_peer_suspect_ms(2500);
+		pc_cluster_set_peer_unavailable_ms(0);
+		req = pend_alloc(PC_DONE_PULL, 1, 0, &p);
+		memset(ask, 0, sizeof ask);
+		ask[0] = 1ull << 7;
+		clpend_asked(&C.pd, p, req, ask, 0);
+		now += 600;
+		C.pt.peers[0].alive_ms = C.pt.peers[0].last_seen_ms = now;
+		expire_pending();
+		(void)pc_cluster_drain(2, d, 80);
+		CHK(C.st.pull_unanswered == 2 && !clpeers_marked(&C.pt.peers[0], now),
+			"G: peer_unavailable_ms 0 - counted, not marked");
+		pc_cluster_set_peer_unavailable_ms(2000);
+	}
+	post_done_unconfirmed(2, 4321, PC_DONE_PULL, 9, 0, 0);
+	n = pc_cluster_drain(2, d, 80);
+	CHK(n == 1 && d[0].req == 4321 && d[0].unconfirmed && d[0].unavail_node == 9 && !d[0].found &&
+		!d[0].timedout, "G: post_done_unconfirmed - a miss nobody may cache, node 9 named");
 
 	printf("clreqtest: %s\n", fails ? "FAILED" : "passed");
 	return fails ? 1 : 0;

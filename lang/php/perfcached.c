@@ -63,7 +63,7 @@ static zend_long pc_seq;
 static pc_conn *pc_cur;                /* the call in progress: blocking, one thread */
 
 static zend_class_entry *pc_ce, *pc_ex, *pc_ex_transport, *pc_ex_auth,
-	*pc_ex_refused, *pc_ex_server, *pc_ex_arg;
+	*pc_ex_refused, *pc_ex_server, *pc_ex_arg, *pc_ex_unavailable;
 static zend_object_handlers pc_handlers;
 static char pc_buf[PC_READ_BUF];
 
@@ -142,6 +142,11 @@ static void pc_throw_kind(int kind, const char *msg)
 	case PERFD_E_REFUSED:   ce = pc_ex_refused; break;
 	case PERFD_E_SERVER:    ce = pc_ex_server; break;
 	case PERFD_E_ARG:       ce = pc_ex_arg; break;
+#ifdef PERFD_HAS_E_UNAVAILABLE
+	/* the key's only holder(s) did not answer: a refusal, but asking again at once is refused
+	 * again - nobody else holds it (S536) */
+	case PERFD_E_UNAVAILABLE: ce = pc_ex_unavailable; break;
+#endif
 	default:                ce = pc_ex; break;
 	}
 	zend_throw_exception(ce, msg && *msg ? msg : "perfcached: unknown error", kind);
@@ -1927,6 +1932,8 @@ PHP_MINIT_FUNCTION(perfcached)
 	pc_ex_refused = pc_register_ex("PerfcachedRefusedException", pc_ex);
 	pc_ex_server = pc_register_ex("PerfcachedServerException", pc_ex);
 	pc_ex_arg = pc_register_ex("PerfcachedArgumentException", pc_ex);
+	/* registered whatever libperfd it was built with, so a catch of it is never a missing class */
+	pc_ex_unavailable = pc_register_ex("PerfcachedUnavailableException", pc_ex_refused);
 
 	INIT_CLASS_ENTRY(ce, "Perfcached", pc_methods);
 	pc_ce = zend_register_internal_class(&ce);

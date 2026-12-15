@@ -475,6 +475,16 @@ const char pc_status_page[] =
 	/* a member card's build tag: its own /stats for this node, the dashboard's fleet list for the rest
 	 * (the membership wire carries version and rev only) */
 	"function ntag(d){if(d.self)return SELFTAG;for(var i=0;FLM&&i<FLM.length;i++)if(FLM[i].node===d.node)return FLM[i].build_tag||null;return null;}\n"
+	/* S536: a member requests do not go to - its heartbeats stopped or it left one unanswered: under
+	 * the tool, how many of its peers mark it (the tool's /fleet), else this node's own view */
+	"function unav(d){for(var i=0;FLM&&i<FLM.length;i++)if(FLM[i].node===d.node&&FLM[i].marked_by>0)return {by:FLM[i].marked_by,ms:FLM[i].marked_ms||0,peers:true};\n"
+	"return d.unavailable_ms>0?{by:1,ms:d.unavailable_ms,peers:false}:null;}\n"
+	/* S537: a member the fleet's verdict finds DEGRADED - a majority loses its packets: under the
+	 * tool, the worst figures its peers' /stats give (the tool's /fleet), else this node's view */
+	"function dgr(d){var f=null;for(var i=0;FLM&&i<FLM.length;i++)if(FLM[i].node===d.node&&FLM[i].degraded_by>0)f=FLM[i];\n"
+	"if(f)return {b:f.beats_lost_pct>0?f.beats_lost_pct:0,a:f.answers_lost_pct>0?f.answers_lost_pct:0};\n"
+	"if(!d.degraded&&d.state!==\"degraded\")return null;\n"
+	"return {b:d.beats_lost_pct>=0?d.beats_lost_pct:(d.loss_reported_pct>0?d.loss_reported_pct:0),a:d.answers_lost_pct>0?d.answers_lost_pct:0};}\n"
 	/* the plane's order is decided once and kept until the SET of cells or the plane's width
 	 * changes, so a card crossing a height step does not move.  Pure, for the page rig. */
 	"var PORD=null,PW=-1;\n"
@@ -765,6 +775,8 @@ const char pc_status_page[] =
 	 * progress, or one that stopped half way: amber, the versions named */
 	"var vs={},vn=0,vk;for(i=0;m&&i<m.length;i++){var d=m[i];if(d.state!==\"gone\"&&d.version){if(!vs[d.version]){vs[d.version]=0;vn++;}vs[d.version]++;}}\n"
 	"if(vn>1){if(!w)w=\"amber\";var vl=[];for(vk in vs)vl.push(vk+\" x\"+vs[vk]);bad.push(\"mixed versions: \"+vl.sort().join(\", \"));}\n"
+	/* a member not answering - the cluster.peer_silent kind of trouble - amber, named */
+	"for(i=0;m&&i<m.length;i++){var d=m[i];if(!d.self&&d.state!==\"gone\"&&unav(d)){if(!w)w=\"amber\";bad.push(\"node \"+d.node+\" not answering\");}}\n"
 	"for(i=0;m&&i<m.length;i++){var d=m[i],v=sev(d.state,d.gone_reason||\"\");if(d.self||!v)continue;\n"
 	"if(v===\"red\")w=\"red\";else if(!w)w=\"amber\";\n"
 	"bad.push(\"node \"+d.node+\" \"+(d.state===\"gone\"?\"silent\":d.state));}\n"
@@ -815,6 +827,10 @@ const char pc_status_page[] =
 	 * the pass ends - not a node to restart a peer beside */
 	"rcn=!nw&&!attn&&st!==\"gone\"&&st!==\"failed\"&&d.reconciling,\n"
 	"old=st!==\"gone\"&&d.version&&vmax!==null&&vcmp(d.version,vmax)<0,\n"
+	/* not answering (S536): amber, apart from recovering or connecting - it says READY */
+	"una=st!==\"gone\"&&!d.self?unav(d):null,\n"
+	/* degraded (S537): amber, its loss named */
+	"dgx=st!==\"gone\"?dgr(d):null,\n"
 	/* a setting the fleet must agree on held differently blinks amber too */
 	"cdf=st!==\"gone\"&&d.config_differs&&d.config_differs.length>0,\n"
 	/* its link at host.link's levels - amber at warning, red at critical */
@@ -823,7 +839,7 @@ const char pc_status_page[] =
 	"hp=(d.total_mb?Math.round(100*d.free_mb/d.total_mb):null),\n"
 	"tk=hp===null?\"\":(hp<15?\"crit\":hp<35?\"low\":\"\"),\n"
 	"u=TOOL?\"?node=\"+Number(d.node):\"http://\"+esc(d.addr)+\":\"+esc(d.http||HP)+\"/\";\n"
-	"o+=(d.self?\"<div\":'<a href=\"'+u+'\"')+' class=\"node '+esc(st)+attn+(nw?\" nowit\":lka===\"critical\"||FLSB[d.node]?\" linkcrit\":rcn||((old||cdf||lka||FLSW[d.node])&&!attn)?\" attn\":\"\")+(d.self?\" self\":\"\")+\n"
+	"o+=(d.self?\"<div\":'<a href=\"'+u+'\"')+' class=\"node '+esc(st)+attn+(nw?\" nowit\":lka===\"critical\"||FLSB[d.node]?\" linkcrit\":rcn||una||dgx||((old||cdf||lka||FLSW[d.node])&&!attn)?\" attn\":\"\")+(d.self?\" self\":\"\")+\n"
 	"'\" title=\"node '+esc(d.node)+\" — \"+esc(d.addr)+\":\"+esc(d.port)+\" — \"+esc(st)+'\">'+\n"
 	"'<div class=top><span class=id>'+esc(d.node)+'</span><span class=chips>'+\n"
 	"'<span class=\"st '+(st===\"ready\"?\"ready\":st===\"failed\"?\"failed\":st===\"gone\"?(gr===\"silent\"?\"lost\":\"goner\"):\"attn\")+'\">'+(st===\"gone\"?(gr===\"silent\"?\"silent\":gr===\"forgotten\"?\"dropped\":\"left\"):esc(st))+\n"
@@ -841,6 +857,9 @@ const char pc_status_page[] =
 	"(st===\"gone\"?'<div class=why>'+(gr===\"silent\"?'went silent'+(d.gone_silent_s>0?' for '+dur(d.gone_silent_s):'')+' and was purged - it did not say goodbye':gr===\"forgotten\"?'was dropped - refused by this fleet':gr===\"goodbye\"?'said goodbye':'left')+' - its id is held for '+(d.held_s>0?dur(d.held_s):'a while')+' more, so nothing else can be this node</div>':st!==\"ready\"&&d.reason?'<div class=why>'+esc(d.reason)+'</div>':\"\")+\n"
 	/* why it blinks - or, with a witness, that it is reconciling */
 	"(nw?'<div class=why>reconcile has no witness \\u2014 restart this node</div>':st!==\"gone\"&&d.reconciling?'<div class=why>reconciling after its restart'+(d.self&&RCL?' \\u2014 '+esc(RCL):'')+'</div>':\"\")+\n"
+	/* not answering: who marks it, and for how long */
+	"(dgx?'<div class=why style=\"color:var(--warn)\" title=\"a majority of the fleet loses its packets: reads do not wait for it, clients prefer other members, no key moves\">degraded - '+esc(dgx.b)+'% beats lost, '+esc(dgx.a)+'% answers late</div>':\"\")+\n"
+	"(una?'<div class=why style=\"color:var(--warn)\" title=\"requests do not go to it or wait for it: its heartbeats stopped, or it left a request unanswered\">not answering - marked by '+(una.peers?una.by+(una.by>1?' peers':' peer'):'this node')+', '+dur(Math.max(1,Math.round(una.ms/1000)))+'</div>':\"\")+\n"
 	/* a setting the fleet must agree on that it holds differently */
 	"(d.config_differs&&d.config_differs.length?'<div class=why style=\"color:var(--warn)\">settings differ from this node: '+esc(d.config_differs.join(\", \"))+'</div>':\"\")+\n"
 	/* an older build than the fleet's newest - the roll has not reached it */
@@ -1377,12 +1396,12 @@ const char pc_status_page[] =
 	"function dfull(n){var d=FLD&&Object.prototype.hasOwnProperty.call(FLD,n)?FLD[n]:null;return d&&d.estimate!=null&&d.members===d.of?d:null;}\n"
 	"function drawFleetTab(ms,dist){var w=document.getElementById(\"fleetwrap\"),t=document.getElementById(\"fleettab\"),cps=om(),fe=0,fc=0,fhc=false,mark='',seen=om();\n"
 	"FLM=ms;FLD=dist||null;\n"
-	"var h='<thead><tr><th>node</th><th>member</th><th>version</th><th>install</th><th>staged</th><th class=n title=\"the entries this member holds, over all its collections - records and read-through copies\">entries</th><th class=n title=\"the read-through copies of Redis values this member holds, counted in its entries\">of them Redis copies</th></tr></thead><tbody>';\n"
+	"var h='<thead><tr><th>node</th><th>member</th><th>version</th><th>install</th><th>staged</th><th title=\"whether requests go to it: yes, recovering or connecting (not READY yet: nothing is sent to it), unavailable (READY, but its peers mark it - heartbeats stopped or a request unanswered)\">serving</th><th class=n title=\"the entries this member holds, over all its collections - records and read-through copies\">entries</th><th class=n title=\"the read-through copies of Redis values this member holds, counted in its entries\">of them Redis copies</th></tr></thead><tbody>';\n"
 	"ms.slice().sort(function(a,b){return a.node-b.node;}).forEach(function(m){var e=0,cp=0,hc=false;(m.collections||[]).forEach(function(c){seen[c.name]=1;e+=c.entries>0?c.entries:0;if(c.copies!==undefined){hc=true;cp+=c.copies;cps[c.name]=(cps[c.name]||0)+c.copies;}});fc+=cp;fhc=fhc||hc;\n"
-	"h+='<tr><td>'+esc(m.node)+'</td><td><span class=nm>'+esc(m.addr)+':'+esc(m.port)+'</span>'+(m.state!=='connected'?' <span style=\"color:var(--bad)\">'+esc(m.state)+'</span>':'')+'</td><td>'+esc(vtag(m.version,m.build_tag)||'?')+(m.rev?' <span class=sm>'+esc(m.rev)+'</span>':'')+'</td><td>'+esc(m.install_mode||'?')+'</td><td>'+esc(m.staged||'-')+'</td><td class=n>'+nf(e)+'</td><td class=n>'+(hc?nf(cp):'\\u2014')+'</td></tr>';});\n"
+	"h+='<tr><td>'+esc(m.node)+'</td><td><span class=nm>'+esc(m.addr)+':'+esc(m.port)+'</span>'+(m.state!=='connected'?' <span style=\"color:var(--bad)\">'+esc(m.state)+'</span>':'')+'</td><td>'+esc(vtag(m.version,m.build_tag)||'?')+(m.rev?' <span class=sm>'+esc(m.rev)+'</span>':'')+'</td><td>'+esc(m.install_mode||'?')+'</td><td>'+esc(m.staged||'-')+'</td><td>'+(m.serving?(m.serving==='yes'?'yes':'<span style=\"color:var(--warn)\">'+esc(m.serving)+(m.marked_by>0?' ('+esc(m.marked_by)+')':'')+'</span>'):'\\u2014')+'</td><td class=n>'+nf(e)+'</td><td class=n>'+(hc?nf(cp):'\\u2014')+'</td></tr>';});\n"
 	"Object.keys(seen).forEach(function(n){var d=dfull(n);\n"
 	"if(COLB[n]==='at_least'&&d){fe+=d.estimate;if(mark!=='\\u2265 ')mark='\\u2248 ';}else{fe+=COLF[n]||0;if(COLB[n]==='at_least')mark='\\u2265 ';}});\n"
-	"h+='<tr class=tot><td></td><td><span class=nm>fleet</span></td><td colspan=3 class=sm>'+ms.length+' members</td><td class=n title=\"each collection by its mode\\'s rule, as the collections table counts it\"><b>'+mark+nf(Math.round(fe))+'</b></td><td class=n><b>'+(fhc?nf(fc):'\\u2014')+'</b></td></tr>';\n"
+	"h+='<tr class=tot><td></td><td><span class=nm>fleet</span></td><td colspan=4 class=sm>'+ms.length+' members</td><td class=n title=\"each collection by its mode\\'s rule, as the collections table counts it\"><b>'+mark+nf(Math.round(fe))+'</b></td><td class=n><b>'+(fhc?nf(fc):'\\u2014')+'</b></td></tr>';\n"
 	"FLCOPIES={n:ms.length,c:cps};t.innerHTML=h+'</tbody>';w.hidden=false;fleetSplit(ms);if(MEM)drawFleet(MEM);}\n"
 	/* the members' own views compared - over HTTP, so a fleet on unicast or in a cloud is judged
 	 * as one on multicast: two masters, members following different ones, a refused master */

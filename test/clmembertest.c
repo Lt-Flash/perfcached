@@ -40,6 +40,17 @@
 #include "clrecwalk.h"
 #include "clsweep.h"
 #include "clmember.h"
+#include "cldegr.h"
+
+/* S537: the loss counting is cldegr's (cllosstest); here only that the ALIVE reaches it */
+static int deg_heard;
+void cldeg_heard(struct peer *p, const struct clmemb_alive *a, long long now)
+{
+	(void)p;
+	(void)a;
+	(void)now;
+	deg_heard++;
+}
 
 static int fails;
 #define CHK(c, ...) do { if (c) printf("  ok   " __VA_ARGS__); \
@@ -75,6 +86,16 @@ static long long back_was;
 static char client_ev[16];
 
 long long cl_now_ms(void) { return now; }
+/* S536: who stopped serving, as clpend_node_gone was told */
+static int gone_node, gone_calls;
+struct clpend *cl_pend(void) { return NULL; }
+int clpend_node_gone(struct clpend *pd, int node, long long at)
+{
+	(void)pd; (void)at;
+	gone_node = node;
+	gone_calls++;
+	return 0;
+}
 void compat_log(int level, const char *tag, const char *fmt, ...) { (void)level; (void)tag; (void)fmt; }
 int pc_logrl_ok(int reason, const pc_addr *src) { (void)reason; (void)src; return 0; }
 int addr_eq(const pc_addr *a, const pc_addr *b) { return !memcmp(a, b, sizeof *a); }
@@ -223,6 +244,7 @@ struct peer *peer_by_node(int node) { return clpeers_by_id_live(&C.pt, node, now
 void col_sync_peer(struct peer *p) { (void)p; col_syncs++; }
 void clmap_tick(long long t) { (void)t; }
 void handover_tick(long long t) { (void)t; }
+void handover_taken_tick(long long t) { (void)t; }
 int clmap_membership_moved(void) { return 0; }
 void clmap_stage(void) { stages++; }
 void clmap_recheck_usable(void) {}
@@ -378,6 +400,8 @@ int main(void)
 	next_a.cfg_digest = 0x55;
 	handle_alive(frame, sizeof frame, &from3);
 	CHK(C.cfg_refused == 2 && publishes == 2, "a node that declared no collections enforces nothing");
+	CHK(deg_heard == 3, "S537: each ALIVE taken (3) reaches the loss count, none refused does (%d)",
+		deg_heard);
 
 	world(PC_ROLE_MEMBER, 1);
 	next_a.node = 3;
@@ -452,14 +476,19 @@ int main(void)
 
 	next_a.nstate = PC_NST_RECOVERING;
 	counters_reset();
+	gone_calls = gone_node = 0;
 	handle_alive(frame, sizeof frame, &from3);
 	CHK(clients == 1 && !strcmp(client_ev, "state") && p->told_state == PC_NST_RECOVERING &&
 		holders == 0, "RECOVERING: clients told the state, holders kept");
+	CHK(gone_calls == 1 && gone_node == 3,
+		"READY -> RECOVERING: no request waits for node 3 any more (S536; %d call(s), node %d)",
+		gone_calls, gone_node);
 	next_a.nstate = PC_NST_READY;
 	counters_reset();
 	handle_alive(frame, sizeof frame, &from3);
 	CHK(holders == 1 && clients == 1 && !strcmp(client_ev, "state"),
 		"back to READY: holders forgotten, the state told again");
+	CHK(gone_calls == 1, "back to READY: nothing more released (%d call(s))", gone_calls);
 
 	C.cfg_eager = 1;
 	heard_ret = now - PEER_PURGE_MS - 1000;

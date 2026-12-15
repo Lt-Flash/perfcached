@@ -247,6 +247,11 @@ try {
 throws(fn() => new Perfcached('127.0.0.1', $np, ['secrets' => ['wrong']]), 'PerfcachedAuthException', 'a wrong secret');
 throws(fn() => (new Perfcached('127.0.0.1', $np))->ping(), 'PerfcachedException', 'no secret on a Noise-only door: refused at the first request');
 throws(fn() => new Perfcached('127.0.0.1', 1), 'PerfcachedTransportException', 'nothing listening');
+// S536: a key's silent owner has a class of its own, under the refusals - a catch of
+// PerfcachedRefusedException keeps catching it, and the Symfony adapter can tell it apart
+ok(class_exists('PerfcachedUnavailableException', false)
+    && is_subclass_of('PerfcachedUnavailableException', 'PerfcachedRefusedException'),
+    'PerfcachedUnavailableException exists and extends PerfcachedRefusedException');
 throws(fn() => new Perfcached('127.0.0.1', $np, ['secret' => $sec]), 'ValueError', 'an unknown option');
 throws(fn() => new Perfcached('127.0.0.1', $np, ['secrets' => 42]), 'ValueError', 'secrets of the wrong type');
 throws(fn() => new Perfcached('127.0.0.1', $np, ['secrets' => "a\x00b"]), 'ValueError', 'S499: a NUL in a secret');

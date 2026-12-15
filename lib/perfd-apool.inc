@@ -25,6 +25,7 @@ struct pd_aslot {
 	long long used_ms;             /* the eviction picks the least recently used */
 	long long dial_ms;             /* still connecting since, 0 = settled */
 	int seed;                      /* the seed a "" dial went to, -1 = none */
+	struct perfd_apool *pool;      /* whose router keeps the marks (S536) */
 };
 
 struct perfd_apool {
@@ -362,21 +363,51 @@ static perfd_t *apool_router(perfd_apool *pool)
 	return r;
 }
 
-/* the owner of @key into @host/@port; "" when the fleet is not routed */
-static void apool_owner(perfd_apool *pool, const char *key, char *host, int *port)
+/* the holder of @key into @host/@port - its owner, or under spread the best one not marked silent;
+ * "" when the fleet is not routed.  -1 when every holder is marked (S536): the get fails at once,
+ * nothing sent, perfd_error(NULL) saying which node */
+static int apool_owner(perfd_apool *pool, const char *key, char *host, int *port)
 {
 	perfd_t *r;
-	int ix;
+	int ix, node;
 
 	host[0] = 0;
 	*port = 0;
 	if (!pool->route || !(r = apool_router(pool)) || perfd_state(r) != PERFD_ST_READY)
-		return;
-	ix = route_owner(r, pool->col, key);
+		return 0;
+	ix = unav_holder(r, pool->col, key, &node);
+	if (ix == -2) {
+		const struct pd_member *m = member_of(r, node);
+
+		if (m)
+			return unav_fail(NULL, r, m);
+		return 0;
+	}
 	if (ix < 0 || !r->mem[ix].addr[0] || r->mem[ix].port <= 0)
-		return;
+		return 0;
 	snprintf(host, 46, "%s", r->mem[ix].addr);
 	*port = r->mem[ix].port;
+	return 0;
+}
+
+/* S536: a get that failed tells the router what it found silent - the owner the daemon named, or
+ * the member this slot was pinned to when its link died under the get */
+static void apool_unav(struct pd_aslot *s, const char *errmsg)
+{
+	perfd_t *r = s->pool ? s->pool->router : NULL;
+	int i;
+
+	if (!r || !errmsg)
+		return;
+	if (server_kind(errmsg) == PERFD_E_UNAVAILABLE) {
+		unav_mark(r, unav_node(errmsg));
+		return;
+	}
+	if (!s->host[0] || !s->pd || perfd_error_kind(s->pd) != PERFD_E_TRANSPORT)
+		return;
+	for (i = 0; i < r->nmem; i++)
+		if (r->mem[i].port == s->port && !strcmp(r->mem[i].addr, s->host))
+			unav_mark(r, r->mem[i].node);
 }
 
 static void apool_clear(struct pd_aslot *s)
@@ -512,6 +543,8 @@ static void apool_fire(char *result, size_t len, const char *errmsg, void *ctx)
 	perfd_reply_cb cb = s->cb;
 	void *uctx = s->ctx;
 
+	if (!result)
+		apool_unav(s, errmsg);
 	s->cb = NULL;
 	s->ctx = NULL;
 	s->busy = 0;
@@ -613,9 +646,11 @@ int perfd_apool_get(perfd_apool *pool, const char *key, perfd_reply_cb cb, void 
 		return errk(NULL, PERFD_E_ARG, "async pool: a pool, a key and a callback");
 	apool_forked(pool);
 	pool->st.gets++;
-	apool_owner(pool, key, host, &port);
+	if (apool_owner(pool, key, host, &port) != 0)
+		return -1;
 	if (!(s = apool_slot(pool, host, port)))
 		return -1;
+	s->pool = pool;
 	s->used_ms = now_ms_lib();
 	s->cb = cb;
 	s->ctx = ctx;

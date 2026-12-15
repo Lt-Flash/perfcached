@@ -105,6 +105,9 @@ static perfd_reply *exec_fail(perfd_t *p)
 	const char *e = p->err;
 	size_t i = 0;
 
+	/* a silent owner, in the RESP door's words - Redis's for a slot no working node serves (S536) */
+	if (p->err_kind == PERFD_E_UNAVAILABLE)
+		return rep_err("CLUSTERDOWN Hash slot not served (owner node %d unavailable)", unav_node(e));
 	if (p->err_kind != PERFD_E_SERVER && p->err_kind != PERFD_E_REFUSED &&
 	    p->err_kind != PERFD_E_ARG)
 		return NULL;
@@ -383,6 +386,8 @@ static perfd_reply *x_mget(perfd_t *p, const char *col, const struct exec_args *
 		r = exec_fail(p);
 		goto out;
 	}
+	/* only a daemon before 0.7.5.8 flags a key unanswered; a later one answers it nil (eager,
+	 * store) or fails the call "owner unavailable", which exec_fail words as CLUSTERDOWN */
 	for (i = 0; i < k; i++)
 		unans += st[i] == PERFD_MGET_UNANSWERED;
 	if (unans) {

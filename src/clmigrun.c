@@ -26,6 +26,7 @@
 #include "clspread.h"
 #include "clstate.h"
 #include "clrecwalk.h"
+#include "clreq.h"
 #include "clsweep.h"
 #include "clmigrun.h"
 
@@ -300,14 +301,26 @@ int mig_slot_moved(const struct peer *p, int node0, const pc_addr *to0)
 	return __atomic_load_n(&p->node, __ATOMIC_ACQUIRE) != node0 || !addr_eq(&p->addr, to0);
 }
 
-/* one 20 ms turn of the migration pump: datagrams, and frames the lane received */
-static void mig_pump_poll(struct pollfd pf[2])
+/* one 20 ms turn of the migration pump: datagrams, and frames the lane received.  The ack window
+ * can hold the peer thread for its whole 5 s deadline (a frozen target never acks), so the
+ * multicast socket is watched too - the peers' beats come by it, and unread every other peer
+ * turns suspect here and a pull finds no holder to ask - and the pending table's timeouts run,
+ * so a pull parked meanwhile gives up at its own deadline and its read asks the next holder */
+static void mig_pump_poll(struct pollfd pf[3])
 {
-	if (poll(pf, 2, 20) <= 0)
-		return;
-	drain_dgrams();
-	if (pf[1].fd >= 0 && (pf[1].revents & POLLIN))
-		drain_lane();
+	static long long last_sweep;
+	long long now;
+
+	if (poll(pf, 3, 20) > 0) {
+		drain_dgrams();
+		if (pf[2].fd >= 0 && (pf[2].revents & POLLIN))
+			drain_lane();
+	}
+	now = cl_now_ms();
+	if (now - last_sweep >= PEND_SWEEP_MS) {
+		last_sweep = now;
+		expire_pending();
+	}
 }
 
 /* a table walk of the sweep or a migration; -1 when it could not run, as pcache_ht_iter_meta */
@@ -418,7 +431,8 @@ int run_migration(struct peer *to, long long budget, int mode,
 		unsigned int sent = 0, lost = 0, n = 0;
 		const unsigned char *gp = NULL;
 		/* the lane too: a forced peer's acks come back by it */
-		struct pollfd pf[2] = { { .fd = C.fd, .events = POLLIN },
+		struct pollfd pf[3] = { { .fd = C.fd, .events = POLLIN },
+			{ .fd = C.mfd, .events = POLLIN },
 			{ .fd = clane_rx_fd(), .events = POLLIN } };
 
 		while (clmig_group_walk(&C.migb, &off, &gp, &n)) {

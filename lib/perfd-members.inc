@@ -32,7 +32,7 @@ static void spread_arm(perfd_t *p, const struct pd_member *m)
 	long long now = now_ms_lib();
 	int i, n = 0;
 
-	if (!spreading(p) || !pd_spreadable(m) || m->node == p->active_node ||
+	if (!spreading(p) || !pd_preferred(m) || m->node == p->active_node ||
 	        (p->spread_drawn == m->node && now - p->spread_drawn_ms < 10000))
 		return;
 	for (i = 0; i < p->nmem; i++)
@@ -47,13 +47,14 @@ static void spread_arm(perfd_t *p, const struct pd_member *m)
 	}
 }
 
-/* the member this handle works through stopped serving in full: any serving
- * standby, at the next call.  A failure this is not, so no failover */
+/* the member this handle works through stopped serving in full, or the fleet finds it lossy
+ * (S537): any serving standby the fleet does not, at the next call.  A failure this is not, so no
+ * failover */
 static void spread_leave(perfd_t *p)
 {
 	const struct pd_member *m = member_of(p, p->active_node);
 
-	if (!spreading(p) || !m || pd_spreadable(m) || (p->spread_due && p->spread_node == -1))
+	if (!spreading(p) || !m || pd_preferred(m) || (p->spread_due && p->spread_node == -1))
 		return;
 	p->spread_due = 1;
 	p->spread_node = -1;
@@ -61,17 +62,17 @@ static void spread_leave(perfd_t *p)
 	p->spread_until_ms = now_ms_lib() + 300000;
 }
 
-/* a member is routed to while ready or draining; @sl as state_word: absent is ready, a word that
- * did not fit is not */
+/* a member is routed to only while ready (S536 - a draining one is stopping, its keys handed over
+ * or held by the others); "degraded" is ready too (S537: it serves, over a lossy link); @sl as
+ * state_word: absent is ready, a word that did not fit is not */
 static int state_usable(const char *s, int sl)
 {
-	return sl == -1 || (sl == 5 && !memcmp(s, "ready", 5)) ||
-		(sl == 8 && !memcmp(s, "draining", 8));
+	return sl == -1 || (sl == 5 && !memcmp(s, "ready", 5)) || state_degraded(s, sl);
 }
 
 /* "joined": a member the fleet just admitted - add it, dial it */
 static void member_join(perfd_t *p, const char *addr, int port, int node,
-		int ready, int draining)
+		int ready, int draining, int degraded)
 {
 	struct pd_member *m = NULL;
 	int i, held = spare_for(p, node) >= 0;
@@ -90,15 +91,20 @@ static void member_join(perfd_t *p, const char *addr, int port, int node,
 	m->node = node;
 	m->ready = ready;
 	m->draining = draining;
+	m->degraded = degraded;
 	m->down = 0;
 	m->why[0] = 0;
+	/* the fleet admitted it again: a mark of silence ends (S536), whatever its state - one not
+	 * READY yet stays out of every route by `ready` alone */
+	unav_clear(p, m);
 	/* async: one fd polled, no standby behind it; a bare handle (PERFD_SPARES_NONE) keeps none */
 	if (ready && node != p->active_node && !held && !p->async && p->want_spares)
 		dial_start(p, m, 1);
 }
 
-/* "state": a listed member's state changed */
-static void member_state(perfd_t *p, int node, int ready, int draining)
+/* "state": a listed member's state changed - "degraded" (S537) is its state while the fleet finds
+ * it lossy, and the word that clears it is its real state again */
+static void member_state(perfd_t *p, int node, int ready, int draining, int degraded)
 {
 	struct pd_member *m = member_of(p, node);
 	int was, was_spread;
@@ -106,9 +112,13 @@ static void member_state(perfd_t *p, int node, int ready, int draining)
 	if (!m)
 		return;
 	was = m->ready;
-	was_spread = pd_spreadable(m);
+	was_spread = pd_preferred(m);
 	m->ready = ready;
 	m->draining = draining;
+	m->degraded = degraded;
+	/* the fleet's word that it serves is the green light (S536): the next call goes to it */
+	if (ready)
+		unav_clear(p, m);
 	/* a bare handle, or an async one, runs no recovery dial to clear "down": the fleet's word
 	 * that the member serves clears it instead, as a "joined" does - without a dial */
 	if (ready && m->down && (!p->want_spares || p->async))
@@ -190,12 +200,16 @@ static void notify_internal(perfd_t *p, const unsigned char *tree, size_t n)
 	event[el] = 0;
 	addr[al] = 0;
 	pc_tv_free(&v);
-	if (!strcmp(event, "joined") && port > 0)
+	/* the fleet finds it silent (S536 rule 7): its keys fail here, nothing sent, until it serves;
+	 * its ready word is left as it was - it is still in the map */
+	if (!strcmp(event, "state") && sl == 11 && !memcmp(state, "unavailable", 11))
+		unav_hold(p, member_of(p, (int)node));
+	else if (!strcmp(event, "joined") && port > 0)
 		member_join(p, addr, (int)port, (int)node, state_usable(state, sl),
-			sl == 8 && !memcmp(state, "draining", 8));
+			sl == 8 && !memcmp(state, "draining", 8), state_degraded(state, sl));
 	else if (!strcmp(event, "state"))
 		member_state(p, (int)node, state_usable(state, sl),
-			sl == 8 && !memcmp(state, "draining", 8));
+			sl == 8 && !memcmp(state, "draining", 8), state_degraded(state, sl));
 	else if (!strcmp(event, "expelled"))
 		member_expel(p, (int)node);
 	fleet_seen(p);
@@ -369,9 +383,14 @@ static long pd_weight(const struct pd_member *m)
 static void apply_policy(perfd_t *p)
 {
 	int i, best = -1, bestfree = -1;
+	int (*ok)(const struct pd_member *) = pd_spreadable;
 
 	if (p->is_child || p->policy == PERFD_POLICY_FAILOVER || p->nmem < 2)
 		return;
+	/* a member the fleet finds lossy (S537) is drawn only when every serving member is */
+	for (i = 0; i < p->nmem; i++)
+		if (pd_preferred(&p->mem[i]))
+			ok = pd_preferred;
 	switch (p->policy) {
 	case PERFD_POLICY_LEAST_CONN:
 		/* POWER OF TWO CHOICES: the emptiest member outright makes every client choose the
@@ -382,10 +401,10 @@ static void apply_policy(perfd_t *p)
 
 			if (b == a)
 				b = (a + 1) % p->nmem;
-			if (!pd_spreadable(&p->mem[a]))
+			if (!ok(&p->mem[a]))
 				a = b;
 			best = p->mem[a].free_mb >= p->mem[b].free_mb ||
-				!pd_spreadable(&p->mem[b]) ? a : b;
+				!ok(&p->mem[b]) ? a : b;
 		}
 		break;
 	case PERFD_POLICY_WEIGHTED: {
@@ -396,13 +415,13 @@ static void apply_policy(perfd_t *p)
 		long total = 0, r;
 
 		for (i = 0; i < p->nmem; i++)
-			if (pd_spreadable(&p->mem[i]))
+			if (ok(&p->mem[i]))
 				total += pd_weight(&p->mem[i]);
 		if (total <= 0)
 			break;
 		r = (long)randombytes_uniform((uint32_t)total);
 		for (i = 0; i < p->nmem; i++) {
-			if (!pd_spreadable(&p->mem[i]))
+			if (!ok(&p->mem[i]))
 				continue;
 			r -= pd_weight(&p->mem[i]);
 			if (r < 0) {
@@ -422,7 +441,7 @@ static void apply_policy(perfd_t *p)
 			int cand = (int)(p->rr % (unsigned int)p->nmem);
 
 			p->rr++;
-			if (pd_spreadable(&p->mem[cand])) {
+			if (ok(&p->mem[cand])) {
 				best = cand;
 				break;
 			}
@@ -465,7 +484,9 @@ int perfd_spare_count(const perfd_t *p)
 }
 
 /* what this handle knows of member @i from its own dials: "down" it failed to dial (@why how), not
- * inferred from others' views; "not-ready" by the member's own word; "idle" fine, no link held */
+ * inferred from others' views; "not-ready" by the member's own word; "idle" fine, no link held;
+ * "unavailable" while marked silent, before anything else, as its keys fail at once; then
+ * "degraded" while the fleet finds it lossy (S537) - it serves, but other members go first */
 const char *perfd_member_state(const perfd_t *p, int i, char *why,
 		size_t wcap)
 {
@@ -475,6 +496,21 @@ const char *perfd_member_state(const perfd_t *p, int i, char *why,
 		why[0] = 0;
 	if (!p || i < 0 || i >= p->nmem)
 		return "unknown";
+	if (unav_live(&p->mem[i])) {
+		if (why && wcap && p->mem[i].unav_until_ms == UNAV_PUSHED)
+			snprintf(why, wcap, "the fleet says it does not answer");
+		else if (why && wcap)
+			snprintf(why, wcap, "marked silent: %lld ms left",
+				p->mem[i].unav_until_ms - now_ms_lib());
+		return "unavailable";
+	}
+	if (p->mem[i].degraded) {
+		if (why && wcap)
+			snprintf(why, wcap, "the fleet finds its link lossy: %s",
+				p->mem[i].node == p->active_node ? "still the active member"
+				: "other members go first");
+		return "degraded";
+	}
 	if (p->mem[i].node == p->active_node)
 		return "active";
 	for (j = 0; j < p->nspare; j++)

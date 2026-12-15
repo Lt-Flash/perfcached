@@ -1470,6 +1470,87 @@ static void sb_distinct(struct sb *b)
 	sb_str(b, "}");
 }
 
+/* S536: the numeric value after "key": inside [from, to), or -1 */
+static long long jnum_in(const char *from, const char *to, const char *key)
+{
+	char pat[40];
+	const char *k;
+
+	snprintf(pat, sizeof pat, "\"%s\":", key);
+	k = strstr(from, pat);
+	if (!k || k >= to)
+		return -1;
+	return strtoll(k + strlen(pat) + strspn(k + strlen(pat), " "), NULL, 10);
+}
+
+/* the peers one member's /stats says it does not ask now (cluster.peers[].unavailable_ms > 0):
+ * their node ids and for how long; flat entries, so one '{' to the next '}' is one peer */
+static int peers_marked(const char *st, int *node, long long *ms, int max)
+{
+	const char *cl = st ? strstr(st, "\"cluster\":") : NULL, *pk, *end, *o, *c;
+	int n = 0;
+
+	if (!cl || !(pk = jtop(cl + 10, "peers")) || !(end = strchr(pk, ']')))
+		return 0;
+	for (o = strchr(pk, '{'); o && o < end && n < max; o = strchr(c, '{')) {
+		long long u, id;
+
+		if (!(c = strchr(o, '}')) || c > end)
+			break;
+		u = jnum_in(o, c, "unavailable_ms");
+		id = jnum_in(o, c, "node");
+		if (u > 0 && id > 0) {
+			node[n] = (int)id;
+			ms[n++] = u;
+		}
+	}
+	return n;
+}
+
+/* S537: the peers one member's /stats gives the fleet's DEGRADED verdict
+ * (cluster.peers[].degraded_verdict), with that member's own loss figures for each */
+static int peers_degraded(const char *st, int *node, int *beats, int *answers, int max)
+{
+	const char *cl = st ? strstr(st, "\"cluster\":") : NULL, *pk, *end, *o, *c, *v;
+	int n = 0;
+
+	if (!cl || !(pk = jtop(cl + 10, "peers")) || !(end = strchr(pk, ']')))
+		return 0;
+	for (o = strchr(pk, '{'); o && o < end && n < max; o = strchr(c, '{')) {
+		long long id;
+
+		if (!(c = strchr(o, '}')) || c > end)
+			break;
+		v = strstr(o, "\"degraded_verdict\":");
+		id = jnum_in(o, c, "node");
+		if (v && v < c && !strncmp(v + 19 + strspn(v + 19, " "), "true", 4) && id > 0) {
+			node[n] = (int)id;
+			beats[n] = (int)jnum_in(o, c, "beats_lost_pct");
+			answers[n++] = (int)jnum_in(o, c, "answers_lost_pct");
+		}
+	}
+	return n;
+}
+
+/* what requests do with a member (the page's "serving" column): "yes" while READY, else its
+ * state - "recovering", "connecting", "healing", "failed", "draining" (nothing is sent to it -
+ * S536: only a READY node is asked), or "unavailable" while any peer marks it, or "degraded"
+ * (S537) while the fleet's verdict on a READY one holds */
+static const char *serving_word(const char *nst, int marked_by, int degraded_by)
+{
+	if (marked_by > 0)
+		return "unavailable";
+	if (degraded_by > 0 && !strcmp(nst, "ready"))
+		return "degraded";
+	if (!*nst)
+		return "";
+	if (!strcmp(nst, "ready"))
+		return "yes";
+	if (!strcmp(nst, "starting") || !strcmp(nst, "recovering"))
+		return "recovering";
+	return nst;
+}
+
 /* the fleet in one answer: every member's version, state, install mode, staged builds
  * and its collections' entry counts; unprivileged, the stats the cached ones */
 static MHD_RESULT route_fleet(struct MHD_Connection *c)
@@ -1478,18 +1559,86 @@ static MHD_RESULT route_fleet(struct MHD_Connection *c)
 	MHD_RESULT rc;
 	int i;
 
+	/* S536: each node's marks over the others, counted per marked node */
+	static int mk_node[MAX_MEMBERS], mk_by[MAX_MEMBERS];
+	static long long mk_ms[MAX_MEMBERS];
+	int nmk = 0;
+	/* S537: the members' verdicts over the others, counted per degraded node, the worst loss */
+	static int dg_node[MAX_MEMBERS], dg_by[MAX_MEMBERS], dg_b[MAX_MEMBERS], dg_a[MAX_MEMBERS];
+	int ndg = 0;
+
 	pthread_mutex_lock(&FL.mu);
 	learn();
+	for (i = 0; i < FL.n; i++) {
+		int pn[64], j, k2, np;
+		long long pm[64];
+
+		if (!FL.m[i].p)
+			continue;
+		{
+			int dn[64], db[64], da[64], nd, j2, k3;
+
+			nd = peers_degraded(member_tree(&FL.m[i], 0), dn, db, da, 64);
+			for (j2 = 0; j2 < nd; j2++) {
+				for (k3 = 0; k3 < ndg && dg_node[k3] != dn[j2]; k3++)
+					;
+				if (k3 == ndg) {
+					if (ndg == MAX_MEMBERS)
+						continue;
+					dg_node[ndg] = dn[j2];
+					dg_by[ndg] = 0;
+					dg_b[ndg] = dg_a[ndg] = -1;
+					ndg++;
+				}
+				dg_by[k3]++;
+				if (db[j2] > dg_b[k3])
+					dg_b[k3] = db[j2];
+				if (da[j2] > dg_a[k3])
+					dg_a[k3] = da[j2];
+			}
+		}
+		np = peers_marked(member_tree(&FL.m[i], 0), pn, pm, 64);
+		for (j = 0; j < np; j++) {
+			for (k2 = 0; k2 < nmk && mk_node[k2] != pn[j]; k2++)
+				;
+			if (k2 == nmk) {
+				if (nmk == MAX_MEMBERS)
+					continue;
+				mk_node[nmk] = pn[j];
+				mk_by[nmk] = 0;
+				mk_ms[nmk++] = 0;
+			}
+			mk_by[k2]++;
+			if (pm[j] > mk_ms[k2])
+				mk_ms[k2] = pm[j];
+		}
+	}
 	sb_str(&b, "{\"members\":[");
 	for (i = 0; i < FL.n; i++) {
 		struct member *m = &FL.m[i];
 		const char *st = member_tree(m, 0);
 		char ver[32] = "", rev[32] = "", tag[64] = "", mode[16] = "", stg[200] = "";
-		char role[16] = "", mst[24] = "", pup[24] = "";
-		int nref = 0, refm = 0;
+		char role[16] = "", mst[24] = "", pup[24] = "", nst[24] = "";
+		int nref = 0, refm = 0, by = 0, k2, dby = 0, dbp = -1, dap = -1;
+		long long bms = 0;
 		char *us;
 
+		for (k2 = 0; k2 < nmk; k2++)
+			if (mk_node[k2] == m->node) {
+				by = mk_by[k2];
+				bms = mk_ms[k2];
+			}
+		for (k2 = 0; k2 < ndg; k2++)
+			if (dg_node[k2] == m->node) {
+				dby = dg_by[k2];
+				dbp = dg_b[k2];
+				dap = dg_a[k2];
+			}
 		if (st) {
+			const char *ks = jtop(st, "state");
+
+			if (ks)
+				jget(ks, "state", nst, sizeof nst);
 			jget(st, "version", ver, sizeof ver);
 			jget(st, "rev", rev, sizeof rev);
 			jget(st, "build_tag", tag, sizeof tag);
@@ -1547,6 +1696,13 @@ static MHD_RESULT route_fleet(struct MHD_Connection *c)
 		sb_str(&b, ",\"role\":"); sb_jstr(&b, role);
 		sb_fmt(&b, ",\"master\":%s,\"peers_up\":%s,\"refused\":%d,\"refused_master\":%d",
 			mst[0] ? mst : "null", pup[0] ? pup : "null", nref, refm);
+		sb_str(&b, ",\"node_state\":"); sb_jstr(&b, nst);
+		sb_str(&b, ",\"serving\":"); sb_jstr(&b, m->p ? serving_word(nst, by, dby) : "");
+		/* S537: how many members' /stats give the fleet's DEGRADED verdict on it, and the
+		 * worst loss they measure (-1 = none said) */
+		sb_fmt(&b, ",\"degraded_by\":%d,\"beats_lost_pct\":%d,\"answers_lost_pct\":%d",
+			dby, dbp, dap);
+		sb_fmt(&b, ",\"marked_by\":%d,\"marked_ms\":%lld", by, bms);
 		sb_str(&b, ",\"install_mode\":"); sb_jstr(&b, mode);
 		sb_str(&b, ",\"staged\":"); sb_jstr(&b, stg);
 		sb_str(&b, ",\"collections\":");

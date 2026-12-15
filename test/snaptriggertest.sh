@@ -189,7 +189,9 @@ for t in 5 10 15 20 25 30 35; do
 	sleep 5
 	L=$(wal last_seq); R=$(wal recycles); FS=$(wal free_segments); FM=$(wal fill_mb_s); FI=$(wal full_in_s)
 	echo "    t=${t}s seq=$L recycles=$R free=$FS fill=${FM}MB/s full_in=${FI}s"
-	case "$FM" in ''|'?'|0|0.0) ;; *) FILL=$FM; FULL=$FI;; esac
+	# the peak, not the last sample: the load can end before t=35, and the decay check below would
+	# compare the idle rate with one already decayed (equal in tenths)
+	case "$FM" in ''|'?'|0|0.0) ;; *) awk "BEGIN { exit !($FM > $FILL) }" && { FILL=$FM; FULL=$FI; };; esac
 done
 wait $LP
 echo "    driver: $(tail -2 "$D/load.out" | tr '\n' ' ')"

@@ -90,8 +90,24 @@ size_t clmemb_alive_write(unsigned char *buf, size_t cap, unsigned char type,
 		pc_w8(&c, in->link_pct < 0 || in->link_pct > 100 ? 255u
 			: (unsigned)in->link_pct);
 		pc_w8(&c, (unsigned)in->link_level);
-		if (in->cfg2)
+		if (in->cfg2) {
 			pc_w64(&c, in->cfg_digest2);
+			/* S537's tail, only behind cfg2: an older parser ends there */
+			if (in->beat_seq) {
+				int i, n = in->nloss < 0 ? 0 : in->nloss > CLMEMB_LOSS_MAX
+					? CLMEMB_LOSS_MAX : in->nloss;
+				int t = in->loss_total < n ? n : in->loss_total > 0xffff
+					? 0xffff : in->loss_total;
+
+				pc_w32(&c, in->beat_seq);
+				pc_w16(&c, (uint16_t)t);
+				pc_w8(&c, (unsigned)n);
+				for (i = 0; i < n; i++) {
+					pc_w16(&c, in->loss[i].node);
+					pc_w8(&c, in->loss[i].pct);
+				}
+			}
+		}
 	}
 	return c.ok ? pc_wcur_len(&c, buf) : 0;
 }
@@ -285,6 +301,26 @@ int clmemb_alive_parse(const unsigned char *p, size_t n,
 			if (pc_rfits(&c, 8)) {
 				out->cfg_digest2 = pc_ru64(&c);
 				out->have |= CLMEMB_A_CFG2;
+				if (pc_rfits(&c, 4)) {
+					out->beat_seq = pc_ru32(&c);
+					out->have |= CLMEMB_A_SEQ;
+				}
+				if ((out->have & CLMEMB_A_SEQ) && pc_rfits(&c, 2 + 1)) {
+					int t = pc_ru16(&c), k, nl = pc_ru8(&c);
+
+					/* the entries: all or nothing, never more than a beat
+					 * may carry */
+					if (nl <= CLMEMB_LOSS_MAX && nl <= t &&
+					    pc_rfits(&c, (size_t)nl * CLMEMB_LOSS_LEN)) {
+						for (k = 0; k < nl; k++) {
+							out->loss[k].node = pc_ru16(&c);
+							out->loss[k].pct = pc_ru8(&c);
+						}
+						out->loss_total = t;
+						out->nloss = nl;
+						out->have |= CLMEMB_A_LOSS;
+					}
+				}
 			}
 		}
 	}

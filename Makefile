@@ -55,7 +55,8 @@ CLUSTER_OBJS = src/cluster.o src/clmap.o src/clterm.o src/clsync.o src/clhist.o 
 	src/clfleet.o src/clps.o src/clspread.o src/clcid.o \
 	src/clmesh.o src/clane.o src/clorder.o src/clrp.o src/clrpt.o src/clreplay.o \
 	src/clrecv.o src/cltomb.o src/cladmit.o src/clfound.o src/clddl.o src/clconn.o \
-	src/clrefuse.o src/clunkcmd.o src/clforeign.o src/claskfill.o src/clforget.o src/clmprobe.o src/clhint.o src/cllane.o src/clfigs.o src/cleagercu.o src/clpsprobe.o src/clident.o src/cldigest.o src/clbeat.o src/clfleetop.o src/clreq.o src/cldelete.o src/clholdq.o src/clrdg.o src/clfastp.o src/clresync.o src/clrecwalk.o src/clmigrun.o src/clsweep.o src/clrebal.o src/clspack.o src/clpullsrv.o src/clfwdh.o src/clbulkio.o src/clalive.o src/clpeerg.o src/clbye.o src/cljoin.o src/clmaster.o src/clmember.o src/clinitrun.o
+	src/clrefuse.o src/clunkcmd.o src/clforeign.o src/claskfill.o src/clforget.o src/clmprobe.o src/clhint.o src/cllane.o src/clfigs.o src/cleagercu.o src/clpsprobe.o src/clident.o src/cldigest.o src/clbeat.o src/clfleetop.o src/clreq.o src/cldelete.o src/clholdq.o src/clrdg.o src/clfastp.o src/clresync.o src/clrecwalk.o src/clmigrun.o src/clsweep.o src/clrebal.o src/clspack.o src/clpullsrv.o src/clfwdh.o src/clbulkio.o src/clalive.o src/clpeerg.o src/clbye.o src/cljoin.o src/clmaster.o src/clmember.o src/clinitrun.o \
+	src/clloss.o src/cldegr.o
 ifeq ($(PC_EDITION),standalone)
 EDITION_OBJS = src/cluster_stub.o
 CFLAGS += -DPC_EDITION_STANDALONE
@@ -197,6 +198,9 @@ cltermtest: test/cltermtest.c src/clterm.o src/statefile.o
 	$(CC) $(CFLAGS) -o $@ test/cltermtest.c src/clterm.o src/statefile.o
 
 # the peer table: liveness at the boundary, slot reuse, duplicate ids
+# S537: the loss window, the hysteresis, the beat's list, the reports and the verdict
+cllosstest: test/cllosstest.c src/clloss.o src/clloss.h
+	$(CC) $(CFLAGS) -o $@ test/cllosstest.c src/clloss.o
 clpeerstest: test/clpeerstest.c src/pcaddr.o src/clpeers.o
 	$(CC) $(CFLAGS) -o $@ test/clpeerstest.c src/pcaddr.o src/clpeers.o
 
@@ -522,8 +526,8 @@ clbeattest: test/clbeattest.c src/clbeat.o src/clbeat.h src/clstate.h
 	$(CC) $(CFLAGS) -Isrc -o $@ test/clbeattest.c src/clbeat.o
 clfleetoptest: test/clfleetoptest.c src/clfleetop.o src/clpeers.o src/pcaddr.o src/clterm.o src/statefile.o src/clfleetop.h src/clstate.h
 	$(CC) $(CFLAGS) -Isrc -o $@ test/clfleetoptest.c src/clfleetop.o src/clpeers.o src/pcaddr.o src/clterm.o src/statefile.o
-clreqtest: test/clreqtest.c src/clreq.o src/clloc.o src/clpend.o src/clretain.o src/compat/compat.o src/clreq.h src/clstate.h
-	$(CC) $(CFLAGS) -Isrc -o $@ test/clreqtest.c src/clreq.o src/clloc.o src/clpend.o src/clretain.o src/compat/compat.o $(LDLIBS)
+clreqtest: test/clreqtest.c src/clreq.o src/clloc.o src/clpend.o src/clretain.o src/clpeers.o src/pcaddr.o src/compat/compat.o src/clreq.h src/clstate.h
+	$(CC) $(CFLAGS) -Isrc -o $@ test/clreqtest.c src/clreq.o src/clloc.o src/clpend.o src/clretain.o src/clpeers.o src/pcaddr.o src/compat/compat.o $(LDLIBS)
 
 # the fleet's collection figures, the rules without the peer table
 clfleettest: test/clfleettest.c src/clfleet.o src/clfleet.h src/clmemb.h
@@ -815,7 +819,7 @@ check-g-fault2: perfcached perfcli
 # must pass; `check` in full rides tag pushes.
 check-fast: pagedump $(DASH_BIN) $(DASH_TEST) selftest selftest_broken memprobe noisetest noiseboundtest wipetest perfcached pubsubcli udppushcli \
 		perfcli pcbench clmaptest cltermtest clsynctest clhisttest \
-		clplacetest clseltest clpeerstest clpendtest clloctest clretaintest clacktest clackftest ackstatetest pcaddrtest uprespctest respouttest respcltest resppubsubtest respkvtest mgetaggtest respjsontest respscripttest respsrvtest respscantest pcglobtest upstatstest upconntest upunktest upfcmptest clrecontest httpdoortest respdoortest enumwalktest noisechantest clepochtest clfoundtest cladmittest clddltest hcmdtest verbbintest resptabtest jsonrmwtest slocktest rlhittest verbenabletest clconntest perfdkindtest cfgkvtest cfgchecktest doorlivetest listenfdtest cfgsigtest autosizetest hostmontest hostlinktest crc32ctest walscantest upgverifytest clanetest logrltest clmeshtest statsresettest clboottest clpushtest clwiretest clreplaytest clrpttest clbulktest clmigtest clfwdtest clinittest clrestest clmembtest clunktest clrefusetest cltombtest clrecvtest clunkcmdtest clforeigntest claskfilltest clforgettest clmprobetest clhinttest cllanetest clfigstest cleagercutest clpsprobetest clidenttest cldigesttest clbeattest clfleetoptest clreqtest clsendtest clfleettest clworktest clpstest clspreadtest clpulltest clholdtest clcoltest clplattest natbench slottest jwtest ptreetest hashrectest walringtest rpcqtest clprobetest nodetest asyncbintest routedpairtest movedhinttest hinttest workerbaltest respreadtest frozentest quietlinktest asyncstatetest libperfd.a thrtabtest promlabeltest obstest upjsontest perfdlinktest apooltest perfdurltest perfdexectest cliupgtest dumpreadytest dumpchunktest loadrefusetest uprewarmtest uppasstest uppulltest upfilltest updraintest upwttest upwgatetest upwritertest uprtgatetest upgatevtest opcoretest upholdtest connnotifytest connpausetest connacctest udppushtest pulldonetest cldeletetest clholdqtest clrdgtest clfastptest clresynctest clspacktest clmigruntest clsweeptest clrebaltest clbyetest clpeergtest clmastertest clfwdhtest clpullsrvtest cljointest clalivetest clrecwalktest clmembertest clinitruntest clbulkiotest \
+		clplacetest clseltest clpeerstest cllosstest clpendtest clloctest clretaintest clacktest clackftest ackstatetest pcaddrtest uprespctest respouttest respcltest resppubsubtest respkvtest mgetaggtest respjsontest respscripttest respsrvtest respscantest pcglobtest upstatstest upconntest upunktest upfcmptest clrecontest httpdoortest respdoortest enumwalktest noisechantest clepochtest clfoundtest cladmittest clddltest hcmdtest verbbintest resptabtest jsonrmwtest slocktest rlhittest verbenabletest clconntest perfdkindtest cfgkvtest cfgchecktest doorlivetest listenfdtest cfgsigtest autosizetest hostmontest hostlinktest crc32ctest walscantest upgverifytest clanetest logrltest clmeshtest statsresettest clboottest clpushtest clwiretest clreplaytest clrpttest clbulktest clmigtest clfwdtest clinittest clrestest clmembtest clunktest clrefusetest cltombtest clrecvtest clunkcmdtest clforeigntest claskfilltest clforgettest clmprobetest clhinttest cllanetest clfigstest cleagercutest clpsprobetest clidenttest cldigesttest clbeattest clfleetoptest clreqtest clsendtest clfleettest clworktest clpstest clspreadtest clpulltest clholdtest clcoltest clplattest natbench slottest jwtest ptreetest hashrectest walringtest rpcqtest clprobetest nodetest asyncbintest routedpairtest movedhinttest hinttest workerbaltest respreadtest frozentest quietlinktest asyncstatetest libperfd.a thrtabtest promlabeltest obstest upjsontest perfdlinktest apooltest perfdurltest perfdexectest cliupgtest dumpreadytest dumpchunktest loadrefusetest uprewarmtest uppasstest uppulltest upfilltest updraintest upwttest upwgatetest upwritertest uprtgatetest upgatevtest opcoretest upholdtest connnotifytest connpausetest connacctest udppushtest pulldonetest cldeletetest clholdqtest clrdgtest clfastptest clresynctest clspacktest clmigruntest clsweeptest clrebaltest clbyetest clpeergtest clmastertest clfwdhtest clpullsrvtest cljointest clalivetest clrecwalktest clmembertest clinitruntest clbulkiotest \
 		clustersim psrelaytest psindextest psqueuetest psinteresttest psudptest rpsbench legmetatest legwalkremovetest htfuzztest cellpoisontest chainhinttest clordertest draincarrytest chainwalktest wintest scanremovetest histtest capracetest verstamptest arenadbgtest syncfailshim.so slowlistenshim.so fopenmapshim.so allocshim.so liballoc threadfreeze clapplytest evactest arenacaptest addexptest respmaptest
 	./clustersim 500
 	./clapplytest
@@ -934,6 +938,7 @@ check-fast: pagedump $(DASH_BIN) $(DASH_TEST) selftest selftest_broken memprobe 
 	./clplacetest
 	./clseltest
 	./clpeerstest
+	./cllosstest
 	./clpendtest
 	./clloctest
 	./clretaintest
@@ -1273,7 +1278,7 @@ check-wired:
 CHECK_BINS = $(DASH_BIN) $(DASH_TEST) pagedump rollload selftest selftest_broken memprobe noisetest noiseboundtest libtest-so abicaller \
 	wipetest perfcached perfcli perfdump perfload pcbench libtest execcmp failovertest \
 	routedpairtest movedhinttest hinttest workerbaltest respreadtest privmovetest frozentest quietlinktest asyncstatetest mgetextest wedgetest asynctest asyncbintest clmaptest \
-	cltermtest clsynctest clhisttest clplacetest clseltest clpeerstest \
+	cltermtest clsynctest clhisttest clplacetest clseltest clpeerstest cllosstest \
 	clpendtest clloctest clretaintest clacktest clackftest ackstatetest pcaddrtest uprespctest respouttest respcltest resppubsubtest respkvtest mgetaggtest respjsontest respscripttest respsrvtest respscantest pcglobtest upstatstest upconntest upunktest upfcmptest clrecontest httpdoortest respdoortest enumwalktest noisechantest clepochtest clfoundtest cladmittest clddltest hcmdtest verbbintest resptabtest jsonrmwtest slocktest rlhittest verbenabletest clconntest perfdkindtest perfdlinktest perfdurltest perfdexectest cliupgtest dumpreadytest dumpchunktest loadrefusetest cfgkvtest cfgchecktest doorlivetest listenfdtest cfgsigtest autosizetest hostmontest hostlinktest crc32ctest walscantest upgverifytest clanetest logrltest clmeshtest statsresettest clboottest clpushtest clwiretest clreplaytest clrpttest uprewarmtest uppasstest uppulltest upfilltest updraintest upwttest upwgatetest upwritertest uprtgatetest upgatevtest opcoretest upholdtest connnotifytest connpausetest connacctest udppushtest pulldonetest \
 	clbulktest clmigtest clfwdtest clinittest clrestest clmembtest clunktest clrefusetest cltombtest clrecvtest clunkcmdtest clforeigntest claskfilltest clforgettest clmprobetest clhinttest cllanetest clfigstest cleagercutest clpsprobetest clidenttest cldigesttest clbeattest clfleetoptest clreqtest \
 	clsendtest clfleettest clworktest clpstest clspreadtest clpulltest clholdtest \
@@ -1342,6 +1347,7 @@ check-g-core1: check-edition-guard $(CHECK_BINS)
 	./clplacetest
 	./clseltest
 	./clpeerstest
+	./cllosstest
 	./clpendtest
 	./clloctest
 	./clretaintest
@@ -1891,8 +1897,11 @@ check-g-repl2: check-edition-guard $(CHECK_BINS)
 	sh test/shardtest.sh ./perfcached
 	# a shard join moves the joiner's whole share: big values past one batch, a walk past one tick
 	sh test/reshardtailtest.sh ./perfcached
-	# a read whose pull or forward to the owner times out is refused as retryable, never a miss
+	# a read whose pull or forward to the owner times out fails as "owner unavailable", never a miss
 	sh test/readbusytest.sh ./perfcached ./getbusy
+	# S536: a node serves nothing until READY; a silent peer is a miss or "owner unavailable" at
+	# once, never "cluster busy" - restart and SIGSTOP under reads in every mode
+	sh test/peersilenttest.sh ./perfcached
 	sh test/delprobetest.sh ./perfcached
 	# a delete whose forward to the owner cannot start is refused, as a set is
 	sh test/delfwdfailtest.sh ./perfcached ./netcutshim.so
@@ -1922,6 +1931,10 @@ check-g-fault4: check-edition-guard $(CHECK_BINS)
 	sh test/reconcileresizetest.sh ./perfcached
 	sh test/tombstonetest.sh ./perfcached
 	sh test/reconcilefasttest.sh ./perfcached
+	# S537: a lossy link (netcutshim's "loss") makes a peer DEGRADED - the verdict, misses that do not
+	# wait, the path and the 2% cases, the standby replaced, one handover; multicast and unicast;
+	# ~20 min, the waits being the spec's 30 s window and 60 s hold
+	sh test/degradedtest.sh ./perfcached ./netcutshim.so
 
 check-g-repl3: check-edition-guard $(CHECK_BINS)
 	sh test/ceilingtest.sh ./perfcached
@@ -2224,7 +2237,7 @@ clean:
 	rm -f libperfd.so libperfd.so.* libtest-so abicaller src/*.o src/compat/*.o src/core/*.o lib/*.o perfcached \
 		perfcli perfdump perfload libperfd.a libtest execcmp failovertest routedpairtest apooltest apoollivetest movedhinttest hinttest workerbaltest respreadtest privmovetest frozentest quietlinktest asyncstatetest clordertest draincarrytest mgetextest htfuzztest cellpoisontest capracetest verstamptest arenadbgtest noiseboundtest syncfailshim.so slowlistenshim.so fopenmapshim.so allocshim.so liballoc netcutshim.so lingershim.so threadfreeze clinject getbusy clapplytest evactest arenacaptest addexptest respmaptest wedgetest selftest selftest_broken threadfailshim.so \
 		memprobe noisetest pcbench routebench mmclient policybench concbench \
-		asynctest clmaptest cltermtest clsynctest clhisttest clplacetest clseltest clpeerstest clpendtest clloctest clretaintest clacktest clackftest ackstatetest pcaddrtest uprespctest respouttest respcltest resppubsubtest respkvtest mgetaggtest respjsontest respscripttest respsrvtest respscantest pcglobtest upstatstest upconntest upunktest upfcmptest clrecontest httpdoortest respdoortest enumwalktest noisechantest clepochtest clfoundtest cladmittest clddltest hcmdtest verbbintest resptabtest jsonrmwtest slocktest rlhittest verbenabletest clconntest perfdkindtest perfdlinktest perfdurltest perfdexectest cliupgtest dumpreadytest dumpchunktest dashlocktest loadrefusetest cfgkvtest cfgchecktest doorlivetest listenfdtest cfgsigtest autosizetest hostmontest hostlinktest crc32ctest walscantest upgverifytest clanetest logrltest clmeshtest statsresettest clboottest clpushtest clwiretest clreplaytest clrpttest clbulktest clrestest clmembtest clunktest clrefusetest cltombtest clrecvtest clunkcmdtest clforeigntest claskfilltest clforgettest clmprobetest clhinttest cllanetest clfigstest cleagercutest clpsprobetest clidenttest cldigesttest clbeattest clfleetoptest clreqtest clsendtest clfleettest clworktest clpstest clspreadtest clpulltest clholdtest clcoltest clplattest uprewarmtest uppasstest uppulltest upfilltest updraintest upwttest upwgatetest upwritertest uprtgatetest upgatevtest opcoretest upholdtest connnotifytest connpausetest connacctest udppushtest pulldonetest cldeletetest clholdqtest clrdgtest clfastptest clresynctest clspacktest clmigruntest clsweeptest clrebaltest clbyetest clpeergtest clmastertest clfwdhtest clpullsrvtest cljointest clalivetest clrecwalktest clmembertest clinitruntest clbulkiotest
+		asynctest clmaptest cltermtest clsynctest clhisttest clplacetest clseltest clpeerstest cllosstest clpendtest clloctest clretaintest clacktest clackftest ackstatetest pcaddrtest uprespctest respouttest respcltest resppubsubtest respkvtest mgetaggtest respjsontest respscripttest respsrvtest respscantest pcglobtest upstatstest upconntest upunktest upfcmptest clrecontest httpdoortest respdoortest enumwalktest noisechantest clepochtest clfoundtest cladmittest clddltest hcmdtest verbbintest resptabtest jsonrmwtest slocktest rlhittest verbenabletest clconntest perfdkindtest perfdlinktest perfdurltest perfdexectest cliupgtest dumpreadytest dumpchunktest dashlocktest loadrefusetest cfgkvtest cfgchecktest doorlivetest listenfdtest cfgsigtest autosizetest hostmontest hostlinktest crc32ctest walscantest upgverifytest clanetest logrltest clmeshtest statsresettest clboottest clpushtest clwiretest clreplaytest clrpttest clbulktest clrestest clmembtest clunktest clrefusetest cltombtest clrecvtest clunkcmdtest clforeigntest claskfilltest clforgettest clmprobetest clhinttest cllanetest clfigstest cleagercutest clpsprobetest clidenttest cldigesttest clbeattest clfleetoptest clreqtest clsendtest clfleettest clworktest clpstest clspreadtest clpulltest clholdtest clcoltest clplattest uprewarmtest uppasstest uppulltest upfilltest updraintest upwttest upwgatetest upwritertest uprtgatetest upgatevtest opcoretest upholdtest connnotifytest connpausetest connacctest udppushtest pulldonetest cldeletetest clholdqtest clrdgtest clfastptest clresynctest clspacktest clmigruntest clsweeptest clrebaltest clbyetest clpeergtest clmastertest clfwdhtest clpullsrvtest cljointest clalivetest clrecwalktest clmembertest clinitruntest clbulkiotest
 
 # install: binary + annotated example config + systemd unit.
 # The live config is NEVER written - only the .example is refreshed.

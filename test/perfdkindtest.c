@@ -1,6 +1,7 @@
 /* SPDX-License-Identifier: GPL-2.0-or-later */
 /* perfdkindtest.c - libperfd's verdicts: server_kind() tells refusals (nothing applied, "forward
- * failed" too) from server errors; parse_members() routes by key at wire epoch 4 only. */
+ * failed" too) from server errors and a silent owner; parse_members() routes by key at wire epoch 4
+ * only. */
 #include <stdio.h>
 #include <stdlib.h>
 #include "perfd.c"
@@ -78,6 +79,12 @@ int main(void)
 	printf("--- the server errors\n");
 	for (i = 0; server[i]; i++)
 		CHK(server_kind(server[i]) == PERFD_E_SERVER, "SERVER: %s", server[i]);
+	printf("--- a silent owner (S536)\n");
+	CHK(server_kind("owner unavailable (node 3)") == PERFD_E_UNAVAILABLE,
+		"UNAVAILABLE: owner unavailable (node 3) - neither a refusal to retry nor a server error");
+	CHK(unav_node("owner unavailable (node 3)") == 3 && unav_node("owner unavailable (node x)") == 0 &&
+		unav_node("node 1: x; then node 2: owner unavailable (node 17)") == 17,
+		"the node it names is read, also after a first member's answer");
 	printf("--- routing by wire epoch\n");
 	for (i = 1; i <= 5; i++) {
 		int want = i == 4, got = routes_at(i);

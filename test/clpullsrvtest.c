@@ -191,6 +191,18 @@ void post_done_ex(int worker, uint32_t req, int kind, int found, int ok, long lo
 	done_kind = kind;
 	done_found = found;
 }
+/* S536: an unconfirmed completion (a node skipped for its mark), and the answer that ends a
+ * peer's silence */
+static int unconf_n, unconf_kind, unconf_node, unconf_timedout, heard_n;
+void post_done_unconfirmed(int worker, uint32_t req, int kind, int node, int jop, int timedout)
+{
+	(void)worker; (void)req; (void)jop;
+	unconf_n++;
+	unconf_kind = kind;
+	unconf_node = node;
+	unconf_timedout = timedout;
+}
+void clpeers_heard_answer(struct peer *p) { (void)p; heard_n++; }
 size_t build_fwd_op(unsigned char *msg, uint32_t req, int op, unsigned int ttl_rel,
 		long long delta, const char *col, size_t collen, const char *key, size_t klen,
 		const char *val, size_t vlen)
@@ -346,6 +358,19 @@ int main(void)
 	verdict = CLPEND_ANS_MISS;
 	answer(0, 0);
 	CHK(dones == 4 && done_found == 0 && C.st.pull_misses == 2, "every node said no: a miss");
+	ans.unavail_node = 9;
+	answer(0, 0);
+	CHK(dones == 4 && unconf_n == 1 && unconf_kind == PC_DONE_PULL && unconf_node == 9 &&
+		!unconf_timedout, "S536: every node asked said no, node 9 skipped for its mark: "
+		"an unconfirmed miss naming it, not a plain one");
+	verdict = CLPEND_ANS_RESUME;
+	ans.stash = (char *)1;
+	answer(0, 0);
+	CHK(dones == 4 && unconf_n == 2 && unconf_kind == PC_DONE_SET_RESUME && unconf_timedout,
+		"S536: a probe's no with node 9 skipped: refused as a probe timeout, the write not replayed");
+	ans.stash = NULL;
+	ans.unavail_node = 0;
+	CHK(heard_n > 0, "S536: an answer from a known node ends its silence (%d)", heard_n);
 	verdict = CLPEND_ANS_RECONCILE;
 	answer(0, 0);
 	CHK(drops == 1, "nobody holds a replayed record: the reconcile drops it");

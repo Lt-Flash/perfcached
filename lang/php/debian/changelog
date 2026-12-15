@@ -1,3 +1,12 @@
+php-perfcached (0.4.0-1) unstable; urgency=medium
+
+  * PerfcachedUnavailableException (PERFD_E_UNAVAILABLE, a subclass of
+    PerfcachedRefusedException) for a key whose only holder is not
+    answering; the Symfony adapter reads it as a miss.  Needs libperfd
+    0.7.6.5.
+
+ -- Yury Kirsanov <yury@kfi.net.au>  Sat, 12 Dec 2026 15:00:00 +1100
+
 php-perfcached (0.3.0-1) unstable; urgency=medium
 
   * Each handle keeps its own transport failure; PHP references accepted

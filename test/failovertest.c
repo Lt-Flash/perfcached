@@ -247,7 +247,9 @@ int main(int argc, char **argv)
 					sby_left++;
 				if (node == killed_node) {
 					gone = 0;
-					if (!strcmp(st, "down")) {
+					/* S536: the fleet's mark of silence ("unavailable") is shown before
+					 * the handle's own "down" - both say it is out of every route */
+					if (!strcmp(st, "down") || !strcmp(st, "unavailable")) {
 						down = 1;
 						snprintf(down_why, sizeof down_why, "%s", why);
 					}
@@ -256,7 +258,7 @@ int main(int argc, char **argv)
 			if ((down || gone) && sby_left == 1 && perfd_spare_count(p) == 1 &&
 			        perfd_pings_failed(p) >= 1)
 				okf("the dead standby was retired by the idle ping, not by a failover (%s%s)",
-					gone ? "and the fleet's push has already expelled it" : "still listed, down: ",
+					gone ? "and the fleet's push has already expelled it" : "still listed, down or unavailable: ",
 					gone ? "" : down_why);
 			else {
 				bad("dead standby not retired (down=%d gone=%d standby_left=%d spares=%d pings_failed=%llu)",
@@ -591,9 +593,11 @@ member:
 
 			snprintf(key, sizeof key, "mk%03d", k);
 			/* a key whose one owner was just killed is refused until that owner
-			 * serves again: retried 3 s at most; anything else is the handle failing */
+			 * serves again - or, as that owner is silent, unavailable (S536): retried 3 s
+			 * at most; anything else is the handle failing */
 			for (t = 0; (rc = perfd_set(p, "c", key, "v", 1, 0)) != 0 &&
-			        perfd_error_kind(p) == PERFD_E_REFUSED &&
+			        (perfd_error_kind(p) == PERFD_E_REFUSED ||
+			         perfd_error_kind(p) == PERFD_E_UNAVAILABLE) &&
 			        own[k] == bp && t < 30; t++) {
 				if (!t)
 					refused++;
@@ -622,6 +626,21 @@ member:
 			}
 			if (saw_standby && k > 30)
 				break;
+		}
+		/* the restart can outlast the 8 s of traffic (check-asan on 224: the member was
+		 * back 2.9 s later): wait up to 12 s more, pinging so the handle re-dials and reads pushes */
+		for (; !saw_standby && k < 200; k++) {
+			struct timespec ws = { 0, 100 * 1000 * 1000L };
+
+			(void)perfd_ping(p);
+			nanosleep(&ws, NULL);
+			for (i = 0; i < perfd_member_count(p); i++) {
+				int port = 0;
+
+				perfd_member_info(p, i, NULL, 0, &port, NULL, NULL);
+				if (port == bp && !strcmp(perfd_member_state(p, i, why, sizeof why), "standby"))
+					saw_standby = 1;
+			}
 		}
 		if (fails == 0)
 			okf("no request failed while a member was bounced (%d write(s) "

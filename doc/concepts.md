@@ -118,16 +118,30 @@ and `copies` how many copies the mode keeps: `1`, the copy factor K,
 
 | mode | a node crashes | a peer is slow |
 |---|---|---|
-| `store` | the keys only it held are out of reach until it returns | a read only it could answer waits for it, up to `pull_timeout_ms` |
+| `store` | the keys only it held are out of reach until it returns | a read only it could answer waits for it once, up to `pull_timeout_ms`; then it is not asked (below) |
 | `eager` | nothing is lost but what it had not pushed; it returns and copies the state of a peer that was up throughout (0.7.5), or, with none, returns from its log | it applies late, quietly (the `replica intake` card), and the sweep mends what it drops |
 | `spread` | its keys survive while one of their K holders is up | as eager |
-| `shard` | its slice is out of reach until it returns | the keys it owns wait for it |
-| `proxy` | its keys are out of reach until it returns | the keys it holds wait for it |
+| `shard` | its slice is out of reach until it returns | the keys it owns wait for it once, then fail at once (below) |
+| `proxy` | its keys are out of reach until it returns | the keys it holds wait for it once, then fail at once (below) |
 
-A read another node must answer and does not within `pull_timeout_ms` (it is slow, frozen,
-or gone and not yet dropped from the fleet) is refused as retryable, never answered absent:
-RESP `-TRYAGAIN`, the native door's "cluster busy", `PERFD_E_REFUSED` in libperfd (0.7.5.1).
-Once a dead node is dropped, the reads it alone could answer are misses.
+A node serves nothing until it is `ready` (0.7.5.8): while it starts, recovers or proves its
+links, no peer sends it a read or a forward or waits for its answer, though it keeps taking
+replication and catching up.  A read another node must answer and does not - it is slow,
+frozen, or gone and not yet dropped - is never "cluster busy":
+
+- in `eager` and `store`, everyone else answered or was not asked, so it is a **miss** - one
+  nobody caches, so the key reads back once that node answers again;
+- in `shard`, `proxy` and `spread`, only that node could hold the key, so the read **fails
+  with "owner unavailable (node N)"**: RESP `-CLUSTERDOWN Hash slot not served (owner node N
+  unavailable)`, the native error "owner unavailable (node N)".
+
+Such a node is then not asked at all: one whose heartbeats stopped for `peer_suspect_ms`
+(2.5 s), or one that left a request unanswered, for `peer_unavailable_ms` (2 s) or until it
+says `ready` again.  No request waits for a node known silent.  A conditional write (`SET NX`,
+an `INCR` of a key not held here, `IFEQ`) that could not ask every holder is still refused as
+retryable (`-ERR cluster busy`, TRYAGAIN): acting on a false "absent" would write data.  Once a
+dead node is dropped, the reads it alone could answer are misses.  [cluster.md](cluster.md),
+"A node serves nothing until it is ready", has the detail.
 
 **A split.**  Both sides keep serving and taking writes: the fleet
 favours availability, and no side waits for a majority.  On the heal
